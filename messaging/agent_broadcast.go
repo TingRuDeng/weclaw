@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/fastclaw-ai/weclaw/agent"
@@ -45,24 +46,32 @@ func newBroadcastAgentResult(req broadcastAgentsRequest, name string, reply stri
 func (h *Handler) broadcastToAgents(req broadcastAgentsRequest) {
 	results := make(chan broadcastAgentResult, len(req.names))
 	reply := newSerializedReplier(req.replyWriter)
+	var wg sync.WaitGroup
 	for _, name := range req.names {
 		if req.imageLease != nil {
 			req.imageLease.retain()
 		}
-		go h.runBroadcastAgent(req, reply, name, results, true)
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			h.runBroadcastAgent(req, reply, name, results, true)
+		}(name)
 	}
 	for range req.names {
 		h.sendBroadcastAgentResult(req, reply, <-results)
 	}
+	wg.Wait()
 }
 
 func (h *Handler) runBroadcastAgent(req broadcastAgentsRequest, reply platform.Replier, name string, results chan<- broadcastAgentResult, leaseRetained bool) {
 	req.input = normalizeAgentInput(req.input, req.message)
-	defer func() {
+	releaseLease := func() {
 		if leaseRetained && req.imageLease != nil {
+			leaseRetained = false
 			req.imageLease.release()
 		}
-	}()
+	}
+	defer releaseLease()
 	req.trace = req.trace.Branch(name)
 	req.ctx = observability.ContextWithTrace(req.ctx, req.trace)
 	h.recordTraceStage(req.trace, "agent.dispatched", "accepted", "agent="+name+" broadcast")
@@ -83,6 +92,7 @@ func (h *Handler) runBroadcastAgent(req broadcastAgentsRequest, reply platform.R
 		return
 	}
 	defer runtime.finish()
+	defer releaseLease()
 	h.executeBroadcastAgent(req, name, ag, runtime, reply, progressCfg, results)
 }
 
