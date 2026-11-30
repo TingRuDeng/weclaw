@@ -98,6 +98,7 @@ func NewStore(options StoreOptions) (*Store, error) {
 	if client == nil {
 		client = systemKeyringClient{}
 	}
+	client = newChunkedSecretStore(client)
 	now := options.Now
 	if now == nil {
 		now = time.Now
@@ -803,6 +804,9 @@ func (tx *Transaction) writeSecret(snapshot *Snapshot, allowFile bool) (SecretBa
 		return SecretBackendKeyring, ref, nil
 	}
 	if !allowFile {
+		if isSecretTooLargeError(keyringErr) {
+			return "", "", NewError(CodeFileStoreConsentRequired, "系统凭据库单条容量超限，无法写入 Codex 凭据；如确认使用 0600 文件存储，请加 --allow-file-store", keyringErr)
+		}
 		return "", "", NewError(CodeFileStoreConsentRequired, "系统凭据库不可用；如确认使用 0600 文件存储，请加 --allow-file-store", keyringErr)
 	}
 	ref, err := tx.materializeSecret(snapshot, SecretBackendFile)

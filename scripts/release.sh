@@ -36,8 +36,9 @@ usage() {
   -h, --help     显示帮助
 
 环境:
-  WECLAW_GOCACHE 优先指定本项目的持久化 Go 构建缓存
-  GOCACHE        未设置 WECLAW_GOCACHE 时保留调用方显式导出的缓存
+  WECLAW_GOCACHE             优先指定本项目的持久化 Go 构建缓存
+  WECLAW_SHARED_GOCACHE_ROOT 可选：macOS 共享构建缓存根目录（未设置则回退 go env GOCACHE）
+  GOCACHE                    未设置 WECLAW_GOCACHE 时保留调用方显式导出的缓存
 EOF
 }
 
@@ -57,7 +58,7 @@ require_command() {
 configure_go_cache() {
   local cache_dir cache_source host_os shared_root
   host_os="${1:-}"
-  shared_root="${2:-/Volumes/Data/AppData/BuildCaches}"
+  shared_root="${2:-${WECLAW_SHARED_GOCACHE_ROOT:-}}"
 
   if [[ -n "${WECLAW_GOCACHE:-}" ]]; then
     cache_dir="$WECLAW_GOCACHE"
@@ -67,7 +68,7 @@ configure_go_cache() {
     cache_source="GOCACHE"
   else
     [[ -n "$host_os" ]] || host_os="$(go env GOHOSTOS)"
-    if [[ "$host_os" == "darwin" && -d "$shared_root" ]]; then
+    if [[ "$host_os" == "darwin" && -n "$shared_root" && -d "$shared_root" ]]; then
       [[ -w "$shared_root" ]] || fail "WeClaw 共享缓存根目录不可写：$shared_root"
       cache_dir="$shared_root/weclaw"
       cache_source="WeClaw Darwin 共享缓存"

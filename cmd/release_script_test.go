@@ -419,13 +419,23 @@ func TestReleaseScriptGoCachePrecedenceAndPortableFallback(t *testing.T) {
 			goFunc: `go() { case "$*" in "env GOHOSTOS") echo linux ;; "env GOCACHE") echo ` + shellQuote(fallback) + ` ;; *) return 9 ;; esac; }`,
 			expect: fallback,
 		},
+		{
+			name:   "darwin without shared root uses go default",
+			setup:  `unset WECLAW_GOCACHE GOCACHE WECLAW_SHARED_GOCACHE_ROOT`,
+			goFunc: `go() { case "$*" in "env GOHOSTOS") echo darwin ;; "env GOCACHE") echo ` + shellQuote(fallback) + ` ;; *) return 9 ;; esac; }`,
+			expect: fallback,
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			argRoot := sharedRoot
+			if test.name == "darwin without shared root uses go default" {
+				argRoot = ""
+			}
 			command := "WECLAW_RELEASE_SOURCE_ONLY=1 source " + shellQuote(script) + ` && ` +
 				test.setup + ` && ` + test.goFunc + ` && ` +
-				`configure_go_cache linux ` + shellQuote(sharedRoot) + ` && printf 'CACHE=%s\n' "$GOCACHE"`
+				`configure_go_cache "" ` + shellQuote(argRoot) + ` && printf 'CACHE=%s\n' "$GOCACHE"`
 			output := runReleaseScriptTestCommand(t, "", "bash", "-c", command)
 			if !strings.Contains(output, "CACHE="+test.expect+"\n") {
 				t.Fatalf("configured cache output=%q, want %q", output, test.expect)

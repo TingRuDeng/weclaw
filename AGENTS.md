@@ -37,6 +37,7 @@ ai_summary:
 - CLI 和服务入口：`cmd/`
 - 跨平台消息业务：`messaging/`
 - Agent 接入：`agent/`
+- Antigravity Sidecar 与桥接：`internal/antigravity/`、`contrib/antigravity-plugin/weclaw-ag/`
 - Codex OAuth 账户存储：`codexauth/`
 - 平台 adapter：`wechat/`、`feishu/`、`platform/`
 - 配置结构：`config/config.go`
@@ -55,7 +56,8 @@ ai_summary:
 - Codex 消息 route 的 binding 只表示当前窗口选择，不再授予或排斥写入。v14 的 `preparing/ready` 继续记录 follower observer 同步状态并兼容旧版本回滚，但不参与普通消息授权；Host 与目标 thread 可读后立即提交 binding，历史回放、任务卡或 observer 失败只标记“进度同步已降级”。普通输入每次按权威 `thread/read` 决定 active→带 `expectedTurnId` 的 `turn/steer`、idle→`turn/start`，状态竞态重读后只提交同一输入一次；写后结果未知只用 turn/items 基线与消息摘要核对，无法证明时不自动重试、不排队、不保存完整输入。多 route 各自接收进度、交互展示和终态，审批/问答由 `(thread, turn, request)` broker 只提交一次。`/cx release` 先持久化 route tombstone，在没有其他观察者或活动任务时只执行 `thread/unsubscribe`，不停止 turn 或 Host；重启按 Host authority → history/interaction replay → observer readiness → terminal outbox 恢复。
 - `weclaw codex app` 默认正常打开官方 App；显式 shared 才准备旧适配入口。app --restore 仅恢复保护备份中仍匹配应用值的启动变量，保留后改值，不退出 App。native CLI 不依赖服务 API 或 lifetime frontend lease。旧 shared 保留签名 Node、工具 pipe/MCP 刷新，显式 daemon 保留 local-daemon 检查；所有模式不删除历史数据库或锁。
 - 服务未运行时，`stop --force` 与 `restart --force` 通过离线受控事务先持 frontend/启动/运行锁并记录 pending journal，再停止受管 Codex Host 并在启动前完成恢复验证；失败保留 pending，普通启动不得绕过 pending。旧版无协调接口服务返回 404 时直接拒绝且不自动停服。
-- `codexauth/` 管理 shared-host 级 Codex ChatGPT OAuth profile：系统凭据库优先、受保护文件显式降级；在线切换由 `agent/codex_account.go` 在 task/lease/thread 空闲门禁内停止和验证真实受管 Host，不能修改窗口 workspace/thread binding。
+- `codexauth/` 管理 shared-host 级 Codex ChatGPT OAuth profile：系统凭据库优先（对超过 macOS 4 KB 单条限制的 OAuth 快照自动分片与 SHA-256 校验，区分容量超限诊断）、受保护文件显式降级；在线切换由 `agent/codex_account.go` 在 task/lease/thread 空闲门禁内停止和验证真实受管 Host，不能修改窗口 workspace/thread binding。
+- `internal/antigravity/` 与 `weclaw ag-sidecar` 负责本机私有 socket 与 Antigravity 官方桌面进程通信，`messaging/` 中 `/ag` 仅在已授权飞书私聊提供列表、绑定、转发与状态查询；撤销飞书用户授权或热重载配置时须同步清理绑定与后台观察器。
 - `feishu/` 负责飞书事件、会话范围、卡片、按钮和审批；`wechat/` 与 `ilink/` 负责微信个人号接入。
 - 全新配置不默认启用消息平台；未选择平台时 `doctor` 警告而 `start` 以 API-only 模式常驻。微信扫码只由显式 `weclaw wechat login` 触发；旧微信凭证在首次启动时迁移为显式启用，飞书已启用时不隐式同时启用微信。
 - 持久配置缺少 `api_token` 时，`start` 与 `doctor --fix` 一次性生成并原子保存强随机 Token；普通配置读取和普通 `doctor` 只读，`WECLAW_API_TOKEN` 只做运行态覆盖且不得经配置更新写回。

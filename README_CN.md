@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/TingRuDeng/weclaw/actions/workflows/ci.yml/badge.svg)](https://github.com/TingRuDeng/weclaw/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/TingRuDeng/weclaw)](https://github.com/TingRuDeng/weclaw/releases/latest)
-[![Go](https://img.shields.io/badge/Go-1.26.9-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Go](https://img.shields.io/badge/Go-1.26.11-00ADD8?logo=go&logoColor=white)](go.mod)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-black)](https://github.com/TingRuDeng/weclaw/releases/latest)
 [![License](https://img.shields.io/github/license/TingRuDeng/weclaw)](LICENSE)
 
@@ -17,8 +17,8 @@
 - **远程同步本地任务**：离开电脑后，从微信或飞书继续 Codex、Claude 会话。
 - **上下文不中断**：复用 Codex workspace/thread 和 Claude ACP session，不把每条消息当成新对话。
 - **过程可见、结果可达**：飞书使用 CardKit 实时更新，微信提供输入状态和任务结果。
-- **共享原任务**：macOS App 共享适配保留官方工具与界面，消息端和官方 CLI 连接同一个会话服务。
-- **安全边界可配置**：平台或机器人用户白名单、工作目录白名单、审计日志和 Codex 权限档位均可独立配置；个人的多个已授权账号具有相同管理能力。
+- **共享原任务**：macOS App 共享适配保留官方工具与界面，消息端和官方 CLI 连接同一个会话服务；配合配套 IDE 插件与 `weclaw ag-sidecar` 可在飞书私聊桥接 Antigravity 桌面会话（`/ag`）。
+- **安全边界可配置**：平台或机器人用户白名单、管理员私聊授权变更、审计日志和 Codex 权限档位均可独立配置；个人的多个已授权账号具有相同管理能力。
 
 ## 快速开始
 
@@ -252,7 +252,7 @@ WeClaw 通过 `platform` 抽象统一命令、会话、任务和审批，再按�
 | 命令 | 说明 |
 | --- | --- |
 | `/help`、`/status` | 查看帮助，或查看包含 WeClaw 版本号的运行态 |
-| `/cwd [路径]` | 查看或切换当前窗口工作目录；切换会同步 Agent 默认 cwd，未获 Registry 授权能力的兼容入口受工作目录白名单限制 |
+| `/cwd [路径]` | 查看当前工作目录；已在机器人私聊通过身份校验的账号可切换并记录审计日志 |
 | `/new` | 为当前默认 Agent 明确新建会话；默认 Agent 为 Codex 时同时绑定 |
 | `/model`、`/reasoning` | 已绑定时查看或切换当前会话配置；未绑定时查看或切换新会话默认值 |
 | `/fast [on|off]` | 查看或切换当前 Codex 会话速度；未绑定时切换新会话默认速度 |
@@ -273,6 +273,7 @@ WeClaw 通过 `platform` 抽象统一命令、会话、任务和审批，再按�
 | `/cc session remove <编号\|sessionId>`、`/cc session restore <sessionId>` | 已授权账号私聊隐藏或恢复 WeClaw 中的 Claude 会话导航，不删除历史 |
 | `/cc workspace add <路径>`、`/cc workspace remove <编号\|路径>` | 已授权账号私聊登记或从 WeClaw 导航隐藏 Claude 工作目录 |
 | `/cx account`、`/cx account status` | 查看主机级 Codex 账号；已授权账号私聊可选择和切换 |
+| `/ag help` | 在飞书私聊中查看并使用 Antigravity 桌面桥接命令（需配合 `weclaw ag-sidecar`） |
 | `/update`、`/restart [--force]` | 已授权账号在机器人私聊中远程更新或重启 WeClaw |
 
 <details>
@@ -296,6 +297,15 @@ WeClaw 通过 `platform` 抽象统一命令、会话、任务和审批，再按�
 `/cc whoami`、`/cc ls`、`/cc cd <编号|..>`、`/cc switch <编号|sessionId>`、`/cc new`、`/cc rename current|<编号> <名称>`、`/cc workspace add|remove`、`/cc pwd`、`/cc status`、`/cc quota`、`/cc model status|ls|reset`。其中 `/cc cd` 进入工作空间或返回工作空间列表；`/cc status` 统一展示 binding、共享 ClaudeHost 和 writer 状态；`/cc model status` 查看后续新建 Claude 会话的默认配置，`/cc model reset` 清除该默认配置，当前绑定会话请用 `/model`、`/reasoning`。`/cc owner`、`/cc cli` 已停用。
 
 `/cc quota` 复用本机 Claude Code OAuth 登录读取 5 小时、7 天和模型分项额度，且不发送模型请求；WeClaw 会优先兼容 Claude Code 旧版 Keychain/凭据文件并请求其 Anthropic 用量接口，凭据不可读或请求失败时再回退到短生命周期的 Claude 原生 `get_usage` 控制查询。Token 只在内存中发送到固定的 Anthropic 地址，不写日志、不持久化，也不会跟随重定向。相关凭据格式、用量接口和结构化控制能力都不是稳定公开契约，后续 Claude Code 版本可能调整；API key、Bedrock、Vertex 或缺少 profile 权限时只会返回“订阅额度不可用”。
+
+</details>
+
+<details>
+<summary>Antigravity（/ag）飞书私聊桥接</summary>
+
+`/ag ls`（或 `/ag`）列出本机 Antigravity 项目与会话，`/ag <编号>` / `/ag switch <会话ID>` 绑定目标桌面会话，`/ag new` 新建会话，`/ag status` 查看当前绑定与桥接状态，`/ag release` 解除当前飞书私聊窗口绑定并停止同步，`/ag help` 查看完整用法。
+
+Antigravity 桥接需通过随仓配套插件（`contrib/antigravity-plugin/weclaw-ag`）启动 `weclaw ag-sidecar`，仅对已授权飞书私聊开放。
 
 </details>
 
@@ -443,7 +453,7 @@ weclaw version
 服务未运行时，普通 native restart 直接启动 WeClaw，不检查 App 是否关闭。显式旧模式保留外部 Host 检查。显式 --force 对所有模式继续表示退出 App、按实时 UID/PGID/启动时间/原始 argv 指纹复核并停止当前用户 Codex Host；无法证明身份或停止结果时保留恢复记录并报错。
 从尚不支持协调接口的旧版本（例如 v0.1.245）升级时，可以直接执行 `weclaw restart --force`；只需要停止时使用 `weclaw stop --force`，更新并重启也支持 `weclaw update --restart --force`。新 CLI 会先记录恢复状态、核实并停止旧 WeClaw，再退出 Codex App、停止 Host，最后按命令需要启动新版并等待 Host 验证完成，不再要求手动执行 stop/start/restart 三步迁移。受控 `weclaw codex cli` 仍需先退出。若中途失败，保留恢复记录，重新执行 `stop --force` 或 `restart --force` 即可继续；普通启动不会越过未完成的停止阶段。systemd 管理的旧服务由 `weclaw.service` 停止和重新启动，要求 `KillMode=process`。
 
-未使用 `--force` 的旧版迁移仍要求 App/CLI 已退出，且旧排空接口确认没有活动任务；不具备排空接口的旧版应使用上述强制迁移。CLI 不会把 HTTP 404 当作 JSON，也不会向不存在的旧事务发送补偿请求。
+未使用 `--force` 升级尚不支持 `/api/runtime/restart/prepare` 协调接口的旧版本时，HTTP 404 会直接安全失败，不停止任何进程、不把 404 当作 JSON 解析，也不向旧接口发送补偿请求；此类旧版本请先手动停止旧服务或使用上述显式 `--force` 迁移。
 
 ## 从源码构建
 
@@ -454,7 +464,7 @@ go build -o weclaw .
 ./weclaw --help
 ```
 
-仓库当前使用 Go 1.26.9。当前没有发布可公开拉取、且与本维护版同步的容器镜像。
+仓库当前使用 Go 1.26.11。当前没有发布可公开拉取、且与本维护版同步的容器镜像。
 
 打包和发布分两步，发布前可以先更新本机进行真机验证：
 

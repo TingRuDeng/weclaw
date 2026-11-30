@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/TingRuDeng/weclaw/actions/workflows/ci.yml/badge.svg)](https://github.com/TingRuDeng/weclaw/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/TingRuDeng/weclaw)](https://github.com/TingRuDeng/weclaw/releases/latest)
-[![Go](https://img.shields.io/badge/Go-1.26.9-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Go](https://img.shields.io/badge/Go-1.26.11-00ADD8?logo=go&logoColor=white)](go.mod)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-black)](https://github.com/TingRuDeng/weclaw/releases/latest)
 [![License](https://img.shields.io/github/license/TingRuDeng/weclaw)](LICENSE)
 
@@ -17,8 +17,8 @@ Use local Codex and Claude through WeChat and Feishu, preserving workspaces and 
 - **Synchronize local work remotely**: continue Codex and Claude sessions from WeChat or Feishu after leaving your computer.
 - **Keep the original context**: reuse Codex workspaces/threads and Claude ACP sessions instead of starting a new conversation for every message.
 - **See progress and receive results**: Feishu uses CardKit updates, while WeChat provides typing state and task results.
-- **Share the original task**: the macOS App adapter preserves official tools and interfaces while messaging clients and the official CLI connect to the same session service.
-- **Configure security boundaries**: platform or bot user allowlists, workspace roots, audit logs, and Codex permission levels are independent controls; one person's authorized accounts have the same management capability.
+- **Share the original task**: the macOS App adapter preserves official tools and interfaces while messaging clients and the official CLI connect to the same session service; with the companion IDE plugin and `weclaw ag-sidecar`, Feishu direct chats can also bridge Antigravity desktop sessions (`/ag`).
+- **Configure security boundaries**: platform or bot user allowlists, direct-chat authorized controls, audit logs, and Codex permission levels are independent controls; one person's authorized accounts have the same management capability.
 
 ## Quick Start
 
@@ -252,7 +252,7 @@ WeClaw uses the `platform` abstraction to share commands, sessions, tasks, and a
 | Command | Description |
 | --- | --- |
 | `/help`, `/status` | Show help or runtime status including the WeClaw version |
-| `/cwd [path]` | Show or switch the current frontend workspace; switching also updates Agent default cwd values, while compatibility paths without a Registry authorization capability remain confined to allowed workspace roots |
+| `/cwd [path]` | Show the current workspace; an authorized identity in a direct chat may switch it and record an audit log entry |
 | `/new` | Explicitly create a session for the current default agent; also bind it when Codex is the default |
 | `/model`, `/reasoning` | Show or change the bound session configuration, or the new-session defaults when no session is bound |
 | `/fast [on|off]` | Show or change the bound Codex session speed, or the new-session default when no session is bound |
@@ -273,6 +273,7 @@ WeClaw uses the `platform` abstraction to share commands, sessions, tasks, and a
 | `/cc session remove <number\|sessionId>`, `/cc session restore <sessionId>` | Hide or restore Claude session navigation from an authorized direct chat without deleting history |
 | `/cc workspace add <path>`, `/cc workspace remove <number\|path>` | Register or hide a Claude working directory from an authorized direct chat |
 | `/cx account`, `/cx account status` | Inspect the host-level Codex account; authorized direct messages may select and switch |
+| `/ag help` | Inspect and use Antigravity desktop bridge commands in a Feishu direct chat (with `weclaw ag-sidecar`) |
 | `/update`, `/restart [--force]` | Remotely update or restart WeClaw from an authorized direct message |
 
 <details>
@@ -296,6 +297,15 @@ Other commands: `/cx whoami`, `/cx ls`, `/cx ..`, `/cx cd <workspace|..>`, `/cx 
 `/cc whoami`, `/cc ls`, `/cc cd <number|..>`, `/cc switch <number|sessionId>`, `/cc new`, `/cc rename current|<number> <name>`, `/cc workspace add|remove`, `/cc pwd`, `/cc status`, `/cc quota`, `/cc model status|ls|reset`. `/cc cd` enters a workspace or returns to the workspace list. `/cc status` is the unified binding, shared-ClaudeHost, and writer view. `/cc model status` shows defaults for newly created Claude sessions, while `/cc model reset` clears them; use `/model` and `/reasoning` for the bound session. `/cc owner` and `/cc cli` are disabled.
 
 `/cc quota` reuses the local Claude Code OAuth login to read the 5-hour, 7-day, and model-scoped limits without sending a model request. WeClaw first supports Claude Code's legacy Keychain/credentials file and its Anthropic usage endpoint, then falls back to a short-lived native `get_usage` control query when those credentials are unavailable or the request fails. The token is kept in memory, sent only to the fixed Anthropic endpoint, never logged or persisted, and never forwarded through redirects. These credential, endpoint, and structured-control contracts are not stable public APIs and may change in later Claude Code releases. API key, Bedrock, Vertex, and sessions without profile scope report that subscription limits are unavailable.
+
+</details>
+
+<details>
+<summary>Antigravity (/ag) Feishu direct-chat bridge</summary>
+
+`/ag ls` (or `/ag`) lists local Antigravity projects and sessions, `/ag <number>` / `/ag switch <sessionId>` binds a desktop session, `/ag new` creates a session, `/ag status` inspects the active binding and bridge state, `/ag release` unbinds the current Feishu direct chat and stops synchronization, and `/ag help` prints full usage.
+
+Antigravity bridging runs via `weclaw ag-sidecar` paired with the bundled plugin (`contrib/antigravity-plugin/weclaw-ag`) and is restricted to authorized Feishu direct chats.
 
 </details>
 
@@ -441,7 +451,7 @@ The bundled `service/weclaw.service` uses `KillMode=process`, so systemd signals
 With the service stopped, ordinary native restart starts WeClaw without requiring App to close. Explicit legacy modes retain external Host checks. In every mode, explicit --force continues to authorize quitting App and stopping current-user Codex Hosts after fresh UID, PGID, start-time, and raw-argv fingerprint verification. Uncertain identity or stop outcomes retain recovery records and return an error.
 When upgrading a service without the coordinated endpoint, such as v0.1.245, run `weclaw restart --force` directly. Use `weclaw stop --force` to stop only, or `weclaw update --restart --force` to update and restart. The new CLI journals recovery intent, verifies and stops the old WeClaw process, quits Codex App, stops the Hosts, and then starts the new service and waits for Host verification when requested. The manual stop/start/restart migration is no longer required. Controlled `weclaw codex cli` sessions must still be closed first. If interrupted, the journal remains and another `stop --force` or `restart --force` resumes recovery; ordinary startup cannot bypass an incomplete stop. A systemd-managed legacy service uses `weclaw.service` with `KillMode=process`.
 
-Without `--force`, legacy migration still requires App/CLI absence and a drain endpoint that proves no active tasks. Versions without that endpoint require the force migration above. HTTP 404 is treated as capability negotiation, with no JSON parsing or compensation request to the missing transaction endpoint.
+Without `--force`, upgrading a legacy service that lacks `/api/runtime/restart/prepare` fails safely on HTTP 404 without stopping any process, parsing 404 as JSON, or sending a compensating request; stop such legacy services manually first or use the explicit `--force` migration above.
 
 ## Build from Source
 
@@ -452,7 +462,7 @@ go build -o weclaw .
 ./weclaw --help
 ```
 
-The repository currently uses Go 1.26.9. No publicly pullable container image is currently published in sync with this maintained distribution.
+The repository currently uses Go 1.26.11. No publicly pullable container image is currently published in sync with this maintained distribution.
 
 `scripts/release.sh` is the only authoritative stable-release entrypoint. The manual GitHub Actions Release workflow checks out clean `main` and delegates to that script instead of maintaining a second test, build, or upload pipeline. GitHub Release remains authoritative for versions and builds; CI and the release script build and upload only `weclaw_darwin_arm64`, `weclaw_linux_amd64`, and their original `checksums.txt`. Only after that release is public and verified are reversible `.gz` representations of both binaries, plus the same original checksums, mirrored to [Gitee](https://gitee.com/jimdeng891/weclaw). CI and Linux inject `GITEE_TOKEN`; a local macOS release falls back to the `weclaw-gitee-release` login-keychain item when the environment variable is absent. Before any Git push, the mirror validates the token against the exact target repository through an Authorization header stored only in its protected temporary directory. The mirror checks final attachment names and counts after upload without downloading the same files again; installers and updaters still verify the selected binary against the authoritative checksum. A mirror failure visibly fails the release job without deleting the already verified GitHub Release; the manual `Repair Gitee Mirror` workflow idempotently resumes missing attachments from that GitHub Release and rechecks the attachment inventory.
 
