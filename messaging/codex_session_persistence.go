@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/fastclaw-ai/weclaw/internal/securefile"
 )
 
 func (s *codexSessionStore) load() {
@@ -313,29 +315,5 @@ func (s *codexSessionStore) snapshotCodexSessionState() (string, codexSessionSta
 }
 
 func writeCodexSessionStateFile(filePath string, data []byte) error {
-	tmpFile, err := os.CreateTemp(filepath.Dir(filePath), filepath.Base(filePath)+".*.tmp")
-	if err != nil {
-		return fmt.Errorf("创建临时状态文件: %w", err)
-	}
-	tmpName := tmpFile.Name()
-	defer os.Remove(tmpName)
-	if err := tmpFile.Chmod(0o600); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("设置临时状态文件权限: %w", err)
-	}
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("写入临时状态文件: %w", err)
-	}
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("同步临时状态文件: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		return fmt.Errorf("关闭临时状态文件: %w", err)
-	}
-	if err := os.Rename(tmpName, filePath); err != nil {
-		return fmt.Errorf("替换状态文件: %w", err)
-	}
-	return nil
+	return securefile.Write(filePath, data)
 }

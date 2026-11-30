@@ -4,9 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/fastclaw-ai/weclaw/internal/securefile"
 )
 
 func (s *claudeSessionStore) loadLocked() error {
@@ -123,40 +124,12 @@ func persistClaudeSessionState(path string, state claudeSessionState) error {
 	if path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("创建 Claude 状态目录失败: %w", err)
-	}
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return fmt.Errorf("编码 Claude 状态失败: %w", err)
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".claude-sessions-*.tmp")
-	if err != nil {
-		return fmt.Errorf("创建 Claude 状态临时文件失败: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := writeClaudeSessionTemp(tmp, data); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := securefile.Write(path, data); err != nil {
 		return fmt.Errorf("替换 Claude 状态文件失败: %w", err)
 	}
 	return nil
-}
-
-func writeClaudeSessionTemp(tmp *os.File, data []byte) error {
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	return tmp.Close()
 }

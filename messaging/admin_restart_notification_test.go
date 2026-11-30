@@ -330,3 +330,42 @@ func (p *adminRestartNotifyPlatform) NewReplier(chatID string) platform.Replier 
 	p.chatID = chatID
 	return p.reply
 }
+
+func TestWriteAdminRestartNotificationsUsesAtomic0600AndRejectsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state", adminRestartNotificationFile)
+	origPathFn := adminRestartNotificationPathFunc
+	adminRestartNotificationPathFunc = func() (string, error) { return path, nil }
+	defer func() { adminRestartNotificationPathFunc = origPathFn }()
+
+	if err := writeAdminRestartNotifications([]adminRestartNotification{{
+		Platform: platform.PlatformFeishu, AccountID: "cli_a", ChatID: "chat-1",
+	}}); err != nil {
+		t.Fatalf("writeAdminRestartNotifications() error = %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("notification mode=%o, want 0600", info.Mode().Perm())
+	}
+
+	target := filepath.Join(dir, "outside.json")
+	if err := os.WriteFile(target, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAdminRestartNotifications([]adminRestartNotification{{ChatID: "evil"}}); err == nil {
+		t.Fatal("writeAdminRestartNotifications() accepted symlink")
+	}
+	data, err := os.ReadFile(target)
+	if err != nil || string(data) != "keep" {
+		t.Fatalf("symlink target modified: data=%q err=%v", data, err)
+	}
+}

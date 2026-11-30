@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fastclaw-ai/weclaw/internal/securefile"
 	"github.com/fastclaw-ai/weclaw/platform"
 )
 
@@ -117,13 +118,10 @@ func loadAdminRestartNotifications() ([]adminRestartNotification, error) {
 	return notifications, nil
 }
 
-// writeAdminRestartNotifications 以受限权限写入待通知记录，避免泄露本地状态。
+// writeAdminRestartNotifications 以受限权限原子写入待通知记录，避免泄露本地状态或跟随符号链接。
 func writeAdminRestartNotifications(notifications []adminRestartNotification) error {
 	path, err := adminRestartNotificationPathFunc()
 	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(notifications, "", "  ")
@@ -131,7 +129,7 @@ func writeAdminRestartNotifications(notifications []adminRestartNotification) er
 		return err
 	}
 	data = append(data, '\n')
-	return os.WriteFile(path, data, 0o600)
+	return securefile.Write(path, data)
 }
 
 // replaceAdminRestartNotifications 用发送失败的记录替换原文件，成功发送后清理文件。

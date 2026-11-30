@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/fastclaw-ai/weclaw/internal/securefile"
 )
 
 const (
@@ -106,9 +107,6 @@ func (s *codexInputAttemptStore) saveLocked() error {
 	if s.filePath == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o700); err != nil {
-		return fmt.Errorf("创建 Codex 输入交付状态目录: %w", err)
-	}
 	state := codexInputAttemptState{
 		Version: codexInputAttemptStateVersion, Attempts: sortedCodexInputAttemptRecords(s.records),
 		Updated: time.Now().UTC().Format(time.RFC3339Nano),
@@ -117,7 +115,7 @@ func (s *codexInputAttemptStore) saveLocked() error {
 	if err != nil {
 		return fmt.Errorf("编码 Codex 输入交付状态: %w", err)
 	}
-	return writeAgentSessionStateAtomically(s.filePath, data)
+	return securefile.Write(s.filePath, data)
 }
 
 func (s *codexInputAttemptStore) load() error {

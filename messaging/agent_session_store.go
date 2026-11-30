@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fastclaw-ai/weclaw/internal/securefile"
 )
 
 const agentSessionStateVersion = 1
@@ -158,36 +160,12 @@ func saveAgentSessionSelections(filePath string, selections map[string]string) e
 	if filePath == "" {
 		return fmt.Errorf("会话 Agent 状态文件未配置")
 	}
-	if err := os.MkdirAll(filepath.Dir(filePath), 0o700); err != nil {
-		return fmt.Errorf("创建会话 Agent 状态目录失败: %w", err)
-	}
 	state := agentSessionState{Version: agentSessionStateVersion, Selections: selections, Updated: time.Now().UTC().Format(time.RFC3339)}
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return fmt.Errorf("编码会话 Agent 状态失败: %w", err)
 	}
-	return writeAgentSessionStateAtomically(filePath, data)
-}
-
-func writeAgentSessionStateAtomically(filePath string, data []byte) error {
-	tmpFile, err := os.CreateTemp(filepath.Dir(filePath), filepath.Base(filePath)+".*.tmp")
-	if err != nil {
-		return fmt.Errorf("创建会话 Agent 临时文件失败: %w", err)
-	}
-	tmpName := tmpFile.Name()
-	defer os.Remove(tmpName)
-	if err := tmpFile.Chmod(0o600); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("设置会话 Agent 文件权限失败: %w", err)
-	}
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("写入会话 Agent 状态失败: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		return fmt.Errorf("关闭会话 Agent 状态失败: %w", err)
-	}
-	if err := os.Rename(tmpName, filePath); err != nil {
+	if err := securefile.Write(filePath, data); err != nil {
 		return fmt.Errorf("替换会话 Agent 状态失败: %w", err)
 	}
 	return nil

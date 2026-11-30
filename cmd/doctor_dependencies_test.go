@@ -69,6 +69,49 @@ func TestDoctorDependenciesPreserveSQLiteQuickCheckFailure(t *testing.T) {
 	}
 }
 
+func TestDoctorDependenciesHonorCodexSQLiteHome(t *testing.T) {
+	codexHome := t.TempDir()
+	sqliteHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(sqliteHome, "state_5.sqlite"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Agents["codex"] = config.AgentConfig{
+		Type:    "acp",
+		Command: "codex",
+		Env:     map[string]string{"CODEX_SQLITE_HOME": sqliteHome},
+	}
+	var checkedDB string
+	deps := testDoctorDeps()
+	deps.codexHome = func(*config.Config) string { return codexHome }
+	deps.lookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
+	deps.commandOutput = func(_ context.Context, command string, args ...string) (string, error) {
+		if strings.HasSuffix(command, "/sqlite3") {
+			checkedDB = args[len(args)-2]
+			return "ok", nil
+		}
+		return "v22.18.0", nil
+	}
+
+	result, ok := findResult(checkDoctorDependencies(cfg, deps), "Codex session catalog")
+	if !ok || result.Status != doctorOK {
+		t.Fatalf("result=%#v ok=%t, want doctorOK", result, ok)
+	}
+	if checkedDB != filepath.Join(sqliteHome, "state_5.sqlite") {
+		t.Fatalf("checked db=%q, want state_5.sqlite under CODEX_SQLITE_HOME", checkedDB)
+	}
+
+	cfg.Agents["codex"] = config.AgentConfig{
+		Type:    "acp",
+		Command: "codex",
+		Env:     map[string]string{"CODEX_SQLITE_HOME": "relative/sqlite"},
+	}
+	relResult, relOK := findResult(checkDoctorDependencies(cfg, deps), "Codex session catalog")
+	if !relOK || relResult.Status != doctorWarn || !strings.Contains(relResult.Detail, "CODEX_SQLITE_HOME") {
+		t.Fatalf("relResult=%#v ok=%t, want relative CODEX_SQLITE_HOME warning", relResult, relOK)
+	}
+}
+
 func TestDoctorDependenciesFailConfiguredCodexWithoutAppServer(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Agents["codex"] = config.AgentConfig{Type: "acp", Command: "codex"}

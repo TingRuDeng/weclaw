@@ -225,12 +225,18 @@ func checkCodexSessionCatalog(relevant bool, cfg *config.Config, deps doctorDeps
 	if deps.codexHome != nil {
 		codexHome = strings.TrimSpace(deps.codexHome(cfg))
 	}
-	dbPath := filepath.Join(codexHome, "state_5.sqlite")
-	if codexHome == "" {
+	sqliteDir := defaultDoctorCodexSQLiteHome(cfg, codexHome)
+	if sqliteDir == "" {
 		result.Status = doctorOK
 		result.Detail = sqlitePath
 		return result
 	}
+	if !filepath.IsAbs(sqliteDir) {
+		result.Status = doctorWarn
+		result.Detail = sqlitePath + "; CODEX_SQLITE_HOME 必须是绝对路径"
+		return result
+	}
+	dbPath := filepath.Join(sqliteDir, "state_5.sqlite")
 	if _, err := os.Stat(dbPath); err != nil {
 		if os.IsNotExist(err) {
 			result.Status = doctorOK
@@ -285,6 +291,20 @@ func defaultDoctorCodexHome(cfg *config.Config) string {
 		return ""
 	}
 	return filepath.Join(home, ".codex")
+}
+
+func defaultDoctorCodexSQLiteHome(cfg *config.Config, codexHome string) string {
+	if cfg != nil {
+		if agentCfg, ok := cfg.Agents["codex"]; ok {
+			if value := strings.TrimSpace(agentCfg.Env["CODEX_SQLITE_HOME"]); value != "" {
+				return value
+			}
+		}
+	}
+	if value := strings.TrimSpace(os.Getenv("CODEX_SQLITE_HOME")); value != "" {
+		return value
+	}
+	return strings.TrimSpace(codexHome)
 }
 
 func checkSimpleDependency(deps doctorDeps, resultName, command string, missingStatus doctorStatus, missingDetail string) doctorResult {

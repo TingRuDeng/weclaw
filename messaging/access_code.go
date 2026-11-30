@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/fastclaw-ai/weclaw/internal/securefile"
 	"github.com/fastclaw-ai/weclaw/platform"
 )
 
@@ -208,42 +209,14 @@ func saveAccessCodeState(filePath string, state accessCodeState) error {
 	}
 	state.Version = 1
 	state.Updated = time.Now().UTC().Format(time.RFC3339)
-	if err := os.MkdirAll(filepath.Dir(filePath), 0o700); err != nil {
-		return fmt.Errorf("创建授权码状态目录失败: %w", err)
-	}
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return fmt.Errorf("编码授权码状态失败: %w", err)
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(filePath), ".access-codes-*.tmp")
-	if err != nil {
-		return fmt.Errorf("创建授权码临时文件失败: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := writeAccessCodeTemp(tmp, data); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, filePath); err != nil {
+	if err := securefile.Write(filePath, data); err != nil {
 		return fmt.Errorf("替换授权码状态失败: %w", err)
 	}
 	return nil
-}
-
-func writeAccessCodeTemp(tmp *os.File, data []byte) error {
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	return tmp.Close()
 }
 
 func findAccessRecord(state accessCodeState, platformName string, userID string, now time.Time) (accessCodeRecord, bool) {

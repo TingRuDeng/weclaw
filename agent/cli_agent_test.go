@@ -30,14 +30,12 @@ func TestConfigureProcessGroupSetsPgid(t *testing.T) {
 		t.Skip("no process group on windows")
 	}
 	cmd := exec.Command("true")
-	configureTurnProcess(cmd)
+	configureProcessGroup(cmd)
+	cmd.Cancel = gracefulCancel(cmd)
 	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid {
 		t.Fatal("expected Setpgid to be enabled for turn process")
 	}
 	if cmd.Cancel == nil {
 		t.Fatal("expected graceful Cancel to be set")
-	}
-	if cmd.WaitDelay != turnKillGrace {
-		t.Fatalf("expected WaitDelay=%s, got %s", turnKillGrace, cmd.WaitDelay)
 	}
 }

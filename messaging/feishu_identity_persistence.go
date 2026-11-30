@@ -4,8 +4,9 @@ import (
 	"encoding/json"
 	"log"
 	"os"
-	"path/filepath"
 	"time"
+
+	"github.com/fastclaw-ai/weclaw/internal/securefile"
 )
 
 func (s *feishuIdentityStore) load() {
@@ -85,9 +86,6 @@ func (s *feishuIdentityStore) snapshot() (feishuIdentityState, string) {
 }
 
 func writeFeishuIdentityState(filePath string, state feishuIdentityState) error {
-	if err := os.MkdirAll(filepath.Dir(filePath), 0o700); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
@@ -96,26 +94,5 @@ func writeFeishuIdentityState(filePath string, state feishuIdentityState) error 
 }
 
 func writeAtomic0600(filePath string, data []byte) error {
-	tmpFile, err := os.CreateTemp(filepath.Dir(filePath), filepath.Base(filePath)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmpFile.Name()
-	defer os.Remove(tmpName)
-	if err := tmpFile.Chmod(0o600); err != nil {
-		_ = tmpFile.Close()
-		return err
-	}
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		return err
-	}
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
-		return err
-	}
-	if err := tmpFile.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, filePath)
+	return securefile.Write(filePath, data)
 }

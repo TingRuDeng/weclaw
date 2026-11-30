@@ -109,10 +109,8 @@ func TestNativeCodexProviderPreparationDoesNotReadHistoricalSQLite(t *testing.T)
 		Env: map[string]string{"CODEX_HOME": newShortCodexHome(t), "CODEX_SQLITE_HOME": filepath.Join(t.TempDir(), "missing")}})
 	a.codexHostMode = "native"
 	a.rpcCall = func(_ context.Context, method string, _ interface{}) (json.RawMessage, error) {
-		if method != "config/read" {
-			t.Fatalf("unexpected method %s", method)
-		}
-		return json.RawMessage(`{"config":{"model_provider":"openai"}}`), nil
+		t.Fatalf("native provider preparation must not invoke RPC %s", method)
+		return nil, nil
 	}
 	_, err := a.PrepareCodexThread(context.Background(), CodexRuntimeRequest{
 		Ref: CodexThreadRef{ThreadID: "01900000-0000-7000-8000-000000000001"}, WorkspaceRoot: t.TempDir(),

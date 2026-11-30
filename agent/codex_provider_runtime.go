@@ -38,6 +38,11 @@ func (a *ACPAgent) prepareCodexThreadProviderLocked(ctx context.Context, req Cod
 	if !codexThreadIDPattern.MatchString(threadID) {
 		return result, fmt.Errorf("Codex thread ID 无效")
 	}
+	if a.codexHostMode == codexHostModeNative {
+		// Native resume owns provider compatibility. Never start the daemon or
+		// send a wasted config/read RPC as a side effect of selection/turn prep.
+		return result, nil
+	}
 	if err := a.ensureStarted(ctx); err != nil {
 		return result, fmt.Errorf("启动 Codex Host 以读取当前 provider: %w", err)
 	}
@@ -47,11 +52,6 @@ func (a *ACPAgent) prepareCodexThreadProviderLocked(ctx context.Context, req Cod
 		return result, err
 	}
 	result.Provider = provider
-	if a.codexHostMode == codexHostModeNative {
-		// Native resume owns provider compatibility. Never rewrite history or
-		// restart the user's execution service as a side effect of selection.
-		return result, nil
-	}
 	if req.PendingFirstTurn {
 		a.rememberCodexThreadProvider(threadID, provider)
 		return result, nil
