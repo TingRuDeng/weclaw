@@ -169,6 +169,7 @@ func (h *Handler) detachCodexFrontendTaskInternal(
 	}
 
 	task.detached = true
+	discardedPending := task.pending
 	task.pending = pendingAgentTask{}
 	task.pendingSteering = false
 	next, _ := reduceTaskView(task.view, taskViewEvent{kind: taskViewClosed, at: time.Now()})
@@ -197,6 +198,7 @@ func (h *Handler) detachCodexFrontendTaskInternal(
 	interactionClaim.finish(true)
 	task.mu.Unlock()
 	h.tasks.mu.Unlock()
+	discardedPending.discard()
 	close(task.done)
 	var waitDone <-chan struct{}
 	if cancelWatcher != nil {

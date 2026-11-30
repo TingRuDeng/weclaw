@@ -47,3 +47,50 @@ func TestEnsureAgentStartedStopsLateAgentAfterShutdownBegins(t *testing.T) {
 func (a *stoppableFakeAgent) Chat(ctx context.Context, conversationID, message string) (string, error) {
 	return a.fakeAgent.Chat(ctx, conversationID, message)
 }
+
+func TestRegisterInitialDefaultAgentKeepsUserSelectedDefault(t *testing.T) {
+	h := newTestHandler()
+	h.SetDefaultAgentName("claude")
+	initial := &fakeAgent{info: agent.AgentInfo{Name: "codex"}}
+
+	h.RegisterInitialDefaultAgent("codex", initial)
+
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.defaultName != "claude" {
+		t.Fatalf("defaultName=%q, want user-selected claude", h.defaultName)
+	}
+	if h.agents["codex"] != initial {
+		t.Fatalf("agents[codex]=%T, want initial agent registered", h.agents["codex"])
+	}
+}
+
+func TestRegisterInitialDefaultAgentClaimsEmptyDefault(t *testing.T) {
+	h := newTestHandler()
+	initial := &fakeAgent{info: agent.AgentInfo{Name: "codex"}}
+
+	h.RegisterInitialDefaultAgent("codex", initial)
+
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.defaultName != "codex" {
+		t.Fatalf("defaultName=%q, want codex", h.defaultName)
+	}
+	if h.agents["codex"] != initial {
+		t.Fatalf("agents[codex]=%T, want initial agent registered", h.agents["codex"])
+	}
+}
+
+func TestRegisterInitialDefaultAgentReplacesSameNameDefault(t *testing.T) {
+	h := newTestHandler()
+	h.SetDefaultAgentName("codex")
+	initial := &fakeAgent{info: agent.AgentInfo{Name: "codex"}}
+
+	h.RegisterInitialDefaultAgent("codex", initial)
+
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.defaultName != "codex" || h.agents["codex"] != initial {
+		t.Fatalf("defaultName=%q agent=%T, want same-name initial agent registered", h.defaultName, h.agents["codex"])
+	}
+}

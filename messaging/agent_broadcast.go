@@ -22,6 +22,8 @@ type broadcastAgentsRequest struct {
 	replyWriter  platform.Replier
 	names        []string
 	message      string
+	input        agent.MessageInput
+	imageLease   *stagedImageLease
 	clientID     string
 	messageKey   string
 	trace        observability.TraceContext
@@ -44,14 +46,23 @@ func (h *Handler) broadcastToAgents(req broadcastAgentsRequest) {
 	results := make(chan broadcastAgentResult, len(req.names))
 	reply := newSerializedReplier(req.replyWriter)
 	for _, name := range req.names {
-		go h.runBroadcastAgent(req, reply, name, results)
+		if req.imageLease != nil {
+			req.imageLease.retain()
+		}
+		go h.runBroadcastAgent(req, reply, name, results, true)
 	}
 	for range req.names {
 		h.sendBroadcastAgentResult(req, reply, <-results)
 	}
 }
 
-func (h *Handler) runBroadcastAgent(req broadcastAgentsRequest, reply platform.Replier, name string, results chan<- broadcastAgentResult) {
+func (h *Handler) runBroadcastAgent(req broadcastAgentsRequest, reply platform.Replier, name string, results chan<- broadcastAgentResult, leaseRetained bool) {
+	req.input = normalizeAgentInput(req.input, req.message)
+	defer func() {
+		if leaseRetained && req.imageLease != nil {
+			req.imageLease.release()
+		}
+	}()
 	req.trace = req.trace.Branch(name)
 	req.ctx = observability.ContextWithTrace(req.ctx, req.trace)
 	h.recordTraceStage(req.trace, "agent.dispatched", "accepted", "agent="+name+" broadcast")
@@ -127,22 +138,38 @@ func (h *Handler) beginClaudeBroadcastRuntime(req broadcastAgentsRequest, name s
 	}
 	bindingSnapshot := claudeTaskBindingSnapshot{SessionID: binding.SessionID, Revision: binding.Revision}
 	key := h.agentExecutionKeyForRoute(req.userID, req.routeUserID, name, ag)
-	pending := pendingAgentTask{message: req.message, run: func() {
-		h.startAgentTask(agentTaskOptions{
-			ctx: req.ctx, platformName: req.platformName, accountID: req.accountID,
-			userID: req.userID, routeUserID: req.routeUserID, reply: reply,
-			agentName: name, message: req.message, replyPrefix: "[" + name + "] ",
-			agent: ag, progressCfg: h.resolveProgressConfigForAccount(req.platformName, req.accountID, name), trace: req.trace,
-		})
-	}}
+	pendingOpts := agentTaskOptions{
+		ctx: req.ctx, platformName: req.platformName, accountID: req.accountID,
+		userID: req.userID, routeUserID: req.routeUserID, reply: reply,
+		agentName: name, message: req.message, input: req.input, replyPrefix: "[" + name + "] ",
+		agent: ag, progressCfg: h.resolveProgressConfigForAccount(req.platformName, req.accountID, name), trace: req.trace,
+	}
+	retainedForPending := false
+	if req.imageLease != nil {
+		req.imageLease.retain()
+		retainedForPending = true
+		pendingOpts.imageLease = req.imageLease
+		pendingOpts.imageLeaseRetained = true
+	}
+	pending := pendingAgentTask{
+		message: req.message,
+		run:     func() { h.startAgentTask(pendingOpts) },
+		release: pendingOpts.releaseImageLease,
+	}
 	admission := h.beginOrQueueClaudeTask(ctx, key, activeTaskMeta{
 		owner: req.userID, routeUserID: req.routeUserID, agentName: name, message: req.message,
 		trace: req.trace.WithSession(binding.SessionID), sessionID: binding.SessionID,
 	}, pending)
 	if admission.status != activeTaskStarted {
 		unlockBinding()
+		if admission.status != activeTaskQueued && retainedForPending {
+			pendingOpts.releaseImageLease()
+		}
 		h.replyBroadcastAdmission(req, name, admission.status, results)
 		return broadcastAgentRuntime{}, false
+	}
+	if retainedForPending {
+		pendingOpts.releaseImageLease()
 	}
 	unlockBinding()
 	unlock := h.lockAgentExecution(key)
@@ -201,7 +228,12 @@ func (h *Handler) beginCodexBroadcastRuntime(req broadcastAgentsRequest, name st
 		return broadcastAgentRuntime{}, false
 	}
 	key := route.conversationID
-	pending := h.broadcastPendingCodexTask(req, name, ag, route, reply)
+	retainedForPending := false
+	if req.imageLease != nil {
+		req.imageLease.retain()
+		retainedForPending = true
+	}
+	pending := h.broadcastPendingCodexTask(req, name, ag, route, reply, retainedForPending)
 	writerRoute := codexTaskWriterRoute(req.platformName, req.accountID, reply)
 	admission := h.beginOrQueueActiveTask(ctx, key, activeTaskMeta{
 		owner: req.userID, routeUserID: req.routeUserID, agentName: name, message: req.message,
@@ -210,8 +242,14 @@ func (h *Handler) beginCodexBroadcastRuntime(req broadcastAgentsRequest, name st
 		interactionLease: interactionLease, detachCodexObserver: detachCodexObserver, trace: taskOpts.trace,
 	}, pending)
 	if admission.status != activeTaskStarted {
+		if admission.status != activeTaskQueued && retainedForPending {
+			req.imageLease.release()
+		}
 		h.replyBroadcastAdmission(req, name, admission.status, results)
 		return broadcastAgentRuntime{}, false
+	}
+	if retainedForPending {
+		req.imageLease.release()
 	}
 	task := admission.task
 	taskCtx := admission.taskCtx
@@ -228,11 +266,20 @@ func (h *Handler) beginCodexBroadcastRuntime(req broadcastAgentsRequest, name st
 	}, true
 }
 
-func (h *Handler) broadcastPendingCodexTask(req broadcastAgentsRequest, name string, ag agent.Agent, route codexConversationRoute, reply platform.Replier) pendingAgentTask {
+func (h *Handler) broadcastPendingCodexTask(
+	req broadcastAgentsRequest,
+	name string,
+	ag agent.Agent,
+	route codexConversationRoute,
+	reply platform.Replier,
+	leaseRetained bool,
+) pendingAgentTask {
 	return h.pendingCodexTask(codexAgentTaskOptions{
 		ctx: req.ctx, platform: req.platformName, accountID: req.accountID,
 		userID: req.userID, routeUserID: req.routeUserID, reply: reply,
-		agentName: name, message: req.message, clientID: req.clientID, messageKey: req.messageKey,
+		agentName: name, message: req.message, input: req.input,
+		imageLease: req.imageLease, imageLeaseRetained: leaseRetained,
+		clientID: req.clientID, messageKey: req.messageKey,
 		replyPrefix: "[" + name + "] ", agent: ag,
 		progressCfg: h.resolveProgressConfigForAccount(req.platformName, req.accountID, name), route: route,
 		trace: req.trace.WithConversation(route.conversationID).WithThreadTurn(route.threadID, ""),
@@ -381,13 +428,14 @@ type broadcastAgentTurnOptions struct {
 // executeBroadcastAgentTurn 让广播中的 Codex 同样经过控制权和 writer lease。
 func (h *Handler) executeBroadcastAgentTurn(opts broadcastAgentTurnOptions) (string, error) {
 	if !isCodexAgent(opts.name, opts.agent.Info()) {
-		return h.chatWithAgentWithProgressEvents(
-			opts.runtime.ctx, opts.agent, opts.conversationID, opts.request.message, opts.onProgress,
+		return h.chatWithAgentInputWithProgressEvents(
+			opts.runtime.ctx, opts.agent, opts.conversationID, opts.request.input, opts.onProgress,
 		)
 	}
 	reply, err := h.runControlledCodexTurn(codexControlledTurnOptions{
 		ctx: opts.runtime.ctx, agent: opts.agent, route: opts.runtime.codexRoute,
-		message: opts.request.message, onProgress: opts.onProgress, task: opts.runtime.activeTask,
+		message: opts.request.message, input: opts.request.input,
+		onProgress: opts.onProgress, task: opts.runtime.activeTask,
 	})
 	var interrupted *agent.CodexTurnInterruptedError
 	if !errors.As(err, &interrupted) {

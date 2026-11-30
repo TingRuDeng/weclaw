@@ -25,16 +25,16 @@ func (a *ACPAgent) ChatWithProgressEvents(ctx context.Context, conversationID st
 }
 
 func (a *ACPAgent) chat(ctx context.Context, conversationID string, message string, progress progressCallbacks) (string, error) {
+	return a.chatWithPromptEntries(ctx, conversationID, textPromptEntries(message), progress)
+}
+
+// chatWithPromptEntries 复用标准 ACP 会话预检，并允许调用方提交原生内容块。
+func (a *ACPAgent) chatWithPromptEntries(ctx context.Context, conversationID string, prompt []promptEntry, progress progressCallbacks) (string, error) {
 	if a.protocol == protocolCodexAppServer {
 		return "", fmt.Errorf("Codex app-server 必须通过受控 turn 执行: %w", ErrCodexControlRequired)
 	}
-	if !a.isRuntimeStarted() && !a.hasLegacySessionCandidate(conversationID) {
-		return "", fmt.Errorf("session error: %w", ErrAgentSessionNotBound)
-	}
-	if !a.isRuntimeStarted() {
-		if err := a.Start(ctx); err != nil {
-			return "", err
-		}
+	if err := a.ensureLegacyChatRuntime(ctx, conversationID); err != nil {
+		return "", err
 	}
 
 	sessionID, err := a.requireSession(conversationID)
@@ -45,7 +45,24 @@ func (a *ACPAgent) chat(ctx context.Context, conversationID string, message stri
 		return "", err
 	}
 
-	return a.chatLegacyACPWithCallbacks(ctx, conversationID, message, progress)
+	return a.chatLegacyACPEntriesWithCallbacks(ctx, conversationID, prompt, progress)
+}
+
+// ensureLegacyChatRuntime 让能力快照在图片分发前完成握手；未绑定会话保持原有错误。
+func (a *ACPAgent) ensureLegacyChatRuntime(ctx context.Context, conversationID string) error {
+	if !a.isRuntimeStarted() && !a.hasLegacySessionCandidate(conversationID) {
+		return fmt.Errorf("session error: %w", ErrAgentSessionNotBound)
+	}
+	if !a.isRuntimeStarted() {
+		if err := a.Start(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func textPromptEntries(message string) []promptEntry {
+	return []promptEntry{{Type: "text", Text: message}}
 }
 
 // chatLegacyACP 处理标准 ACP session/prompt 流程，任何失败都保留原 session 绑定。
@@ -54,6 +71,11 @@ func (a *ACPAgent) chatLegacyACP(ctx context.Context, conversationID string, mes
 }
 
 func (a *ACPAgent) chatLegacyACPWithCallbacks(ctx context.Context, conversationID string, message string, callbacks progressCallbacks) (string, error) {
+	return a.chatLegacyACPEntriesWithCallbacks(ctx, conversationID, textPromptEntries(message), callbacks)
+}
+
+// chatLegacyACPEntriesWithCallbacks 提交一组标准 ACP 内容块并消费本轮通知。
+func (a *ACPAgent) chatLegacyACPEntriesWithCallbacks(ctx context.Context, conversationID string, prompt []promptEntry, callbacks progressCallbacks) (string, error) {
 	// 普通消息只能使用已经由用户显式选择或创建的 session。
 	sessionID, err := a.requireSession(conversationID)
 	if err != nil {
@@ -72,7 +94,7 @@ func (a *ACPAgent) chatLegacyACPWithCallbacks(ctx context.Context, conversationI
 	defer a.unregisterLegacySessionChannels(sessionID, notifyCh, approvalCh)
 	state := legacyPromptState{
 		ctx: ctx, sessionID: sessionID, notifyCh: notifyCh, approvalCh: approvalCh,
-		promptDone: a.startLegacyPrompt(ctx, sessionID, message), callbacks: callbacks,
+		promptDone: a.startLegacyPromptEntries(ctx, sessionID, prompt), callbacks: callbacks,
 		progress: newClaudeACPProgressState(),
 	}
 	return a.waitLegacyPrompt(state)
@@ -93,13 +115,18 @@ type legacyPromptState struct {
 	progress   *claudeACPProgressState
 }
 
-// startLegacyPrompt 异步执行阻塞的 session/prompt RPC，让当前协程继续消费事件。
+// startLegacyPrompt 异步执行纯文本 session/prompt，保留给既有调用方。
 func (a *ACPAgent) startLegacyPrompt(ctx context.Context, sessionID string, message string) <-chan legacyPromptDone {
+	return a.startLegacyPromptEntries(ctx, sessionID, textPromptEntries(message))
+}
+
+// startLegacyPromptEntries 异步提交原生内容块，让当前协程继续消费事件。
+func (a *ACPAgent) startLegacyPromptEntries(ctx context.Context, sessionID string, prompt []promptEntry) <-chan legacyPromptDone {
 	done := make(chan legacyPromptDone, 1)
 	go func() {
 		result, err := a.rpc(ctx, "session/prompt", promptParams{
 			SessionID: sessionID,
-			Prompt:    []promptEntry{{Type: "text", Text: message}},
+			Prompt:    prompt,
 		})
 		done <- legacyPromptDone{result: result, err: err}
 	}()

@@ -51,6 +51,35 @@ func TestNewHTTPAgentRejectsNegativeMaxHistory(t *testing.T) {
 	}
 }
 
+func TestNewHTTPAgentDefaultsTimeoutTo180Seconds(t *testing.T) {
+	ag, err := NewHTTPAgent(HTTPAgentConfig{Endpoint: "https://example.com"})
+	if err != nil {
+		t.Fatalf("NewHTTPAgent error: %v", err)
+	}
+	if DefaultHTTPTimeout != 180*time.Second {
+		t.Fatalf("DefaultHTTPTimeout=%v, want 180s", DefaultHTTPTimeout)
+	}
+	if ag.httpClient.Timeout != DefaultHTTPTimeout {
+		t.Fatalf("httpClient.Timeout=%v, want %v", ag.httpClient.Timeout, DefaultHTTPTimeout)
+	}
+}
+
+func TestNewHTTPAgentUsesConfiguredTimeout(t *testing.T) {
+	ag, err := NewHTTPAgent(HTTPAgentConfig{Endpoint: "https://example.com", Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("NewHTTPAgent error: %v", err)
+	}
+	if ag.httpClient.Timeout != 5*time.Second {
+		t.Fatalf("httpClient.Timeout=%v, want 5s", ag.httpClient.Timeout)
+	}
+}
+
+func TestNewHTTPAgentRejectsNegativeTimeout(t *testing.T) {
+	if _, err := NewHTTPAgent(HTTPAgentConfig{Endpoint: "https://example.com", Timeout: -time.Second}); err == nil {
+		t.Fatal("NewHTTPAgent error=nil, want negative timeout rejection")
+	}
+}
+
 func TestHTTPAgentEvictsLeastRecentlyUsedConversationAtCapacity(t *testing.T) {
 	server := newHTTPAgentSuccessServer(t)
 	defer server.Close()

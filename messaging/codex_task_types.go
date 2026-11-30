@@ -21,13 +21,33 @@ type codexAgentTaskOptions struct {
 	reply        platform.Replier
 	agentName    string
 	message      string
-	clientID     string
-	messageKey   string
-	replyPrefix  string
-	agent        agent.Agent
-	progressCfg  config.ProgressConfig
-	route        codexConversationRoute
-	trace        observability.TraceContext
+	input        agent.MessageInput
+	imageLease   *stagedImageLease
+	// imageLeaseRetained 标记当前任务是否已持有一个可转交的副本引用。
+	imageLeaseRetained bool
+	clientID           string
+	messageKey         string
+	replyPrefix        string
+	agent              agent.Agent
+	progressCfg        config.ProgressConfig
+	route              codexConversationRoute
+	trace              observability.TraceContext
+}
+
+func (o *codexAgentTaskOptions) retainImageLease() {
+	if o == nil || o.imageLease == nil || o.imageLeaseRetained {
+		return
+	}
+	o.imageLease.retain()
+	o.imageLeaseRetained = true
+}
+
+func (o *codexAgentTaskOptions) releaseImageLease() {
+	if o == nil || o.imageLease == nil || !o.imageLeaseRetained {
+		return
+	}
+	o.imageLease.release()
+	o.imageLeaseRetained = false
 }
 
 // codexAgentTaskRuntime 保存已经登记 active task 后的运行时资源。

@@ -16,6 +16,11 @@ type acpCapabilitySnapshot struct {
 	ProtocolVersion int
 	AgentInfo       acpInitializeAgentInfo
 	Session         acpSessionCapabilitySnapshot
+	Prompt          acpPromptCapabilitySnapshot
+}
+
+type acpPromptCapabilitySnapshot struct {
+	Image bool
 }
 
 type acpSessionCapabilitySnapshot struct {
@@ -112,6 +117,7 @@ func parseACPCapabilitySnapshot(result json.RawMessage) (acpCapabilitySnapshot, 
 		ProtocolVersion: initialized.ProtocolVersion,
 		AgentInfo:       initialized.AgentInfo,
 		Session:         session,
+		Prompt:          acpPromptCapabilitySnapshot{Image: initialized.AgentCapabilities.Prompt.Image},
 	}, nil
 }
 

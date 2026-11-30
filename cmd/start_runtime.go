@@ -417,24 +417,25 @@ func configureHandlerAudit(handler *messaging.Handler, cfg *config.Config) {
 // startDefaultAgent 后台初始化默认 Agent，使平台监听无需等待握手完成。
 func startDefaultAgent(ctx context.Context, handler *messaging.Handler, cfg *config.Config) <-chan struct{} {
 	done := make(chan struct{})
-	if selected, ok := cfg.Agents[cfg.DefaultAgent]; ok && selected.UsesNativeCodexClient() {
-		handler.SetDefaultAgentName(cfg.DefaultAgent)
+	initialDefault := strings.TrimSpace(cfg.DefaultAgent)
+	if selected, ok := cfg.Agents[initialDefault]; ok && selected.UsesNativeCodexClient() {
+		handler.SetDefaultAgentName(initialDefault)
 		close(done)
 		return done
 	}
 	go func() {
 		defer close(done)
-		if cfg.DefaultAgent == "" {
+		if initialDefault == "" {
 			log.Println("No default agent configured, staying in echo mode")
 			return
 		}
-		log.Printf("Initializing default agent %q in background...", cfg.DefaultAgent)
-		ag, err := handler.EnsureAgentStarted(ctx, cfg.DefaultAgent)
+		log.Printf("Initializing default agent %q in background...", initialDefault)
+		ag, err := handler.EnsureAgentStarted(ctx, initialDefault)
 		if err != nil {
-			log.Printf("Failed to initialize default agent %q, staying in echo mode: %v", cfg.DefaultAgent, err)
+			log.Printf("Failed to initialize default agent %q, staying in echo mode: %v", initialDefault, err)
 			return
 		}
-		handler.SetDefaultAgent(cfg.DefaultAgent, ag)
+		handler.RegisterInitialDefaultAgent(initialDefault, ag)
 	}()
 	return done
 }

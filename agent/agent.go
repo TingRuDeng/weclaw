@@ -86,6 +86,78 @@ func mergeEnv(base []string, extra map[string]string) ([]string, error) {
 	return merged, nil
 }
 
+// ImageInput 描述一张已转存到本地、可直接交给 Agent 读取的图片。
+// Path 指向本次消息的私有副本；Digest 使用 sha256:<hex> 格式。
+type ImageInput struct {
+	Path      string
+	Name      string
+	MIMEType  string
+	SizeBytes int64
+	Digest    string
+}
+
+// MessageInput 是 Agent 可选多模态能力的输入。纯文本调用继续使用 Chat，
+// 只有实现 MultimodalAgent 的 Agent 才会收到图片列表。
+type MessageInput struct {
+	Text   string
+	Images []ImageInput
+}
+
+// HasImages 返回本次输入是否包含图片。
+func (m MessageInput) HasImages() bool {
+	return len(m.Images) > 0
+}
+
+// IsEmpty 返回本次输入是否既无文本也无图片。
+func (m MessageInput) IsEmpty() bool {
+	return strings.TrimSpace(m.Text) == "" && len(m.Images) == 0
+}
+
+// FormatPathFallbackText 为不支持多模态的 Agent 生成显式路径文本。
+// 文本保持原样；有图时额外列出每张图片的文件名和本地路径。
+func (m MessageInput) FormatPathFallbackText() string {
+	if len(m.Images) == 0 {
+		return m.Text
+	}
+	var builder strings.Builder
+	if text := strings.TrimSpace(m.Text); text != "" {
+		builder.WriteString(text)
+		builder.WriteString("\n\n")
+	}
+	if len(m.Images) == 1 {
+		builder.WriteString("用户发送了一张图片，请查看并分析：\n")
+	} else {
+		fmt.Fprintf(&builder, "用户发送了 %d 张图片，请查看并分析：\n", len(m.Images))
+	}
+	for index, image := range m.Images {
+		if len(m.Images) > 1 {
+			fmt.Fprintf(&builder, "%d. ", index+1)
+		}
+		name := strings.TrimSpace(image.Name)
+		if name == "" {
+			name = filepath.Base(image.Path)
+		}
+		builder.WriteString("文件名：")
+		builder.WriteString(name)
+		builder.WriteString("\n本地路径：")
+		builder.WriteString(image.Path)
+		if index < len(m.Images)-1 {
+			builder.WriteString("\n")
+		}
+	}
+	return builder.String()
+}
+
+// MultimodalAgent 接收纯文本与本地图片的组合输入。
+type MultimodalAgent interface {
+	ChatInput(ctx context.Context, conversationID string, input MessageInput) (string, error)
+}
+
+// MultimodalProgressAgent 在接收多模态输入的同时输出结构化进度事件。
+type MultimodalProgressAgent interface {
+	ChatInputWithProgressEvents(ctx context.Context, conversationID string, input MessageInput, onProgress func(ProgressEvent)) (string, error)
+}
+
 // Agent is the interface for AI chat agents.
 type Agent interface {
 	// Chat sends a message to the agent and returns the response.

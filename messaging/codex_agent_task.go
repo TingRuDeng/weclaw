@@ -13,6 +13,7 @@ import (
 
 // startCodexAgentTask 先登记 active task 再后台执行，保证 /guide 和 /cancel 可及时进入 Handler。
 func (h *Handler) startCodexAgentTask(opts codexAgentTaskOptions) {
+	opts.input = normalizeAgentInput(opts.input, opts.message)
 	if strings.TrimSpace(opts.routeUserID) == "" {
 		opts.routeUserID = opts.userID
 	}
@@ -61,6 +62,7 @@ func (h *Handler) startCodexAgentTask(opts codexAgentTaskOptions) {
 	runtimeOwner, ownerRevision := codexTaskOwnerSnapshot(opts.agent)
 	writerRoute := codexTaskWriterRoute(opts.platform, opts.accountID, opts.reply)
 	opts.route = route
+	opts.retainImageLease()
 	admission := h.beginOrQueueActiveTask(agentCtx, executionKey, activeTaskMeta{
 		owner:        opts.userID,
 		routeUserID:  opts.routeUserID,
@@ -73,6 +75,9 @@ func (h *Handler) startCodexAgentTask(opts codexAgentTaskOptions) {
 		trace: opts.trace.WithConversation(route.conversationID).WithThreadTurn(route.threadID, ""),
 	}, h.pendingCodexTask(opts))
 	if admission.status != activeTaskStarted {
+		if admission.status != activeTaskQueued {
+			opts.releaseImageLease()
+		}
 		h.recordTaskAdmissionTrace(opts.trace, admission.status)
 		cancelTaskTimeout()
 		h.replyAgentTaskAdmission(agentTaskAdmissionNotice{
@@ -105,6 +110,7 @@ func (h *Handler) pendingCodexTask(opts codexAgentTaskOptions) pendingAgentTask 
 			opts.route = h.refreshReplacedCodexRoute(opts.route)
 			h.startCodexAgentTask(opts)
 		},
+		release: opts.releaseImageLease,
 	}
 }
 
@@ -131,6 +137,7 @@ func (h *Handler) runCodexAgentTask(runtime codexAgentTaskRuntime) {
 		replyPrefix: opts.replyPrefix, progressConfig: opts.progressCfg, trace: runtime.task.traceSnapshot(),
 	})
 	defer h.completeAgentTaskLifecycle(lifecycle)
+	defer opts.releaseImageLease()
 	defer unlock()
 
 	if err := h.prepareCodexConversation(runtime.agentCtx, runtime.route, opts.agent); err != nil {
@@ -173,7 +180,7 @@ func confirmInterruptedCodexTerminal(interrupted *agent.CodexTurnInterruptedErro
 func (h *Handler) runCodexAgentTurn(runtime codexAgentTaskRuntime, onProgress func(agent.ProgressEvent)) (string, error) {
 	return h.runControlledCodexTurn(codexControlledTurnOptions{
 		ctx: runtime.agentCtx, agent: runtime.opts.agent, route: runtime.route,
-		message: runtime.opts.message, onProgress: onProgress, task: runtime.task,
+		message: runtime.opts.message, input: runtime.opts.input, onProgress: onProgress, task: runtime.task,
 		messageKey: runtime.opts.messageKey,
 		onSteered: func() {
 			sendPlatformText(runtime.opts.ctx, runtime.opts.reply, runtime.opts.userID,
@@ -187,6 +194,7 @@ type codexControlledTurnOptions struct {
 	agent      agent.Agent
 	route      codexConversationRoute
 	message    string
+	input      agent.MessageInput
 	onProgress func(agent.ProgressEvent)
 	task       *activeAgentTask
 	onSteered  func()
@@ -195,10 +203,11 @@ type codexControlledTurnOptions struct {
 
 // runControlledCodexTurn 是所有消息入口启动 Codex turn 的唯一业务层出口。
 func (h *Handler) runControlledCodexTurn(opts codexControlledTurnOptions) (string, error) {
+	opts.input = normalizeAgentInput(opts.input, opts.message)
 	liveAgent, ok := opts.agent.(agent.CodexLiveRuntimeAgent)
 	if !ok {
-		return h.chatWithAgentWithProgressEvents(
-			opts.ctx, opts.agent, opts.route.conversationID, opts.message, opts.onProgress,
+		return h.chatWithAgentInputWithProgressEvents(
+			opts.ctx, opts.agent, opts.route.conversationID, opts.input, opts.onProgress,
 		)
 	}
 	request := h.buildCodexRuntimeRequestForTurn(opts.route, opts.route.threadID)
@@ -235,7 +244,7 @@ func (h *Handler) runControlledCodexTurn(opts codexControlledTurnOptions) (strin
 		return nil
 	}
 	return liveAgent.RunCodexTurn(opts.ctx, agent.CodexTurnRequest{
-		Runtime: request, Message: opts.message, OnProgressEvent: opts.onProgress,
+		Runtime: request, Message: opts.input.Text, Images: opts.input.Images, OnProgressEvent: opts.onProgress,
 		AttemptID: uuid.NewString(), MessageKey: opts.messageKey,
 		OnInputAttempt: h.ensureCodexInputAttempts().record,
 		OnThreadReplaced: func(previous agent.CodexThreadRef, current agent.CodexThreadRef) error {

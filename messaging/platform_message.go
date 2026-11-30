@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fastclaw-ai/weclaw/agent"
 	"github.com/fastclaw-ai/weclaw/observability"
 	"github.com/fastclaw-ai/weclaw/platform"
 )
@@ -22,6 +23,8 @@ type platformMessageRuntime struct {
 	messageKey           string
 	trace                observability.TraceContext
 	textDedupReservation string
+	input                agent.MessageInput
+	imageLease           *stagedImageLease
 }
 
 // sendText 向真实发送者回复文本，不使用会话路由键替代用户 ID。
@@ -29,13 +32,46 @@ func (runtime platformMessageRuntime) sendText(text string) {
 	sendPlatformText(runtime.ctx, runtime.reply, runtime.msg.UserID, text)
 }
 
+// releaseImageLease 释放本消息持有的默认图片副本引用。
+func (runtime platformMessageRuntime) releaseImageLease() {
+	if runtime.imageLease != nil {
+		runtime.imageLease.release()
+	}
+}
+
 // agentRequest 将平台消息上下文转换为统一 Agent 请求。
 func (runtime platformMessageRuntime) agentRequest(message string) agentMessageRequest {
+	input := runtime.input
+	input.Text = message
 	return agentMessageRequest{
 		ctx: runtime.ctx, platformName: runtime.msg.Platform, accountID: runtime.msg.AccountID,
 		userID: runtime.msg.UserID, routeUserID: runtime.routeUserID, routeIsGroup: runtime.routeIsGroup,
-		reply: runtime.reply, message: message, clientID: runtime.clientID, messageKey: runtime.messageKey, trace: runtime.trace,
+		reply: runtime.reply, message: agentTaskDisplayMessage(message, input), input: input,
+		imageLease: runtime.imageLease, clientID: runtime.clientID, messageKey: runtime.messageKey, trace: runtime.trace,
 	}
+}
+
+// normalizeAgentInput 兼容仅携带 message 的旧调用方；纯图片摘要不会变成用户文本。
+func normalizeAgentInput(input agent.MessageInput, message string) agent.MessageInput {
+	if strings.TrimSpace(input.Text) != "" {
+		return input
+	}
+	if input.HasImages() && message == fmt.Sprintf("用户发送了 %d 张图片", len(input.Images)) {
+		return input
+	}
+	input.Text = message
+	return input
+}
+
+// agentTaskDisplayMessage 为纯图片消息提供非空任务摘要，避免排队槽位被当成空消息。
+func agentTaskDisplayMessage(message string, input agent.MessageInput) string {
+	if strings.TrimSpace(message) != "" {
+		return message
+	}
+	if input.HasImages() {
+		return fmt.Sprintf("用户发送了 %d 张图片", len(input.Images))
+	}
+	return message
 }
 
 func platformMessageText(msg platform.IncomingMessage) string {
@@ -180,8 +216,8 @@ func (h *Handler) preparePlatformMessage(runtime platformMessageRuntime) (platfo
 	if setter, ok := prepared.reply.(platform.ClientIDSetter); ok {
 		setter.SetClientID(prepared.clientID)
 	}
-	log.Printf("[handler] received from %s: %s", prepared.msg.UserID, traceSummaryForIncoming(prepared.msg, prepared.text))
-	h.recordTraceStage(prepared.trace, "message.accepted", "accepted", traceSummaryForIncoming(prepared.msg, prepared.text))
+	log.Printf("[handler] received from %s: %s", prepared.msg.UserID, traceSummaryForPreparedIncoming(prepared.msg, prepared.text, prepared.input.Images))
+	h.recordTraceStage(prepared.trace, "message.accepted", "accepted", traceSummaryForPreparedIncoming(prepared.msg, prepared.text, prepared.input.Images))
 	return prepared, true
 }
 
@@ -206,7 +242,8 @@ func approvalDecisionAuditValue(choice string) string {
 	}
 }
 
-// preparePlatformAttachments 将文件和图片转换为 Agent 可消费文本。
+// preparePlatformAttachments 先转换文件附件，再同步转存全部图片并可选归档。
+// 图片失败时整条消息终止，已创建的任务副本与默认引用会立即释放。
 func (h *Handler) preparePlatformAttachments(runtime platformMessageRuntime) (platformMessageRuntime, bool) {
 	if file, ok := firstAttachment(runtime.msg.Attachments, platform.AttachmentFile); ok {
 		text, handled := h.handleFileAttachment(runtime.ctx, runtime.msg.UserID, runtime.reply, file, runtime.text)
@@ -215,30 +252,44 @@ func (h *Handler) preparePlatformAttachments(runtime platformMessageRuntime) (pl
 		}
 		runtime.text = strings.TrimSpace(text)
 	}
-	if image, ok := firstAttachment(runtime.msg.Attachments, platform.AttachmentImage); ok && (runtime.text != "" || h.saveDirectory() == "") {
-		text, handled := h.handleImageAttachment(runtime.ctx, runtime.msg.UserID, runtime.reply, image, runtime.text)
-		if !handled {
-			return runtime, false
-		}
-		runtime.text = strings.TrimSpace(text)
+	images, lease, err := h.stageIncomingImages(runtime.msg.Attachments)
+	if err != nil {
+		log.Printf("[handler] failed to prepare incoming images from %s: %v", runtime.msg.UserID, err)
+		runtime.sendText("图片处理失败：" + err.Error())
+		return runtime, false
 	}
+	if len(images) > 0 {
+		runtime.input.Images = make([]agent.ImageInput, 0, len(images))
+		for _, image := range images {
+			runtime.input.Images = append(runtime.input.Images, image.input)
+		}
+		runtime.imageLease = lease
+		if saveDir := strings.TrimSpace(h.saveDirectory()); saveDir != "" {
+			if err := h.archiveIncomingImages(saveDir, images); err != nil {
+				log.Printf("[handler] failed to archive incoming images from %s: %v", runtime.msg.UserID, err)
+				lease.release()
+				runtime.imageLease = nil
+				runtime.sendText("图片保存失败：" + err.Error())
+				return runtime, false
+			}
+		}
+	}
+	runtime.input.Text = runtime.text
 	return runtime, true
 }
 
-// acceptPreparedPlatformText 处理纯图片保存、空消息和无消息 ID 的文本去重。
+// acceptPreparedPlatformText 放行纯图片消息，并把图片摘要纳入无消息 ID 去重。
 func (h *Handler) acceptPreparedPlatformText(runtime *platformMessageRuntime) bool {
-	if runtime.text == "" {
-		if image, ok := firstAttachment(runtime.msg.Attachments, platform.AttachmentImage); ok && h.saveDirectory() != "" {
-			h.handleImageAttachmentSave(runtime.ctx, runtime.msg.UserID, runtime.reply, image)
-			return false
-		}
+	if runtime.text == "" && !runtime.input.HasImages() {
 		log.Printf("[handler] received non-text message from %s, skipping", runtime.msg.UserID)
 		return false
 	}
 	if runtime.msg.MessageID != "" && runtime.msg.MessageID != "0" {
 		return true
 	}
-	reservation, duplicate := h.reserveTextMessage(runtime.msg.UserID, runtime.msg.ContextToken, runtime.routeUserID, runtime.text)
+	reservation, duplicate := h.reserveTextMessageWithImages(
+		runtime.msg.UserID, runtime.msg.ContextToken, runtime.routeUserID, runtime.text, runtime.input.Images,
+	)
 	if !duplicate {
 		runtime.textDedupReservation = reservation
 		return true
@@ -253,15 +304,18 @@ func (h *Handler) dispatchPlatformMessage(runtime platformMessageRuntime) {
 	if h.trySavePlatformURL(runtime, trimmed) {
 		return
 	}
-	if h.handleBuiltInPlatformCommand(runtime.ctx, platformCommandRequest{
-		Message: runtime.msg, RouteUserID: runtime.routeUserID, Reply: runtime.reply,
-		Trimmed: trimmed, ClientID: runtime.clientID, MessageKey: runtime.messageKey,
-	}) {
-		return
-	}
-	if command := h.unknownSlashCommand(trimmed); command != "" {
-		runtime.sendText("命令不存在：" + command + "。请发送 /help 查看可用命令。")
-		return
+	// 仅含 Agent 前缀的图片消息表示把图片发给该 Agent，而不是切换默认 Agent。
+	if !(runtime.input.HasImages() && h.isAgentPrefixOnlyMessage(trimmed)) {
+		if h.handleBuiltInPlatformCommand(runtime.ctx, platformCommandRequest{
+			Message: runtime.msg, RouteUserID: runtime.routeUserID, Reply: runtime.reply,
+			Trimmed: trimmed, ClientID: runtime.clientID, MessageKey: runtime.messageKey,
+		}) {
+			return
+		}
+		if command := h.unknownSlashCommand(trimmed); command != "" {
+			runtime.sendText("命令不存在：" + command + "。请发送 /help 查看可用命令。")
+			return
+		}
 	}
 	if !h.allowAgentInvocation(runtime.msg.Platform, runtime.msg.AccountID, runtime.msg.UserID) {
 		log.Printf("[handler] rate limit exceeded for %s", agentRateLimitKey(runtime.msg.Platform, runtime.msg.AccountID, runtime.msg.UserID))
@@ -270,7 +324,7 @@ func (h *Handler) dispatchPlatformMessage(runtime platformMessageRuntime) {
 	}
 	h.auditRecord(auditEntry{
 		Platform: string(runtime.msg.Platform), User: runtime.msg.UserID,
-		Action: "agent_message", Summary: auditMessageSummary(runtime.text),
+		Action: "agent_message", Summary: auditMessageSummaryWithImages(runtime.text, runtime.input.Images),
 	})
 	h.dispatchParsedAgentMessage(runtime)
 }
@@ -322,6 +376,20 @@ func (h *Handler) dispatchParsedAgentMessage(runtime platformMessageRuntime) {
 		h.dispatchDefaultOrAntigravity(runtime)
 		return
 	}
+	if message == "" && runtime.input.HasImages() {
+		knownNames := h.knownAgentNames(agentNames)
+		if len(knownNames) > 0 {
+			h.clearAntigravityBinding(runtime.msg.AccountID, runtime.routeUserID)
+			if len(knownNames) == 1 {
+				req := runtime.agentRequest("")
+				req.name = knownNames[0]
+				h.sendToNamedAgent(req)
+				return
+			}
+			h.broadcastToAgents(newBroadcastAgentsRequest(runtime, knownNames, ""))
+			return
+		}
+	}
 	if message == "" {
 		knownNames := h.knownAgentNames(agentNames)
 		if len(knownNames) > 0 {
@@ -353,6 +421,15 @@ func (h *Handler) dispatchDefaultOrAntigravity(runtime platformMessageRuntime) {
 	h.sendToDefaultAgent(runtime.agentRequest(runtime.text))
 }
 
+// isAgentPrefixOnlyMessage 判断文本是否只由已知 Agent 前缀组成。
+func (h *Handler) isAgentPrefixOnlyMessage(trimmed string) bool {
+	names, message := h.parseCommand(trimmed)
+	if len(names) == 0 || strings.TrimSpace(message) != "" {
+		return false
+	}
+	return len(h.knownAgentNames(names)) > 0
+}
+
 // handleAgentSwitchMessage 处理仅包含 Agent 名称的窗口切换消息。
 func (h *Handler) handleAgentSwitchMessage(runtime platformMessageRuntime, names []string) {
 	if len(names) != 1 {
@@ -379,10 +456,13 @@ func (h *Handler) knownAgentNames(names []string) []string {
 
 // newBroadcastAgentsRequest 组装多 Agent 广播请求。
 func newBroadcastAgentsRequest(runtime platformMessageRuntime, names []string, message string) broadcastAgentsRequest {
+	input := runtime.input
+	input.Text = message
 	return broadcastAgentsRequest{
 		ctx: runtime.ctx, platformName: runtime.msg.Platform, accountID: runtime.msg.AccountID,
 		userID: runtime.msg.UserID, routeUserID: runtime.routeUserID, routeIsGroup: runtime.routeIsGroup,
-		replyWriter: runtime.reply, names: names, message: message,
+		replyWriter: runtime.reply, names: names, message: agentTaskDisplayMessage(message, input),
+		input: input, imageLease: runtime.imageLease,
 		clientID: runtime.clientID, messageKey: runtime.messageKey, trace: runtime.trace,
 	}
 }

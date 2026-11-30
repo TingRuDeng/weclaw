@@ -202,7 +202,7 @@ func (h *Handler) steerPendingGuideToExternalCodex(req externalCodexTaskCommand)
 		conversationID: req.key, threadID: target.threadID,
 	}
 	_, err = steeringAg.SteerCodexInput(controlCtx, h.codexSteerInputRequest(
-		route, task, pending.message, req.messageKey,
+		route, task, agent.MessageInput{Text: pending.message}, req.messageKey,
 	))
 	if err != nil {
 		// Once a guide submission is attempted it must never remain queued: an

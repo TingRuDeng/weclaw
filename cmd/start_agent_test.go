@@ -7,6 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"runtime"
 	"testing"
@@ -24,6 +27,34 @@ func TestCreateAgentByNameRejectsClaudeCLI(t *testing.T) {
 
 	if ag := createAgentByName(context.Background(), cfg, "claude"); ag != nil {
 		t.Fatalf("agent=%T，Claude CLI 后端必须被拒绝", ag)
+	}
+}
+
+func TestCreateHTTPAgentPassesTimeoutSeconds(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(1500 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer server.Close()
+
+	ag := createHTTPAgent("slow", config.AgentConfig{
+		Type: "http", Endpoint: server.URL, TimeoutSeconds: 1,
+	})
+	if ag == nil {
+		t.Fatal("createHTTPAgent()=nil, want HTTP agent")
+	}
+	_, err := ag.Chat(context.Background(), "conversation", "hello")
+	var timeoutErr net.Error
+	if err == nil || !errors.As(err, &timeoutErr) || !timeoutErr.Timeout() {
+		t.Fatalf("Chat() error=%v, want configured client timeout", err)
+	}
+}
+
+func TestCreateHTTPAgentRejectsNegativeTimeoutSeconds(t *testing.T) {
+	if ag := createHTTPAgent("bad", config.AgentConfig{
+		Type: "http", Endpoint: "https://example.com", TimeoutSeconds: -1,
+	}); ag != nil {
+		t.Fatalf("createHTTPAgent()=%T, want negative timeout rejection", ag)
 	}
 }
 

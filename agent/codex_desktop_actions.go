@@ -31,6 +31,7 @@ type codexDesktopStartTurnPayload struct {
 
 type codexDesktopSteerTurnSpec struct {
 	ConversationID, ExpectedTurnID, Message string
+	Input                                   []codexUserInput
 }
 
 type codexDesktopSteerTurnPayload struct {
@@ -94,10 +95,14 @@ func normalizeCodexDesktopSandboxPolicy(policy any) any {
 
 // steerTurn 把补充消息限定到调用方确认的 active turn。
 func (a *codexDesktopActions) steerTurn(ctx context.Context, spec codexDesktopSteerTurnSpec) error {
+	inputs := spec.Input
+	if len(inputs) == 0 {
+		inputs = buildCodexUserInputs(spec.Message, nil)
+	}
 	payload := codexDesktopSteerTurnPayload{
 		ConversationID: strings.TrimSpace(spec.ConversationID),
 		ExpectedTurnID: strings.TrimSpace(spec.ExpectedTurnID),
-		Input:          []codexUserInput{{Type: "text", Text: spec.Message}},
+		Input:          inputs,
 	}
 	_, err := a.client.Call(ctx, "thread-follower-steer-turn", payload)
 	return err

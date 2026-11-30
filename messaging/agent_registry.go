@@ -35,6 +35,22 @@ func (h *Handler) SetDefaultAgent(name string, ag agent.Agent) {
 	log.Printf("[handler] default agent ready: %s (%s)", name, ag.Info())
 }
 
+// RegisterInitialDefaultAgent 注册启动时初始化的默认 agent，但不覆盖用户或
+// 软配置热重载已经切换到的其他默认 agent。
+func (h *Handler) RegisterInitialDefaultAgent(name string, ag agent.Agent) {
+	h.bindCodexThreadArchiveEvents(ag)
+	h.bindCodexThreadActivityEvents(ag)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.agents[name] = ag
+	if h.defaultName != "" && h.defaultName != name {
+		log.Printf("[handler] agent ready without replacing current default %q: %s (%s)", h.defaultName, name, ag.Info())
+		return
+	}
+	h.defaultName = name
+	log.Printf("[handler] initial default agent ready: %s (%s)", name, ag.Info())
+}
+
 // AgentByName 返回已启动的 agent；软配置热重载只切换已存在实例。
 func (h *Handler) AgentByName(name string) agent.Agent {
 	h.mu.RLock()

@@ -57,6 +57,53 @@ func (h *Handler) chatWithAgentWithProgressEvents(ctx context.Context, ag agent.
 	return reply, nil
 }
 
+// chatWithAgentInputWithProgressEvents 优先使用可选多模态能力；不支持时退回显式路径文本。
+func (h *Handler) chatWithAgentInputWithProgressEvents(
+	ctx context.Context,
+	ag agent.Agent,
+	userID string,
+	input agent.MessageInput,
+	onProgress func(agent.ProgressEvent),
+) (string, error) {
+	if input.HasImages() {
+		if multimodal, ok := ag.(agent.MultimodalProgressAgent); ok {
+			return h.runMultimodalAgentCall(ctx, ag, userID, func() (string, error) {
+				return multimodal.ChatInputWithProgressEvents(ctx, userID, input, onProgress)
+			})
+		}
+		if multimodal, ok := ag.(agent.MultimodalAgent); ok {
+			return h.runMultimodalAgentCall(ctx, ag, userID, func() (string, error) {
+				return multimodal.ChatInput(ctx, userID, input)
+			})
+		}
+		log.Printf("[handler] image_delivery=path_fallback agent=%s images=%d", ag.Info().Name, len(input.Images))
+		input.Text = input.FormatPathFallbackText()
+	}
+	return h.chatWithAgentWithProgressEvents(ctx, ag, userID, input.Text, onProgress)
+}
+
+// runMultimodalAgentCall 复用普通 Agent 调用的计数、日志和错误统计。
+func (h *Handler) runMultimodalAgentCall(
+	ctx context.Context,
+	ag agent.Agent,
+	userID string,
+	call func() (string, error),
+) (string, error) {
+	info := ag.Info()
+	log.Printf("[handler] dispatching multimodal input to agent (%s) for %s", info, userID)
+	h.agentInvocations.Add(1)
+	start := time.Now()
+	reply, err := call()
+	elapsed := time.Since(start)
+	if err != nil {
+		h.agentErrors.Add(1)
+		log.Printf("[handler] multimodal agent error (%s, elapsed=%s): %v", info, elapsed, err)
+		return "", err
+	}
+	log.Printf("[handler] multimodal agent replied (%s, elapsed=%s, runes=%d)", info, elapsed, utf8.RuneCountInString(reply))
+	return reply, nil
+}
+
 // textProgressCallback adapts legacy text-only watchers without discarding the
 // structured event contract used by the task snapshot.
 func textProgressCallback(onProgress func(agent.ProgressEvent)) func(string) {

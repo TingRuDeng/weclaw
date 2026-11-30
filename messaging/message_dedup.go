@@ -3,8 +3,11 @@ package messaging
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"strings"
 	"time"
+
+	"github.com/fastclaw-ai/weclaw/agent"
 )
 
 type textDedupEntry struct {
@@ -59,7 +62,18 @@ func (h *Handler) isDuplicateTextMessage(userID string, contextToken string, rou
 // reserveTextMessage 在 prepare 阶段原子占住无稳定 MessageID 的文本。reservation
 // 持续到 dispatch 返回，覆盖文本去重检查与 active task 登记之间的准入窗口。
 func (h *Handler) reserveTextMessage(userID string, contextToken string, routeUserID string, text string) (string, bool) {
-	key := buildTextDedupKey(userID, contextToken, text)
+	return h.reserveTextMessageWithImages(userID, contextToken, routeUserID, text, nil)
+}
+
+// reserveTextMessageWithImages 把图片摘要纳入去重键，连续不同截图不会被误判为重复。
+func (h *Handler) reserveTextMessageWithImages(
+	userID string,
+	contextToken string,
+	routeUserID string,
+	text string,
+	images []agent.ImageInput,
+) (string, bool) {
+	key := buildTextDedupKeyWithImages(userID, contextToken, text, images)
 	if key == "" {
 		return "", false
 	}
@@ -82,7 +96,7 @@ func (h *Handler) reserveTextMessage(userID string, contextToken string, routeUs
 		if entry.reserved {
 			return "", true
 		}
-		if now.Sub(entry.seenAt) <= h.duplicateTTL() && h.hasMatchingActiveTextTask(userID, routeUserID, text) {
+		if now.Sub(entry.seenAt) <= h.duplicateTTL() && h.hasMatchingActiveTextTask(userID, routeUserID, dedupTaskText(text, images)) {
 			return "", true
 		}
 		if h.seenTextMsgs.CompareAndSwap(key, entry, reserved) {
@@ -90,6 +104,13 @@ func (h *Handler) reserveTextMessage(userID string, contextToken string, routeUs
 			return key, false
 		}
 	}
+}
+
+func dedupTaskText(text string, images []agent.ImageInput) string {
+	if strings.TrimSpace(text) == "" && len(images) > 0 {
+		return fmt.Sprintf("用户发送了 %d 张图片", len(images))
+	}
+	return text
 }
 
 func (h *Handler) releaseTextMessageReservation(key string) {
@@ -140,11 +161,19 @@ func normalizedTextFingerprint(text string) string {
 }
 
 func buildTextDedupKey(userID string, contextToken string, text string) string {
+	return buildTextDedupKeyWithImages(userID, contextToken, text, nil)
+}
+
+func buildTextDedupKeyWithImages(userID string, contextToken string, text string, images []agent.ImageInput) string {
 	normalized := strings.Join(strings.Fields(text), " ")
-	if userID == "" || normalized == "" {
+	if userID == "" || (normalized == "" && len(images) == 0) {
 		return ""
 	}
-	return userID + "\x00" + contextToken + "\x00" + normalized
+	key := userID + "\x00" + contextToken + "\x00" + normalized
+	for _, image := range images {
+		key += "\x00img:" + strings.TrimSpace(image.Digest)
+	}
+	return key
 }
 
 func duplicateTaskReply() string {

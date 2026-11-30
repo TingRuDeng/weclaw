@@ -165,6 +165,7 @@ func mergeView(current *config.Config, v configView) *config.Config {
 			RunAsEnv:           av.RunAsEnv,
 			Progress:           prev.Progress,
 			MaxHistory:         prev.MaxHistory,
+			TimeoutSeconds:     prev.TimeoutSeconds,
 			Headers:            prev.Headers,
 		}
 		ac.APIKey = mergeSecret(av.APIKey, prev.APIKey)

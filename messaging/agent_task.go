@@ -22,11 +22,31 @@ type agentTaskOptions struct {
 	agentName     string
 	workspaceRoot string
 	message       string
-	replyPrefix   string
-	agent         agent.Agent
-	progressCfg   config.ProgressConfig
-	claudeBinding claudeTaskBindingSnapshot
-	trace         observability.TraceContext
+	input         agent.MessageInput
+	imageLease    *stagedImageLease
+	// imageLeaseRetained 标记当前任务是否已持有一个可转交的副本引用。
+	imageLeaseRetained bool
+	replyPrefix        string
+	agent              agent.Agent
+	progressCfg        config.ProgressConfig
+	claudeBinding      claudeTaskBindingSnapshot
+	trace              observability.TraceContext
+}
+
+func (o *agentTaskOptions) retainImageLease() {
+	if o == nil || o.imageLease == nil || o.imageLeaseRetained {
+		return
+	}
+	o.imageLease.retain()
+	o.imageLeaseRetained = true
+}
+
+func (o *agentTaskOptions) releaseImageLease() {
+	if o == nil || o.imageLease == nil || !o.imageLeaseRetained {
+		return
+	}
+	o.imageLease.release()
+	o.imageLeaseRetained = false
 }
 
 type agentTaskRuntime struct {
@@ -36,6 +56,7 @@ type agentTaskRuntime struct {
 
 // startAgentTask 先创建进度卡和任务登记，再后台执行 Claude ACP。
 func (h *Handler) startAgentTask(opts agentTaskOptions) {
+	opts.input = normalizeAgentInput(opts.input, opts.message)
 	if strings.TrimSpace(opts.routeUserID) == "" {
 		opts.routeUserID = opts.userID
 	}
@@ -68,12 +89,20 @@ func (h *Handler) startAgentTask(opts agentTaskOptions) {
 		agentName: opts.agentName, reply: opts.reply,
 	})
 	key := h.agentExecutionKeyForRoute(opts.userID, opts.routeUserID, opts.agentName, opts.agent)
-	pending := pendingAgentTask{message: opts.message, run: func() { h.startAgentTask(opts) }}
+	opts.retainImageLease()
+	pending := pendingAgentTask{
+		message: opts.message,
+		run:     func() { h.startAgentTask(opts) },
+		release: opts.releaseImageLease,
+	}
 	admission := h.beginOrQueueClaudeTask(agentCtx, key, activeTaskMeta{
 		owner: opts.userID, routeUserID: opts.routeUserID, agentName: opts.agentName, message: opts.message,
 		trace: opts.trace.WithSession(opts.claudeBinding.SessionID), sessionID: opts.claudeBinding.SessionID,
 	}, pending)
 	if admission.status != activeTaskStarted {
+		if admission.status != activeTaskQueued {
+			opts.releaseImageLease()
+		}
 		h.recordTaskAdmissionTrace(opts.trace, admission.status)
 		cancel()
 		h.replyAgentTaskAdmission(agentTaskAdmissionNotice{
@@ -98,6 +127,7 @@ func (h *Handler) startAgentTask(opts agentTaskOptions) {
 // runAgentTask 在后台恢复当前会话并持续转发结构化进度。
 func (h *Handler) runAgentTask(runtime agentTaskRuntime) {
 	defer h.completeAgentTaskLifecycle(runtime.lifecycle)
+	defer runtime.opts.releaseImageLease()
 	unlock := h.lockAgentExecution(runtime.lifecycle.opts.executionKey)
 	defer unlock()
 	if runtime.opts.claudeBinding.SessionID != "" {
@@ -116,9 +146,9 @@ func (h *Handler) runAgentTask(runtime agentTaskRuntime) {
 		return
 	}
 	runtime.lifecycle.opts.task.setTraceConversation(conversationID, runtime.opts.claudeBinding.SessionID)
-	reply, err := h.chatWithAgentWithProgressEvents(
+	reply, err := h.chatWithAgentInputWithProgressEvents(
 		runtime.lifecycle.opts.taskCtx, runtime.opts.agent, conversationID,
-		runtime.opts.message, runtime.lifecycle.recordProgress,
+		runtime.opts.input, runtime.lifecycle.recordProgress,
 	)
 	h.finishAgentTaskLifecycle(runtime.lifecycle, reply, err)
 }

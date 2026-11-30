@@ -64,6 +64,17 @@ func TestMergeViewPreservesMaskedSecrets(t *testing.T) {
 	}
 }
 
+func TestMergeViewPreservesHTTPTimeoutSeconds(t *testing.T) {
+	current := config.DefaultConfig()
+	current.Agents["http"] = config.AgentConfig{
+		Type: "http", Endpoint: "https://example.com", TimeoutSeconds: 30,
+	}
+	merged := mergeView(current, redactConfig(current))
+	if got := merged.Agents["http"].TimeoutSeconds; got != 30 {
+		t.Fatalf("timeout_seconds=%d, want 30 preserved by web merge", got)
+	}
+}
+
 func TestWebViewPreservesCodexMultiFrontend(t *testing.T) {
 	current := config.DefaultConfig()
 	current.Agents["codex"] = config.AgentConfig{

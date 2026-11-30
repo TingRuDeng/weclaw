@@ -83,6 +83,43 @@ func traceSummaryForIncoming(msg platform.IncomingMessage, text string) string {
 	return fmt.Sprintf("text_runes=%d attachments=%d card_action=%t", len([]rune(text)), len(msg.Attachments), msg.RawCommand != nil)
 }
 
+func traceSummaryForPreparedIncoming(msg platform.IncomingMessage, text string, images []agent.ImageInput) string {
+	summary := traceSummaryForIncoming(msg, text)
+	if len(images) == 0 {
+		return summary
+	}
+	return summary + " " + imageTraceSummary(images)
+}
+
+// imageTraceSummary 只记录张数、总大小、MIME 列表和首张短摘要，绝不记录二进制。
+func imageTraceSummary(images []agent.ImageInput) string {
+	var total int64
+	mimeTypes := make([]string, 0, len(images))
+	seen := make(map[string]bool, len(images))
+	for _, image := range images {
+		total += image.SizeBytes
+		mimeType := strings.TrimSpace(image.MIMEType)
+		if mimeType != "" && !seen[mimeType] {
+			seen[mimeType] = true
+			mimeTypes = append(mimeTypes, mimeType)
+		}
+	}
+	digest := ""
+	if len(images) > 0 {
+		digest = shortImageDigest(images[0].Digest)
+	}
+	return fmt.Sprintf("images=%d image_bytes=%d image_mimes=%s image_digest=%s",
+		len(images), total, strings.Join(mimeTypes, ","), digest)
+}
+
+func shortImageDigest(digest string) string {
+	digest = strings.TrimPrefix(strings.TrimSpace(digest), "sha256:")
+	if len(digest) > 12 {
+		digest = digest[:12]
+	}
+	return digest
+}
+
 func traceWithReply(trace observability.TraceContext, reply platform.Replier) observability.TraceContext {
 	if strings.TrimSpace(trace.TraceID) == "" {
 		return observability.TraceContext{}

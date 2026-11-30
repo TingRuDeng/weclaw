@@ -209,6 +209,8 @@ func (h *Handler) handlePlatformMessage(ctx context.Context, msg platform.Incomi
 		routeIsGroup: platformMessageIsGroup(msg, routeUserID),
 		text:         strings.TrimSpace(platformMessageText(msg)), trace: trace,
 	}
+	// 默认引用覆盖本消息的同步处理；异步任务在转交前 retain，终态 release。
+	defer func() { runtime.releaseImageLease() }()
 	if h.handlePlatformRawCommand(runtime) {
 		return
 	}

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fastclaw-ai/weclaw/agent"
 	"github.com/fastclaw-ai/weclaw/internal/securefile"
 )
 
@@ -130,6 +131,14 @@ func auditSanitizeSummary(summary string) string {
 // auditMessageSummary 只记录正文规模，不把用户输入写入审计文件。
 func auditMessageSummary(text string) string {
 	return fmt.Sprintf("text_runes=%d", len([]rune(text)))
+}
+
+func auditMessageSummaryWithImages(text string, images []agent.ImageInput) string {
+	summary := auditMessageSummary(text)
+	if len(images) == 0 {
+		return summary
+	}
+	return summary + " " + imageTraceSummary(images)
 }
 
 // NewFileAuditLogger 创建写本地 JSON Lines 审计文件的记录器。

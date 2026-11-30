@@ -101,6 +101,29 @@ func TestIncomingFromWeixinVoiceUsesTranscription(t *testing.T) {
 	}
 }
 
+func TestIncomingFromWeixinKeepsAllImages(t *testing.T) {
+	msg := ilink.WeixinMessage{
+		MessageID:  45,
+		FromUserID: "user-1",
+		ToUserID:   "bot-1",
+		ItemList: []ilink.MessageItem{
+			{Type: ilink.ItemTypeImage, ImageItem: &ilink.ImageItem{URL: "https://example.test/a.png"}},
+			{Type: ilink.ItemTypeImage, ImageItem: &ilink.ImageItem{URL: "https://example.test/b.png"}},
+		},
+	}
+
+	got := IncomingFromWeixin(msg)
+
+	if len(got.Attachments) != 2 {
+		t.Fatalf("attachments=%#v, want 2 images", got.Attachments)
+	}
+	for index, want := range []string{"https://example.test/a.png", "https://example.test/b.png"} {
+		if got.Attachments[index].Kind != platform.AttachmentImage || got.Attachments[index].SourceID != want {
+			t.Fatalf("attachment[%d]=%#v", index, got.Attachments[index])
+		}
+	}
+}
+
 func TestIncomingFromWeixinAttachments(t *testing.T) {
 	msg := ilink.WeixinMessage{
 		MessageID:  44,

@@ -85,6 +85,7 @@ func createHTTPAgent(name string, agCfg config.AgentConfig) agent.Agent {
 	ag, err := agent.NewHTTPAgent(agent.HTTPAgentConfig{
 		Endpoint: agCfg.Endpoint, APIKey: agCfg.APIKey, Headers: agCfg.Headers,
 		Model: agCfg.Model, SystemPrompt: agCfg.SystemPrompt, MaxHistory: agCfg.MaxHistory,
+		Timeout: time.Duration(agCfg.TimeoutSeconds) * time.Second,
 	})
 	if err != nil {
 		log.Printf("[agent] invalid HTTP agent %q config: %v", name, err)

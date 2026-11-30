@@ -430,8 +430,8 @@ func (a *ACPAgent) submitCodexSteer(
 	if err := notifyCodexInputAttempt(req, baseline, CodexInputAttemptPending); err != nil {
 		return "", err
 	}
-	err = a.SteerCodexThread(
-		ctx, req.Runtime.Ref.ConversationID, req.Runtime.Ref.ThreadID, turnID, req.Message,
+	err = a.steerCodexThreadInput(
+		ctx, req.Runtime.Ref.ConversationID, req.Runtime.Ref.ThreadID, turnID, req.Message, req.Images,
 	)
 	if err != nil {
 		if isCodexInputDeliveryUnknown(err) {
@@ -561,20 +561,22 @@ func (a *ACPAgent) runCodexTurnWithLease(ctx context.Context, opts codexLeasedTu
 	if a.desktopProbe == nil {
 		return a.chatCodexAppServerControlledTurn(codexAppServerTurnOptions{
 			ctx: ctx, conversationID: req.Runtime.Ref.ConversationID,
-			message: req.Message, onProgress: req.OnProgress, onProgressEvent: req.OnProgressEvent, onStarted: onStarted,
+			message: req.Message, images: req.Images,
+			onProgress: req.OnProgress, onProgressEvent: req.OnProgressEvent, onStarted: onStarted,
 			permit: opts.permit,
 		})
 	}
 	switch opts.binding.Runtime {
 	case CodexRuntimeDesktop:
 		return a.chatCodexDesktopTurn(codexDesktopTurnOptions{
-			ctx: ctx, binding: opts.binding, message: req.Message,
+			ctx: ctx, binding: opts.binding, message: req.Message, images: req.Images,
 			onProgress: req.OnProgress, onProgressEvent: req.OnProgressEvent, onStarted: onStarted,
 		})
 	case CodexRuntimeWeClaw:
 		return a.chatCodexAppServerControlledTurn(codexAppServerTurnOptions{
 			ctx: ctx, conversationID: req.Runtime.Ref.ConversationID,
-			message: req.Message, onProgress: req.OnProgress, onProgressEvent: req.OnProgressEvent, onStarted: onStarted,
+			message: req.Message, images: req.Images,
+			onProgress: req.OnProgress, onProgressEvent: req.OnProgressEvent, onStarted: onStarted,
 			permit: opts.permit,
 		})
 	case CodexRuntimeConflict:

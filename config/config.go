@@ -79,6 +79,7 @@ type AgentConfig struct {
 	APIKey             string            `json:"api_key,omitempty"`                // HTTP Agent 密钥；只能写入配置文件和 Authorization header，禁止日志/审计明文输出
 	Headers            map[string]string `json:"headers,omitempty"`                // extra HTTP headers (http type)
 	MaxHistory         int               `json:"max_history,omitempty"`            // max history (http type)
+	TimeoutSeconds     int               `json:"timeout_seconds,omitempty"`        // HTTP Agent 请求超时秒数；0=默认 180 秒
 	Progress           *ProgressConfig   `json:"progress,omitempty"`               // 微信进度反馈配置
 	AppServerSocket    string            `json:"app_server_socket,omitempty"`      // Codex 单一 app-server 的共享 Unix socket
 	CodexHostMode      string            `json:"codex_host_mode,omitempty"`        // Codex Host：auto / native / daemon / managed / shared
@@ -356,6 +357,9 @@ func (c *Config) Validate() error {
 		}
 		if agentCfg.MaxHistory < 0 {
 			return fmt.Errorf("agent %q: max_history must be >= 0", name)
+		}
+		if agentCfg.TimeoutSeconds < 0 {
+			return fmt.Errorf("agent %q: timeout_seconds must be >= 0", name)
 		}
 		if err := agentCfg.ValidateCodexPermissionConfig(); err != nil {
 			return fmt.Errorf("agent %q: %w", name, err)

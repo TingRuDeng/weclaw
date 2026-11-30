@@ -101,7 +101,7 @@ func TestFinalReplyOutsideStreamDoesNotPutOrdinaryAnswerInCard(t *testing.T) {
 func TestHandlePlatformMessagePassesTextAndImageToAgent(t *testing.T) {
 	dir := t.TempDir()
 	imagePath := filepath.Join(dir, "input.png")
-	if err := os.WriteFile(imagePath, []byte{0x89, 0x50, 0x4e, 0x47}, 0o600); err != nil {
+	if err := os.WriteFile(imagePath, []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}, 0o600); err != nil {
 		t.Fatalf("write image: %v", err)
 	}
 	ag := &fakeAgent{reply: "ok", info: agent.AgentInfo{Name: "mock", Type: "test"}}
@@ -134,7 +134,7 @@ func TestHandlePlatformMessagePassesImageOnlyToAgent(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("WECLAW_HOME", home)
 	imagePath := filepath.Join(t.TempDir(), "mobile-input.png")
-	if err := os.WriteFile(imagePath, []byte{0x89, 0x50, 0x4e, 0x47}, 0o600); err != nil {
+	if err := os.WriteFile(imagePath, []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}, 0o600); err != nil {
 		t.Fatalf("write image: %v", err)
 	}
 	ag := &fakeAgent{reply: "ok", info: agent.AgentInfo{Name: "mock", Type: "test"}}

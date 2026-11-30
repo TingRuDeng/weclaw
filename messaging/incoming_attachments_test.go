@@ -1,14 +1,13 @@
 package messaging
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/fastclaw-ai/weclaw/agent"
 	"github.com/fastclaw-ai/weclaw/platform"
-	"github.com/fastclaw-ai/weclaw/platform/platformtest"
 )
 
 func TestReadAttachmentDataRejectsOversizedLocalFile(t *testing.T) {
@@ -41,21 +40,18 @@ func TestReadAttachmentDataReportsDownloadErrorOrMissingPath(t *testing.T) {
 	}
 }
 
-func TestHandleImageAttachmentSaveReportsDirectoryCreationFailure(t *testing.T) {
+func TestArchiveIncomingImagesReportsDirectoryCreationFailure(t *testing.T) {
 	h := NewHandler(nil, nil)
 	invalidDir := filepath.Join(t.TempDir(), "not-a-directory")
 	if err := os.WriteFile(invalidDir, []byte("占位"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h.saveDir = filepath.Join(invalidDir, "child")
-	imagePath := filepath.Join(t.TempDir(), "image.png")
-	if err := os.WriteFile(imagePath, []byte{0x89, 0x50, 0x4e, 0x47}, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	reply := platformtest.NewReplier(platform.Capabilities{Text: true})
-	h.handleImageAttachmentSave(context.Background(), "user-1", reply, platform.Attachment{Path: imagePath})
-	if len(reply.Texts) != 1 || !strings.Contains(reply.Texts[0], "Failed to save image") {
-		t.Fatalf("replies=%#v，期望目录创建失败反馈", reply.Texts)
+	err := h.archiveIncomingImages(filepath.Join(invalidDir, "child"), []stagedIncomingImage{{
+		input: agent.ImageInput{MIMEType: "image/png", Name: "input.png"},
+		data:  []byte{0x89, 0x50, 0x4e, 0x47},
+	}})
+	if err == nil || !strings.Contains(err.Error(), "创建保存目录失败") {
+		t.Fatalf("err=%v，期望目录创建失败", err)
 	}
 }
 

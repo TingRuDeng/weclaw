@@ -6,6 +6,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/fastclaw-ai/weclaw/ilink"
@@ -15,6 +16,66 @@ import (
 
 const defaultTextReplyChunkRunes = 1800
 const weclawClientIDPrefix = "weclaw:"
+
+const (
+	typingTicketTTL             = 2 * time.Minute
+	maxTypingTicketCacheEntries = 1024
+)
+
+// typingNow 返回当前时间；测试可替换它以验证缓存过期边界。
+var typingNow = time.Now
+
+type typingTicketCacheKey struct {
+	botID  string
+	userID string
+}
+
+type typingTicketCacheEntry struct {
+	ticket    string
+	expiresAt time.Time
+}
+
+// typingTicketStore 按 (botID, userID) 隔离多微信账号的 typing_ticket。
+type typingTicketStore struct {
+	mu      sync.Mutex
+	entries map[typingTicketCacheKey]typingTicketCacheEntry
+}
+
+var typingTickets = &typingTicketStore{entries: make(map[typingTicketCacheKey]typingTicketCacheEntry)}
+
+func (s *typingTicketStore) get(key typingTicketCacheKey, now time.Time) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[key]
+	if !ok {
+		return "", false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(s.entries, key)
+		return "", false
+	}
+	return entry.ticket, true
+}
+
+func (s *typingTicketStore) store(key typingTicketCacheKey, ticket string, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for cachedKey, entry := range s.entries {
+		if !now.Before(entry.expiresAt) {
+			delete(s.entries, cachedKey)
+		}
+	}
+	if _, exists := s.entries[key]; !exists && len(s.entries) >= maxTypingTicketCacheEntries {
+		return
+	}
+	s.entries[key] = typingTicketCacheEntry{ticket: ticket, expiresAt: now.Add(typingTicketTTL)}
+}
+
+func (s *typingTicketStore) invalidate(key typingTicketCacheKey) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.entries, key)
+}
 
 // Replier 封装一次微信会话的回复上下文。
 type Replier struct {
@@ -130,6 +191,13 @@ func (r *Replier) Typing(ctx context.Context, on bool) error {
 	if on {
 		status = ilink.TypingStatusTyping
 	}
+	key := typingTicketCacheKey{botID: r.Client.BotID(), userID: r.ToUserID}
+	if ticket, ok := typingTickets.get(key, typingNow()); ok {
+		if err := r.Client.SendTyping(ctx, r.ToUserID, ticket, status); err == nil {
+			return nil
+		}
+		typingTickets.invalidate(key)
+	}
 	configResp, err := r.Client.GetConfig(ctx, r.ToUserID, r.ContextToken)
 	if err != nil {
 		return fmt.Errorf("get config for typing: %w", err)
@@ -140,6 +208,7 @@ func (r *Replier) Typing(ctx context.Context, on bool) error {
 	if err := r.Client.SendTyping(ctx, r.ToUserID, configResp.TypingTicket, status); err != nil {
 		return fmt.Errorf("send typing: %w", err)
 	}
+	typingTickets.store(key, configResp.TypingTicket, typingNow())
 	return nil
 }
 
@@ -169,7 +238,7 @@ func (r *Replier) sendPlainText(ctx context.Context, plainText string, clientID 
 			}},
 			ContextToken: r.ContextToken,
 		},
-		BaseInfo: ilink.BaseInfo{},
+		BaseInfo: ilink.BuildBaseInfo(),
 	}
 	resp, err := r.Client.SendMessage(ctx, req)
 	if err != nil {

@@ -3,8 +3,13 @@ package agent
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -31,7 +36,7 @@ type codexInputDeliveryBaseline struct {
 func newCodexStartDeliveryBaseline(req CodexTurnRequest, state CodexThreadState) codexInputDeliveryBaseline {
 	return codexInputDeliveryBaseline{
 		kind: codexInputDeliveryStart, threadID: strings.TrimSpace(req.Runtime.Ref.ThreadID),
-		lastTurnID: strings.TrimSpace(state.LastTurnID), messageDigest: codexInputMessageDigest(req.Message),
+		lastTurnID: strings.TrimSpace(state.LastTurnID), messageDigest: codexTurnInputDigest(req.Message, req.Images),
 		previewDigest: codexInputMessageDigest(state.Preview),
 	}
 }
@@ -44,7 +49,7 @@ func (a *ACPAgent) captureCodexSteerDeliveryBaseline(
 	baseline := codexInputDeliveryBaseline{
 		kind: codexInputDeliverySteer, threadID: strings.TrimSpace(req.Runtime.Ref.ThreadID),
 		lastTurnID: strings.TrimSpace(state.LastTurnID), expectedTurnID: strings.TrimSpace(state.ActiveTurnID),
-		messageDigest: codexInputMessageDigest(req.Message), previewDigest: codexInputMessageDigest(state.Preview),
+		messageDigest: codexTurnInputDigest(req.Message, req.Images), previewDigest: codexInputMessageDigest(state.Preview),
 	}
 	if binding, ok := a.runtimeBindingForThread(req.Runtime.Ref.ConversationID, req.Runtime.Ref.ThreadID); ok &&
 		binding.Runtime == CodexRuntimeDesktop {
@@ -118,13 +123,148 @@ func countCodexInputDigest(snapshot codexThreadSnapshot, turnID string, digest s
 			continue
 		}
 		for _, item := range turn.Items {
-			if strings.EqualFold(strings.TrimSpace(item.Type), "userMessage") &&
-				codexInputMessageDigest(codexItemText(item)) == digest {
-				count++
+			if !strings.EqualFold(strings.TrimSpace(item.Type), "userMessage") {
+				continue
+			}
+			itemDigests, ok := codexThreadItemInputDigests(item)
+			if !ok {
+				continue
+			}
+			for _, itemDigest := range itemDigests {
+				if itemDigest == digest {
+					count++
+					break
+				}
 			}
 		}
 	}
 	return count
+}
+
+// codexTurnInputDigest 保持纯文本算法不变；含图片时使用文本与图片顺序组成的结构化摘要。
+func codexTurnInputDigest(message string, images []ImageInput) string {
+	if len(images) == 0 {
+		return codexInputMessageDigest(message)
+	}
+	normalized := strings.TrimSpace(strings.ReplaceAll(message, "\r\n", "\n"))
+	var builder strings.Builder
+	fmt.Fprintf(&builder, "text:%d:%s\n", len([]byte(normalized)), normalized)
+	for _, image := range images {
+		fmt.Fprintf(&builder, "image:%s:%s:%d\n",
+			strings.TrimSpace(image.Digest), strings.TrimSpace(image.MIMEType), image.SizeBytes)
+	}
+	sum := sha256.Sum256([]byte(builder.String()))
+	return fmt.Sprintf("sha256:%x", sum[:])
+}
+
+// codexThreadItemInputDigests 只信任能从快照内容重建文本与可验证本地图片的 userMessage。
+// 服务端只返回文本而不带可证实图片项时，digest 不匹配，写后核对保持 fail-closed。
+func codexThreadItemInputDigests(item codexThreadItem) ([]string, bool) {
+	images, ok := codexThreadItemImages(item)
+	if !ok {
+		return nil, false
+	}
+	texts := make([]string, 0, 2)
+	if text := strings.TrimSpace(item.Text); text != "" {
+		texts = append(texts, text)
+	}
+	if text, parsed := codexThreadItemContentText(item); parsed && (text != "" || len(images) > 0) {
+		texts = append(texts, text)
+	}
+	if len(texts) == 0 {
+		texts = append(texts, "")
+	}
+	seen := make(map[string]bool, len(texts))
+	digests := make([]string, 0, len(texts))
+	for _, text := range texts {
+		digest := codexTurnInputDigest(text, images)
+		if seen[digest] {
+			continue
+		}
+		seen[digest] = true
+		digests = append(digests, digest)
+	}
+	return digests, true
+}
+
+func codexThreadItemImages(item codexThreadItem) ([]ImageInput, bool) {
+	if len(item.Content) == 0 || string(item.Content) == "null" {
+		return nil, true
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(item.Content, &parts); err != nil {
+		return nil, true
+	}
+	images := make([]ImageInput, 0, len(parts))
+	for _, part := range parts {
+		if !strings.EqualFold(strings.TrimSpace(part.Type), "localImage") {
+			continue
+		}
+		image, ok := codexSnapshotImageInput(part.Path)
+		if !ok {
+			return nil, false
+		}
+		images = append(images, image)
+	}
+	return images, true
+}
+
+func codexThreadItemContentText(item codexThreadItem) (string, bool) {
+	if len(item.Content) == 0 || string(item.Content) == "null" {
+		return "", false
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(item.Content, &parts); err != nil {
+		return "", false
+	}
+	texts := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if strings.EqualFold(strings.TrimSpace(part.Type), "text") && strings.TrimSpace(part.Text) != "" {
+			texts = append(texts, strings.TrimSpace(part.Text))
+		}
+	}
+	return strings.Join(texts, "\n"), true
+}
+
+const maxCodexSnapshotImageBytes int64 = 8 * 1024 * 1024
+
+var allowedCodexSnapshotImageMIME = map[string]bool{
+	"image/png": true, "image/jpeg": true, "image/gif": true, "image/webp": true,
+}
+
+// codexSnapshotImageInput 从快照路径重建图片摘要；任何不可验证情况都返回 false。
+func codexSnapshotImageInput(path string) (ImageInput, bool) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ImageInput{}, false
+	}
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() ||
+		info.Size() > maxCodexSnapshotImageBytes {
+		return ImageInput{}, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || int64(len(data)) > maxCodexSnapshotImageBytes {
+		return ImageInput{}, false
+	}
+	mimeType := strings.ToLower(strings.TrimSpace(http.DetectContentType(data)))
+	if index := strings.IndexByte(mimeType, ';'); index >= 0 {
+		mimeType = strings.TrimSpace(mimeType[:index])
+	}
+	if !allowedCodexSnapshotImageMIME[mimeType] {
+		return ImageInput{}, false
+	}
+	sum := sha256.Sum256(data)
+	return ImageInput{
+		Path: path, Name: filepath.Base(path), MIMEType: mimeType,
+		SizeBytes: int64(len(data)), Digest: "sha256:" + hex.EncodeToString(sum[:]),
+	}, true
 }
 
 func codexInputMessageDigest(message string) string {

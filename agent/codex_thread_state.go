@@ -215,9 +215,22 @@ func isCodexThreadPendingFirstTurn(err error) bool {
 
 // SteerCodexThread 把用户补充输入追加到当前 active turn。
 func (a *ACPAgent) SteerCodexThread(ctx context.Context, conversationID string, threadID string, turnID string, message string) error {
+	return a.steerCodexThreadInput(ctx, conversationID, threadID, turnID, message, nil)
+}
+
+// steerCodexThreadInput 在补充输入中按顺序附加本地图片。
+func (a *ACPAgent) steerCodexThreadInput(
+	ctx context.Context,
+	conversationID string,
+	threadID string,
+	turnID string,
+	message string,
+	images []ImageInput,
+) error {
 	if a.protocol != protocolCodexAppServer {
 		return fmt.Errorf("agent is not codex app-server")
 	}
+	inputs := buildCodexUserInputs(message, images)
 	if binding, ok := a.runtimeBindingForThread(conversationID, threadID); ok {
 		switch binding.Runtime {
 		case CodexRuntimeUnknown:
@@ -229,14 +242,14 @@ func (a *ACPAgent) SteerCodexThread(ctx context.Context, conversationID string, 
 				return ErrCodexRuntimeUnavailable
 			}
 			return a.desktopRuntime.steerTurn(ctx, codexDesktopSteerTurnSpec{
-				ConversationID: threadID, ExpectedTurnID: turnID, Message: message,
+				ConversationID: threadID, ExpectedTurnID: turnID, Message: message, Input: inputs,
 			})
 		}
 	}
 	params := map[string]interface{}{
 		"threadId":       strings.TrimSpace(threadID),
 		"expectedTurnId": strings.TrimSpace(turnID),
-		"input":          []codexUserInput{{Type: "text", Text: message}},
+		"input":          inputs,
 	}
 	_, err := a.rpc(ctx, "turn/steer", params)
 	return err

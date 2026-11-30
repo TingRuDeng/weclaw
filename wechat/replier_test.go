@@ -11,14 +11,38 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/fastclaw-ai/weclaw/ilink"
 )
 
 type recordedCalls struct {
-	messages []ilink.SendMessageRequest
-	typing   []ilink.SendTypingRequest
+	mu             sync.Mutex
+	messages       []ilink.SendMessageRequest
+	typing         []ilink.SendTypingRequest
+	getConfigs     int
+	failNextTyping atomic.Int32
+}
+
+func (c *recordedCalls) messageRequests() []ilink.SendMessageRequest {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]ilink.SendMessageRequest(nil), c.messages...)
+}
+
+func (c *recordedCalls) typingRequests() []ilink.SendTypingRequest {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]ilink.SendTypingRequest(nil), c.typing...)
+}
+
+func (c *recordedCalls) getConfigCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.getConfigs
 }
 
 func newRecordingClient(t *testing.T) (*ilink.Client, *recordedCalls, func()) {
@@ -27,20 +51,31 @@ func newRecordingClient(t *testing.T) (*ilink.Client, *recordedCalls, func()) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/ilink/bot/getconfig":
+			calls.mu.Lock()
+			calls.getConfigs++
+			calls.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(ilink.GetConfigResponse{Ret: 0, TypingTicket: "ticket-1"})
 		case "/ilink/bot/sendtyping":
 			var req ilink.SendTypingRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Fatalf("decode typing request: %v", err)
 			}
+			calls.mu.Lock()
 			calls.typing = append(calls.typing, req)
+			calls.mu.Unlock()
+			if calls.failNextTyping.CompareAndSwap(1, 0) {
+				_ = json.NewEncoder(w).Encode(ilink.SendTypingResponse{Ret: 1, ErrMsg: "typing failed"})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(ilink.SendTypingResponse{Ret: 0})
 		case "/ilink/bot/sendmessage":
 			var req ilink.SendMessageRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Fatalf("decode message request: %v", err)
 			}
+			calls.mu.Lock()
 			calls.messages = append(calls.messages, req)
+			calls.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(ilink.SendMessageResponse{Ret: 0})
 		default:
 			t.Fatalf("unexpected path: %s", r.URL.Path)
@@ -67,8 +102,9 @@ func TestReadCDNBodyRejectsBodyAboveLimit(t *testing.T) {
 }
 
 func (c *recordedCalls) texts() []string {
-	texts := make([]string, 0, len(c.messages))
-	for _, msg := range c.messages {
+	messages := c.messageRequests()
+	texts := make([]string, 0, len(messages))
+	for _, msg := range messages {
 		for _, item := range msg.Msg.ItemList {
 			if item.TextItem != nil {
 				texts = append(texts, item.TextItem.Text)
@@ -79,8 +115,9 @@ func (c *recordedCalls) texts() []string {
 }
 
 func (c *recordedCalls) clientIDs() []string {
-	ids := make([]string, 0, len(c.messages))
-	for _, msg := range c.messages {
+	messages := c.messageRequests()
+	ids := make([]string, 0, len(messages))
+	for _, msg := range messages {
 		ids = append(ids, msg.Msg.ClientID)
 	}
 	return ids
@@ -98,6 +135,10 @@ func TestReplierSendTextFormatsForWeChat(t *testing.T) {
 	texts := calls.texts()
 	if len(texts) != 1 || texts[0] != "标题\n\n正文 code" {
 		t.Fatalf("texts=%#v, want formatted plain text", texts)
+	}
+	base := calls.messageRequests()[0].BaseInfo
+	if base.ChannelVersion != "2.4.4" || base.BotAgent != "WeClaw/2.4.4" {
+		t.Fatalf("text base_info=%+v, want 2.4.4 metadata", base)
 	}
 }
 
@@ -211,9 +252,28 @@ func TestReplierSendTextChunksLongText(t *testing.T) {
 	}
 }
 
+// resetTypingTicketCache 为缓存测试安装可控时钟并清空进程级缓存。
+func resetTypingTicketCache(t *testing.T) *time.Time {
+	t.Helper()
+	now := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+	typingTickets.mu.Lock()
+	typingTickets.entries = make(map[typingTicketCacheKey]typingTicketCacheEntry)
+	typingTickets.mu.Unlock()
+	previousNow := typingNow
+	typingNow = func() time.Time { return now }
+	t.Cleanup(func() {
+		typingNow = previousNow
+		typingTickets.mu.Lock()
+		typingTickets.entries = make(map[typingTicketCacheKey]typingTicketCacheEntry)
+		typingTickets.mu.Unlock()
+	})
+	return &now
+}
+
 func TestReplierTyping(t *testing.T) {
 	client, calls, closeServer := newRecordingClient(t)
 	defer closeServer()
+	resetTypingTicketCache(t)
 	reply := NewReplier(client, "user-1", "ctx-1", "client-1")
 
 	if err := reply.Typing(context.Background(), true); err != nil {
@@ -223,8 +283,109 @@ func TestReplierTyping(t *testing.T) {
 		t.Fatalf("Typing false error: %v", err)
 	}
 
-	if len(calls.typing) != 2 || calls.typing[0].Status != ilink.TypingStatusTyping || calls.typing[1].Status != ilink.TypingStatusCancel {
-		t.Fatalf("typing calls=%#v", calls.typing)
+	typing := calls.typingRequests()
+	if len(typing) != 2 || typing[0].Status != ilink.TypingStatusTyping || typing[1].Status != ilink.TypingStatusCancel {
+		t.Fatalf("typing calls=%#v", typing)
+	}
+}
+
+func TestReplierTypingCachesTicketForTwoMinutes(t *testing.T) {
+	client, calls, closeServer := newRecordingClient(t)
+	defer closeServer()
+	now := resetTypingTicketCache(t)
+	reply := NewReplier(client, "user-1", "ctx-1", "client-1")
+
+	if err := reply.Typing(context.Background(), true); err != nil {
+		t.Fatalf("first Typing error: %v", err)
+	}
+	if err := reply.Typing(context.Background(), false); err != nil {
+		t.Fatalf("cached Typing error: %v", err)
+	}
+	if count := calls.getConfigCount(); count != 1 {
+		t.Fatalf("getconfig calls=%d, want cached ticket reuse", count)
+	}
+
+	*now = now.Add(2*time.Minute - time.Second)
+	if err := reply.Typing(context.Background(), true); err != nil {
+		t.Fatalf("Typing before expiry error: %v", err)
+	}
+	if count := calls.getConfigCount(); count != 1 {
+		t.Fatalf("getconfig calls=%d before TTL expiry, want 1", count)
+	}
+
+	*now = now.Add(time.Second)
+	if err := reply.Typing(context.Background(), false); err != nil {
+		t.Fatalf("Typing after expiry error: %v", err)
+	}
+	if count := calls.getConfigCount(); count != 2 {
+		t.Fatalf("getconfig calls=%d after TTL expiry, want 2", count)
+	}
+}
+
+func TestReplierTypingCachesTicketPerBotAndUser(t *testing.T) {
+	client, calls, closeServer := newRecordingClient(t)
+	defer closeServer()
+	resetTypingTicketCache(t)
+
+	if err := NewReplier(client, "user-1", "ctx-1", "client-1").Typing(context.Background(), true); err != nil {
+		t.Fatalf("user-1 Typing error: %v", err)
+	}
+	if err := NewReplier(client, "user-2", "ctx-2", "client-2").Typing(context.Background(), true); err != nil {
+		t.Fatalf("user-2 Typing error: %v", err)
+	}
+	if count := calls.getConfigCount(); count != 2 {
+		t.Fatalf("getconfig calls=%d, want one per user", count)
+	}
+
+	if err := NewReplier(client, "user-1", "ctx-3", "client-3").Typing(context.Background(), false); err != nil {
+		t.Fatalf("cached user-1 Typing error: %v", err)
+	}
+	if count := calls.getConfigCount(); count != 2 {
+		t.Fatalf("getconfig calls=%d, want same bot/user cache hit", count)
+	}
+
+	secondClient := ilink.NewClient(&ilink.Credentials{
+		BotToken:   "token-2",
+		ILinkBotID: "bot-2",
+		BaseURL:    client.BaseURL(),
+	})
+	if err := NewReplier(secondClient, "user-1", "ctx-1", "client-4").Typing(context.Background(), true); err != nil {
+		t.Fatalf("second bot Typing error: %v", err)
+	}
+	if count := calls.getConfigCount(); count != 3 {
+		t.Fatalf("getconfig calls=%d, want separate cache per bot", count)
+	}
+}
+
+func TestReplierTypingRefetchesAfterCachedTicketSendFailure(t *testing.T) {
+	client, calls, closeServer := newRecordingClient(t)
+	defer closeServer()
+	resetTypingTicketCache(t)
+	reply := NewReplier(client, "user-1", "ctx-1", "client-1")
+
+	if err := reply.Typing(context.Background(), true); err != nil {
+		t.Fatalf("first Typing error: %v", err)
+	}
+	calls.failNextTyping.Store(1)
+	if err := reply.Typing(context.Background(), false); err != nil {
+		t.Fatalf("retried Typing error: %v", err)
+	}
+	if count := calls.getConfigCount(); count != 2 {
+		t.Fatalf("getconfig calls=%d, want refetch after cached sendtyping failure", count)
+	}
+	typing := calls.typingRequests()
+	if len(typing) != 3 {
+		t.Fatalf("typing calls=%d, want cached attempt, failure, and retry", len(typing))
+	}
+	if typing[2].TypingTicket != "ticket-1" || typing[2].Status != ilink.TypingStatusCancel {
+		t.Fatalf("retry request=%+v, want refetched ticket and cancel status", typing[2])
+	}
+
+	if err := reply.Typing(context.Background(), true); err != nil {
+		t.Fatalf("post-retry Typing error: %v", err)
+	}
+	if count := calls.getConfigCount(); count != 2 {
+		t.Fatalf("getconfig calls=%d, want refreshed ticket cached", count)
 	}
 }
 
@@ -254,10 +415,14 @@ func TestReplierSendImageUploadsAndSendsImageItem(t *testing.T) {
 		t.Fatalf("SendImage error: %v", err)
 	}
 
-	if len(calls.messages) != 1 {
-		t.Fatalf("messages=%#v, want one image message", calls.messages)
+	messages := calls.messageRequests()
+	if len(messages) != 1 {
+		t.Fatalf("messages=%#v, want one image message", messages)
 	}
-	item := calls.messages[0].Msg.ItemList[0]
+	if base := messages[0].BaseInfo; base.ChannelVersion != "2.4.4" || base.BotAgent != "WeClaw/2.4.4" {
+		t.Fatalf("media base_info=%+v, want 2.4.4 metadata", base)
+	}
+	item := messages[0].Msg.ItemList[0]
 	if item.Type != ilink.ItemTypeImage || item.ImageItem == nil || item.ImageItem.Media == nil {
 		t.Fatalf("sent item=%#v, want image item", item)
 	}

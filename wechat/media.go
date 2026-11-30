@@ -68,7 +68,7 @@ func (r *Replier) sendMediaData(ctx context.Context, fileName string, source str
 			ItemList:     []ilink.MessageItem{item},
 			ContextToken: r.ContextToken,
 		},
-		BaseInfo: ilink.BaseInfo{},
+		BaseInfo: ilink.BuildBaseInfo(),
 	}
 	resp, err := r.Client.SendMessage(ctx, req)
 	if err != nil {

@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fastclaw-ai/weclaw/agent"
 	"github.com/fastclaw-ai/weclaw/config"
 	"github.com/fastclaw-ai/weclaw/messaging"
 	"github.com/fastclaw-ai/weclaw/platform"
@@ -62,6 +63,40 @@ func TestStartHandlerStatusShowsWeClawVersion(t *testing.T) {
 	text := strings.Join(reply.TextsSnapshot(), "\n")
 	if !strings.Contains(text, "版本: v9.8.7") {
 		t.Fatalf("/status reply missing build version, got %q", text)
+	}
+}
+
+func TestStartDefaultAgentCapturesInitialDefaultBeforeGoroutine(t *testing.T) {
+	initialAgent, err := agent.NewHTTPAgent(agent.HTTPAgentConfig{Endpoint: "https://example.invalid"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan string, 1)
+	handler := messaging.NewHandlerWithErrorFactory(func(_ context.Context, name string) (agent.Agent, error) {
+		started <- name
+		return initialAgent, nil
+	}, nil)
+	cfg := config.DefaultConfig()
+	cfg.DefaultAgent = "first"
+	cfg.Agents["first"] = config.AgentConfig{Type: "http", Endpoint: "https://example.invalid"}
+	cfg.Agents["second"] = config.AgentConfig{Type: "http", Endpoint: "https://example.invalid"}
+
+	done := startDefaultAgent(context.Background(), handler, cfg)
+	cfg.DefaultAgent = "second"
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("startDefaultAgent did not finish")
+	}
+
+	if got := <-started; got != "first" {
+		t.Fatalf("started agent=%q, want captured initial default", got)
+	}
+	if handler.AgentByName("first") == nil {
+		t.Fatal("captured initial default agent was not registered")
+	}
+	if handler.AgentByName("second") != nil {
+		t.Fatal("mutated config default must not start another agent")
 	}
 }
 

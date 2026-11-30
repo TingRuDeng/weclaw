@@ -10,6 +10,7 @@ type codexDesktopTurnOptions struct {
 	ctx             context.Context
 	binding         CodexThreadBinding
 	message         string
+	images          []ImageInput
 	onProgress      func(string)
 	onProgressEvent func(ProgressEvent)
 	onStarted       func(string) error
@@ -26,7 +27,7 @@ func (a *ACPAgent) chatCodexDesktopTurn(opts codexDesktopTurnOptions) (string, e
 	}
 	defer a.unregisterTurnChannel(threadID, turnCh)
 	turnID, err := a.desktopRuntime.startTurn(opts.ctx, codexDesktopStartTurnSpec{
-		ConversationID: threadID, Input: []codexUserInput{{Type: "text", Text: opts.message}},
+		ConversationID: threadID, Input: buildCodexUserInputs(opts.message, opts.images),
 		Cwd:               a.cwdForConversation(opts.binding.Ref.ConversationID),
 		ApprovalPolicy:    a.approvalPolicyForContext(opts.ctx),
 		ApprovalsReviewer: a.approvalReviewerForCodex(),

@@ -22,9 +22,13 @@ type agentMessageRequest struct {
 	reply        platform.Replier
 	name         string
 	message      string
+	input        agent.MessageInput
+	imageLease   *stagedImageLease
 	clientID     string
 	messageKey   string
 	trace        observability.TraceContext
+	// imageLeaseRetained 记录当前请求是否已持有一个可转交的副本引用。
+	imageLeaseRetained bool
 }
 
 type synchronousAgentRuntime struct {
@@ -34,6 +38,23 @@ type synchronousAgentRuntime struct {
 	replyCtx    context.Context
 	progressCfg config.ProgressConfig
 	lifecycle   agentTaskLifecycle
+}
+
+// retainImageLease 为可能排队或异步执行的请求持有图片副本引用。
+func (r *agentMessageRequest) retainImageLease() {
+	if r == nil || r.imageLease == nil || r.imageLeaseRetained {
+		return
+	}
+	r.imageLease.retain()
+	r.imageLeaseRetained = true
+}
+
+func (r *agentMessageRequest) releaseImageLease() {
+	if r == nil || r.imageLease == nil || !r.imageLeaseRetained {
+		return
+	}
+	r.imageLease.release()
+	r.imageLeaseRetained = false
 }
 
 type agentDispatchRuntime struct {
@@ -104,6 +125,7 @@ func newCodexAgentTaskOptions(runtime agentDispatchRuntime) codexAgentTaskOption
 		ctx: runtime.req.ctx, platform: runtime.req.platformName, accountID: runtime.req.accountID,
 		userID: runtime.req.userID, routeUserID: runtime.req.routeUserID, routeIsGroup: runtime.req.routeIsGroup,
 		reply: runtime.req.reply, agentName: runtime.req.name, message: runtime.req.message,
+		input: runtime.req.input, imageLease: runtime.req.imageLease, imageLeaseRetained: runtime.req.imageLeaseRetained,
 		clientID: runtime.req.clientID, messageKey: runtime.req.messageKey, replyPrefix: runtime.prefix,
 		agent: runtime.agent, progressCfg: runtime.progressCfg, trace: runtime.req.trace,
 	}
@@ -115,6 +137,7 @@ func newAgentTaskOptions(runtime agentDispatchRuntime) agentTaskOptions {
 		ctx: runtime.req.ctx, platformName: runtime.req.platformName, accountID: runtime.req.accountID,
 		userID: runtime.req.userID, routeUserID: runtime.req.routeUserID, routeIsGroup: runtime.req.routeIsGroup,
 		reply: runtime.req.reply, agentName: runtime.req.name, message: runtime.req.message,
+		input: runtime.req.input, imageLease: runtime.req.imageLease, imageLeaseRetained: runtime.req.imageLeaseRetained,
 		replyPrefix: runtime.prefix, agent: runtime.agent, progressCfg: runtime.progressCfg, trace: runtime.req.trace,
 	}
 }
@@ -122,16 +145,21 @@ func newAgentTaskOptions(runtime agentDispatchRuntime) agentTaskOptions {
 // runSynchronousAgentMessage 为非后台 Agent 建立互斥锁、可停止任务状态并在独立 goroutine 中执行，
 // 避免长耗时任务阻塞同一用户的控制命令（如 /stop、/status）或审批回复。
 func (h *Handler) runSynchronousAgentMessage(runtime synchronousAgentRuntime) {
+	runtime.req.input = normalizeAgentInput(runtime.req.input, runtime.req.message)
 	taskParentCtx := context.WithoutCancel(runtime.req.ctx)
 	runtime.req.ctx = taskParentCtx
 	runtime.replyCtx = taskParentCtx
 	agentCtx, cancel := contextWithTaskTimeout(taskParentCtx, runtime.progressCfg)
 	key := h.agentExecutionKeyForRoute(runtime.req.userID, runtime.req.routeUserID, runtime.req.name, runtime.agent)
+	runtime.req.retainImageLease()
 	admission := h.beginOrQueueActiveTask(agentCtx, key, activeTaskMeta{
 		owner: runtime.req.userID, routeUserID: runtime.req.routeUserID,
 		agentName: runtime.req.name, message: runtime.req.message, trace: runtime.req.trace,
 	}, h.pendingSynchronousAgentTask(runtime))
 	if admission.status != activeTaskStarted {
+		if admission.status != activeTaskQueued {
+			runtime.req.releaseImageLease()
+		}
 		h.recordTaskAdmissionTrace(runtime.req.trace, admission.status)
 		cancel()
 		h.replyAgentTaskAdmission(agentTaskAdmissionNotice{
@@ -156,6 +184,7 @@ func (h *Handler) runSynchronousAgentMessage(runtime synchronousAgentRuntime) {
 
 func (h *Handler) runSynchronousAgentTask(runtime synchronousAgentRuntime, key string) {
 	defer h.completeAgentTaskLifecycle(runtime.lifecycle)
+	defer runtime.req.releaseImageLease()
 	unlock := h.lockAgentExecution(key)
 	defer unlock()
 	h.executeSynchronousAgentMessage(runtime)
@@ -169,6 +198,7 @@ func (h *Handler) pendingSynchronousAgentTask(runtime synchronousAgentRuntime) p
 	return pendingAgentTask{
 		message: runtime.req.message,
 		run:     func() { h.runSynchronousAgentMessage(runtime) },
+		release: runtime.req.releaseImageLease,
 	}
 }
 
@@ -182,9 +212,9 @@ func (h *Handler) executeSynchronousAgentMessage(runtime synchronousAgentRuntime
 		return
 	}
 	runtime.lifecycle.opts.task.setTraceConversation(conversationID, "")
-	reply, err := h.chatWithAgentWithProgressEvents(
+	reply, err := h.chatWithAgentInputWithProgressEvents(
 		runtime.lifecycle.opts.taskCtx, runtime.agent, conversationID,
-		runtime.req.message, runtime.lifecycle.recordProgress,
+		runtime.req.input, runtime.lifecycle.recordProgress,
 	)
 	if err == nil {
 		h.recordCodexThread(runtime.req.routeUserID, runtime.req.name, runtime.agent, conversationID)

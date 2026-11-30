@@ -39,6 +39,7 @@ func (h *Handler) Drain(ctx context.Context, force bool) (RuntimeDrainResult, er
 		h.tasks.mu.Unlock()
 		return result, ErrActiveTasksRunning
 	}
+	var discardedPending []pendingAgentTask
 	if force {
 		for _, task := range tasks {
 			task.mu.Lock()
@@ -47,16 +48,21 @@ func (h *Handler) Drain(ctx context.Context, force bool) (RuntimeDrainResult, er
 					(task.inProcessCodexLifecycle && task.detachCodexObserver != nil))
 			if preserveCodexObserver {
 				task.preserveRecoveryOnDrain = true
+				discardedPending = append(discardedPending, task.pending)
 				task.pending = pendingAgentTask{}
 			} else if task.phase != codexTaskTerminal {
 				task.phase = codexTaskStopping
 				task.stopRequested = true
+				discardedPending = append(discardedPending, task.pending)
 				task.pending = pendingAgentTask{}
 			}
 			task.mu.Unlock()
 		}
 	}
 	h.tasks.mu.Unlock()
+	for _, pending := range discardedPending {
+		pending.discard()
+	}
 
 	if !force || len(tasks) == 0 {
 		result.RemainingTasks = 0

@@ -100,6 +100,15 @@ func TestConfigValidateRejectsNegativeHTTPMaxHistory(t *testing.T) {
 	}
 }
 
+func TestConfigValidateRejectsNegativeHTTPTimeout(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Agents["http"] = AgentConfig{Type: "http", Endpoint: "https://example.com", TimeoutSeconds: -1}
+
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "timeout_seconds") {
+		t.Fatalf("Validate error=%v, want negative timeout_seconds rejection", err)
+	}
+}
+
 func TestConfigValidateRejectsNegativeStreamTimelineLimitAtEveryLayer(t *testing.T) {
 	negative := -1
 	tests := []struct {

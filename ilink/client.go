@@ -18,6 +18,8 @@ const (
 	longPollTimeout = 35 * time.Second
 	sendTimeout     = 15 * time.Second
 	maxResponseBody = 16 << 20
+	channelVersion  = "2.4.4"
+	defaultBotAgent = "WeClaw/" + channelVersion
 )
 
 // Client is an iLink HTTP API client.
@@ -56,6 +58,11 @@ func NewUnauthenticatedClient() *Client {
 	}
 }
 
+// BuildBaseInfo 返回所有 iLink 请求共用的渠道元数据。
+func BuildBaseInfo() BaseInfo {
+	return BaseInfo{ChannelVersion: channelVersion, BotAgent: defaultBotAgent}
+}
+
 // BotID returns the bot's user ID.
 func (c *Client) BotID() string {
 	return c.botID
@@ -65,7 +72,7 @@ func (c *Client) BotID() string {
 func (c *Client) GetUpdates(ctx context.Context, buf string) (*GetUpdatesResponse, error) {
 	reqBody := GetUpdatesRequest{
 		GetUpdatesBuf: buf,
-		BaseInfo:      BaseInfo{ChannelVersion: "1.0.0"},
+		BaseInfo:      BuildBaseInfo(),
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, longPollTimeout+5*time.Second)
@@ -101,7 +108,7 @@ func (c *Client) GetConfig(ctx context.Context, userID, contextToken string) (*G
 	req := GetConfigRequest{
 		ILinkUserID:  userID,
 		ContextToken: contextToken,
-		BaseInfo:     BaseInfo{},
+		BaseInfo:     BuildBaseInfo(),
 	}
 
 	var resp GetConfigResponse
@@ -123,7 +130,7 @@ func (c *Client) SendTyping(ctx context.Context, userID, typingTicket string, st
 		ILinkUserID:  userID,
 		TypingTicket: typingTicket,
 		Status:       status,
-		BaseInfo:     BaseInfo{},
+		BaseInfo:     BuildBaseInfo(),
 	}
 
 	var resp SendTypingResponse
@@ -138,8 +145,11 @@ func (c *Client) GetUploadURL(ctx context.Context, req *GetUploadURLRequest) (*G
 	ctx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
 
+	body := *req
+	body.BaseInfo = BuildBaseInfo()
+
 	var resp GetUploadURLResponse
-	if err := c.doPost(ctx, "/ilink/bot/getuploadurl", req, &resp); err != nil {
+	if err := c.doPost(ctx, "/ilink/bot/getuploadurl", body, &resp); err != nil {
 		return nil, err
 	}
 	if err := ilinkBusinessError("getuploadurl", resp.Ret, resp.ErrMsg); err != nil {

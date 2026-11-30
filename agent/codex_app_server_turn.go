@@ -20,6 +20,7 @@ type codexAppServerTurnOptions struct {
 	ctx             context.Context
 	conversationID  string
 	message         string
+	images          []ImageInput
 	onProgress      func(string)
 	onProgressEvent func(ProgressEvent)
 	onStarted       func(string) error
@@ -129,7 +130,7 @@ func (a *ACPAgent) callCodexAppServerTurnStart(runtime *codexAppServerTurnRuntim
 	result, err := a.rpc(runtime.opts.ctx, "turn/start", codexTurnStartParams{
 		ThreadID: runtime.threadID, ApprovalPolicy: a.approvalPolicyForContext(runtime.opts.ctx),
 		ApprovalsReviewer: a.approvalReviewerForCodex(),
-		Input:             []codexUserInput{{Type: "text", Text: runtime.opts.message}},
+		Input:             buildCodexUserInputs(runtime.opts.message, runtime.opts.images),
 		SandboxPolicy:     map[string]interface{}{"type": a.sandboxPolicyTypeForCodex()},
 		Cwd:               a.cwdForConversation(runtime.opts.conversationID),
 	})

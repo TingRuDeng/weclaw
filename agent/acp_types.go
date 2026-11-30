@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -44,6 +45,11 @@ type acpInitializeAgentInfo struct {
 
 type acpAgentCapabilities struct {
 	Session acpInitializeSessionCapabilities `json:"sessionCapabilities"`
+	Prompt  acpInitializePromptCapabilities  `json:"promptCapabilities"`
+}
+
+type acpInitializePromptCapabilities struct {
+	Image bool `json:"image"`
 }
 
 type acpInitializeSessionCapabilities struct {
@@ -88,8 +94,10 @@ type promptParams struct {
 }
 
 type promptEntry struct {
-	Type string `json:"type"`
-	Text string `json:"text,omitempty"`
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	Data     string `json:"data,omitempty"`
+	MIMEType string `json:"mimeType,omitempty"`
 }
 
 type sessionUpdateParams struct {
@@ -193,6 +201,23 @@ type codexTurnStartParams struct {
 type codexUserInput struct {
 	Type string `json:"type"`
 	Text string `json:"text,omitempty"`
+	Path string `json:"path,omitempty"`
+}
+
+// buildCodexUserInputs 按文本在前、图片按发送顺序在后构造统一的 Codex 输入。
+func buildCodexUserInputs(message string, images []ImageInput) []codexUserInput {
+	inputs := make([]codexUserInput, 0, len(images)+1)
+	if strings.TrimSpace(message) != "" {
+		inputs = append(inputs, codexUserInput{Type: "text", Text: message})
+	}
+	for _, image := range images {
+		path := strings.TrimSpace(image.Path)
+		if path == "" {
+			continue
+		}
+		inputs = append(inputs, codexUserInput{Type: "localImage", Path: path})
+	}
+	return inputs
 }
 
 type codexTurnEvent struct {

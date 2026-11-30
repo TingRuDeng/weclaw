@@ -92,8 +92,16 @@ func (t *activeAgentTask) terminalDeliveryGuardSnapshot() terminalDeliveryGuard 
 type pendingAgentTask struct {
 	message         string
 	run             func()
+	release         func()
 	codexRoute      codexConversationRoute
 	controlRevision string
+}
+
+// discard 释放排队消息持有的资源；只有确认不会执行该 pending 时调用。
+func (p pendingAgentTask) discard() {
+	if p.release != nil {
+		p.release()
+	}
 }
 
 func (t *activeAgentTask) pendingGuide() string {
@@ -161,6 +169,7 @@ func (h *Handler) finishActiveTask(key string, task *activeAgentTask) {
 	removed := false
 	agentName := ""
 	threadID := ""
+	discardedPending := pendingAgentTask{}
 	if h.tasks.active[key] == task {
 		task.mu.Lock()
 		terminal := task.phase == codexTaskTerminal
@@ -169,12 +178,17 @@ func (h *Handler) finishActiveTask(key string, task *activeAgentTask) {
 			task.mu.Lock()
 			agentName = task.agentName
 			threadID = task.codexThreadID
+			if !task.pendingSteering {
+				discardedPending = task.pending
+				task.pending = pendingAgentTask{}
+			}
 			task.mu.Unlock()
 			delete(h.tasks.active, key)
 			removed = true
 		}
 	}
 	h.tasks.mu.Unlock()
+	discardedPending.discard()
 	if removed {
 		close(task.done)
 		h.unsubscribeCodexThreadAfterTask(agentName, threadID)
@@ -217,7 +231,8 @@ func (h *Handler) detachPendingGuideExpected(key string, actor string, expectati
 		h.tasks.mu.Unlock()
 		return "", task, false, false
 	}
-	message := task.pending.message
+	pending := task.pending
+	message := pending.message
 	if message == "" {
 		task.mu.Unlock()
 		h.tasks.mu.Unlock()
@@ -228,6 +243,7 @@ func (h *Handler) detachPendingGuideExpected(key string, actor string, expectati
 	cancel := task.cancel
 	task.mu.Unlock()
 	h.tasks.mu.Unlock()
+	pending.discard()
 	cancel()
 	return message, task, true, false
 }
@@ -251,7 +267,9 @@ func (h *Handler) clearPendingGuideExpected(key string, actor string, expectatio
 	if task.pending.message == "" {
 		return false, false
 	}
+	discarded := task.pending
 	task.pending = pendingAgentTask{}
+	discarded.discard()
 	return true, false
 }
 
@@ -298,7 +316,9 @@ func (h *Handler) finishExternalCodexGuide(key string, task *activeAgentTask, de
 	}
 	task.pendingSteering = false
 	pending := pendingAgentTask{}
+	discarded := pendingAgentTask{}
 	if delivered {
+		discarded = task.pending
 		task.pending = pendingAgentTask{}
 	} else if !active {
 		pending = task.pending
@@ -306,6 +326,7 @@ func (h *Handler) finishExternalCodexGuide(key string, task *activeAgentTask, de
 	}
 	task.mu.Unlock()
 	h.tasks.mu.Unlock()
+	discarded.discard()
 	if pending.run != nil {
 		pending.run()
 	}
@@ -334,8 +355,12 @@ func (h *Handler) claimAndCompleteActiveTask(key string, task *activeAgentTask) 
 		return pendingAgentTask{}, false, false
 	}
 	pending := pendingAgentTask{}
+	discarded := pendingAgentTask{}
 	if task.phase == codexTaskTerminal && !task.pendingSteering {
 		pending = task.pending
+		task.pending = pendingAgentTask{}
+	} else if !task.pendingSteering {
+		discarded = task.pending
 		task.pending = pendingAgentTask{}
 	}
 	agentName := task.agentName
@@ -343,9 +368,11 @@ func (h *Handler) claimAndCompleteActiveTask(key string, task *activeAgentTask) 
 	delete(h.tasks.active, key)
 	task.mu.Unlock()
 	h.tasks.mu.Unlock()
+	discarded.discard()
 	close(task.done)
 	h.unsubscribeCodexThreadAfterTask(agentName, threadID)
 	if pending.message == "" || pending.run == nil {
+		pending.discard()
 		return pendingAgentTask{}, false, true
 	}
 	return pending, true, true
@@ -381,8 +408,12 @@ func (h *Handler) finishClaimedActiveTask(key string, task *activeAgentTask) (pe
 		return pendingAgentTask{}, false
 	}
 	pending := pendingAgentTask{}
+	discarded := pendingAgentTask{}
 	if task.phase == codexTaskTerminal && !task.pendingSteering {
 		pending = task.pending
+		task.pending = pendingAgentTask{}
+	} else if !task.pendingSteering {
+		discarded = task.pending
 		task.pending = pendingAgentTask{}
 	}
 	agentName := task.agentName
@@ -390,9 +421,11 @@ func (h *Handler) finishClaimedActiveTask(key string, task *activeAgentTask) (pe
 	delete(h.tasks.active, key)
 	task.mu.Unlock()
 	h.tasks.mu.Unlock()
+	discarded.discard()
 	close(task.done)
 	h.unsubscribeCodexThreadAfterTask(agentName, threadID)
 	if pending.message == "" || pending.run == nil {
+		pending.discard()
 		return pendingAgentTask{}, false
 	}
 	return pending, true

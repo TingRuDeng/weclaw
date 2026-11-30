@@ -60,7 +60,7 @@ func (h *Handler) steerMessageIntoLiveTask(opts codexTaskPreflightOptions, task 
 		submitCtx = taskOpts.ctx
 	}
 	_, err := steeringAgent.SteerCodexInput(submitCtx, h.codexSteerInputRequest(
-		opts.route, task, taskOpts.message, taskOpts.messageKey,
+		opts.route, task, taskOpts.input, taskOpts.messageKey,
 	))
 	if errors.Is(err, agent.ErrCodexNoActiveTurn) {
 		if codexTaskUsesReadOnlySynchronization(task) {
@@ -116,12 +116,12 @@ func codexTaskUsesReadOnlySynchronization(task *activeAgentTask) bool {
 func (h *Handler) codexSteerInputRequest(
 	route codexConversationRoute,
 	task *activeAgentTask,
-	message string,
+	input agent.MessageInput,
 	messageKey string,
 ) agent.CodexTurnRequest {
 	request := h.buildCodexRuntimeRequestForTurn(route, route.threadID)
 	return agent.CodexTurnRequest{
-		Runtime: request, Message: message,
+		Runtime: request, Message: input.Text, Images: input.Images,
 		AttemptID: uuid.NewString(), MessageKey: messageKey,
 		OnInputAttempt: h.ensureCodexInputAttempts().record,
 		OnTurnSteered: func(thread agent.CodexThreadRef, turnID string) error {

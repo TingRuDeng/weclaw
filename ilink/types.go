@@ -50,6 +50,7 @@ type Credentials struct {
 // BaseInfo is included in request bodies.
 type BaseInfo struct {
 	ChannelVersion string `json:"channel_version,omitempty"`
+	BotAgent       string `json:"bot_agent,omitempty"`
 }
 
 // GetUpdatesRequest is the body for getupdates.

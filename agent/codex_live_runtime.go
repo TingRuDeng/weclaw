@@ -80,8 +80,10 @@ type CodexProviderPreparation struct {
 }
 
 type CodexTurnRequest struct {
-	Runtime    CodexRuntimeRequest
-	Message    string
+	Runtime CodexRuntimeRequest
+	Message string
+	// Images 按用户发送顺序携带本地图片；Message 继续兼容纯文本调用。
+	Images     []ImageInput
 	OnProgress func(string)
 	// OnProgressEvent 优先于 OnProgress；保留旧字段供现有调用方兼容。
 	OnProgressEvent func(ProgressEvent)
