@@ -117,6 +117,16 @@ func TestGiteeMirrorPublishesVerifiedOfficialAssetsWithoutLeakingToken(t *testin
 	}
 
 	checkJSON := filepath.Join(root, "release-check.json")
+	assetSizes := map[string]int{
+		"checksums.txt": checksums.Len(),
+	}
+	for _, name := range assetNames {
+		gzOut, err := exec.Command("gzip", "-n", "-9", "-c", filepath.Join(assetsDir, name)).Output()
+		if err != nil {
+			t.Fatalf("gzip fixture %s: %v", name, err)
+		}
+		assetSizes[name+".gz"] = len(gzOut)
+	}
 	var assetsJSON strings.Builder
 	assetsJSON.WriteString(`[`)
 	allAssets := []string{"weclaw_darwin_arm64.gz", "weclaw_linux_amd64.gz", "checksums.txt"}
@@ -124,7 +134,7 @@ func TestGiteeMirrorPublishesVerifiedOfficialAssetsWithoutLeakingToken(t *testin
 		if index > 0 {
 			assetsJSON.WriteByte(',')
 		}
-		fmt.Fprintf(&assetsJSON, `{"id":%d,"size":100,"name":%q,"browser_download_url":%q}`, index+1, name, "https://gitee.com/download/"+name)
+		fmt.Fprintf(&assetsJSON, `{"id":%d,"size":%d,"name":%q,"browser_download_url":%q}`, index+1, assetSizes[name], name, "https://gitee.com/download/"+name)
 	}
 	assetsJSON.WriteString(`]`)
 	if err := os.WriteFile(checkJSON, []byte(assetsJSON.String()), 0o644); err != nil {
@@ -838,29 +848,31 @@ func TestReleaseWorkflowsPinThirdPartyReleaseAction(t *testing.T) {
 }
 
 func TestWorkflowsPinAllGitHubActionsToReviewedCommits(t *testing.T) {
-	required := []string{
-		"actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0",
-		"actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0",
+	pinnedCheckout := "actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0"
+	pinnedSetupGo := "actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0"
+	workflows := []struct {
+		path          string
+		requireGoTool bool
+	}{
+		{path: filepath.Join("..", ".github", "workflows", "ci.yml"), requireGoTool: true},
+		{path: filepath.Join("..", ".github", "workflows", "release.yml"), requireGoTool: true},
+		{path: filepath.Join("..", ".github", "workflows", "mirror-gitee.yml"), requireGoTool: false},
 	}
-	workflows := []string{
-		filepath.Join("..", ".github", "workflows", "ci.yml"),
-		filepath.Join("..", ".github", "workflows", "release.yml"),
-		filepath.Join("..", ".github", "workflows", "mirror-gitee.yml"),
-	}
-	for _, path := range workflows {
-		content, err := os.ReadFile(path)
+	for _, wf := range workflows {
+		content, err := os.ReadFile(wf.path)
 		if err != nil {
-			t.Fatalf("read %s: %v", path, err)
+			t.Fatalf("read %s: %v", wf.path, err)
 		}
 		text := string(content)
-		for _, action := range required {
-			if !strings.Contains(text, action) {
-				t.Fatalf("%s must pin reviewed action %q", path, action)
-			}
+		if !strings.Contains(text, pinnedCheckout) {
+			t.Fatalf("%s must pin reviewed action %q", wf.path, pinnedCheckout)
+		}
+		if (wf.requireGoTool || strings.Contains(text, "actions/setup-go")) && !strings.Contains(text, pinnedSetupGo) {
+			t.Fatalf("%s must pin reviewed action %q", wf.path, pinnedSetupGo)
 		}
 		for _, mutable := range []string{"actions/checkout@v", "actions/setup-go@v"} {
 			if strings.Contains(text, mutable) {
-				t.Fatalf("%s contains mutable action ref %q", path, mutable)
+				t.Fatalf("%s contains mutable action ref %q", wf.path, mutable)
 			}
 		}
 	}

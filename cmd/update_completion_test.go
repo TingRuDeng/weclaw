@@ -217,7 +217,7 @@ func TestFinishUpdateRestartFailureRestoresPreviousVersionAndService(t *testing.
 	}
 
 	err := finishUpdate(
-		context.Background(), "v1", "v2", true, false,
+		context.Background(), "v0.1.1", "v0.1.2", true, false,
 		func(string) (updateTransaction, error) {
 			calls = append(calls, "apply")
 			return transaction, nil
@@ -254,7 +254,7 @@ func TestFinishUpdatePreflightFailureRestoresPreviousBinary(t *testing.T) {
 	}
 
 	err := finishUpdate(
-		context.Background(), "v1", "v2", true, false,
+		context.Background(), "v0.1.1", "v0.1.2", true, false,
 		func(string) (updateTransaction, error) {
 			return updateTransaction{rollback: func() error { rolledBack = true; return nil }}, nil
 		},
@@ -283,7 +283,7 @@ func TestFinishUpdateWithoutRestartStillRollsBackPreflightFailure(t *testing.T) 
 	}
 
 	err := finishUpdate(
-		context.Background(), "v1", "v2", false, false,
+		context.Background(), "v0.1.1", "v0.1.2", false, false,
 		func(string) (updateTransaction, error) {
 			return updateTransaction{
 				commit:   func() { committed = true },

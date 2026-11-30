@@ -19,11 +19,7 @@ func (s *Server) authorizeRead(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return false
 	}
-	if constantTimeEqual(sendAuthToken(r), s.token) {
-		return true
-	}
-	http.Error(w, "unauthorized", http.StatusUnauthorized)
-	return false
+	return s.verifyTokenWithThrottle(w, r, false)
 }
 
 // authorizeSend adds per-source failure throttling to the externally reachable
@@ -32,18 +28,7 @@ func (s *Server) authorizeSend(w http.ResponseWriter, r *http.Request) bool {
 	if s.token == "" {
 		return s.authorizeRead(w, r)
 	}
-	client := auththrottle.ClientKey(r)
-	if s.sendAuth.Blocked(client) {
-		http.Error(w, "too many failed auth attempts, slow down", http.StatusTooManyRequests)
-		return false
-	}
-	if !constantTimeEqual(sendAuthToken(r), s.token) {
-		s.sendAuth.Fail(client)
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return false
-	}
-	s.sendAuth.Reset(client)
-	return true
+	return s.verifyTokenWithThrottle(w, r, false)
 }
 
 // authorizeLocalControl 对账号切换等高风险端点同时校验真实 TCP 来源、Host/Origin
@@ -53,11 +38,37 @@ func (s *Server) authorizeLocalControl(w http.ResponseWriter, r *http.Request) b
 		writeJSONError(w, http.StatusForbidden, "forbidden", "该控制接口仅允许本机访问")
 		return false
 	}
-	if s.token == "" || constantTimeEqual(sendAuthToken(r), s.token) {
+	if s.token == "" {
 		return true
 	}
-	writeJSONError(w, http.StatusUnauthorized, "unauthorized", "未授权")
-	return false
+	return s.verifyTokenWithThrottle(w, r, true)
+}
+
+func (s *Server) verifyTokenWithThrottle(w http.ResponseWriter, r *http.Request, jsonError bool) bool {
+	client := auththrottle.ClientKey(r)
+	if s.sendAuth != nil && s.sendAuth.Blocked(client) {
+		if jsonError {
+			writeJSONError(w, http.StatusTooManyRequests, "too_many_requests", "认证失败次数过多，请稍后再试")
+		} else {
+			http.Error(w, "too many failed auth attempts, slow down", http.StatusTooManyRequests)
+		}
+		return false
+	}
+	if !constantTimeEqual(sendAuthToken(r), s.token) {
+		if s.sendAuth != nil {
+			s.sendAuth.Fail(client)
+		}
+		if jsonError {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized", "未授权")
+		} else {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		}
+		return false
+	}
+	if s.sendAuth != nil {
+		s.sendAuth.Reset(client)
+	}
+	return true
 }
 
 func isActualLoopbackRequest(r *http.Request) bool {

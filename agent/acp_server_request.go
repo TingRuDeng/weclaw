@@ -126,45 +126,59 @@ func dynamicToolLogID(value string) string {
 	return value
 }
 
-// dispatchACPServerRequest routes requests owned by this frontend and leaves
+// prepareACPServerRequest routes requests owned by this frontend and leaves
 // a Codex App-owned dynamic tool unanswered when another shared-daemon client
 // is present. The daemon will broadcast serverRequest/resolved after that
 // client replies.
-func (a *ACPAgent) dispatchACPServerRequest(msg rpcResponse, line string) error {
+func (a *ACPAgent) prepareACPServerRequest(msg rpcResponse, line string) (func(), error) {
 	if msg.ID == nil {
-		return fmt.Errorf("server request %q has no id", msg.Method)
+		return nil, fmt.Errorf("server request %q has no id", msg.Method)
 	}
-	switch msg.Method {
+	requestID := *msg.ID
+	method := msg.Method
+	switch method {
 	case "session/request_permission", "turn/approval/request",
 		"item/fileChange/requestApproval", "item/commandExecution/requestApproval",
 		"item/permissions/requestApproval":
-		a.handlePermissionRequestAt(line, msg.Sequence)
-		return nil
+		return a.preparePermissionRequestAt(line, msg.Sequence), nil
 	case "item/tool/call":
 		call, decodeErr := decodeCodexDynamicToolCall(msg.Params)
 		if decodeErr == nil && call.isCodexAppTool() {
 			if a.shouldDeferCodexAppDynamicToolCall() {
 				a.logCodexDynamicToolCall(call, true)
-				return nil
+				return nil, nil
 			}
 			a.logCodexDynamicToolCall(call, false)
-			return a.writeDynamicToolFailure(*msg.ID, codexAppDynamicToolMessage)
+			return func() {
+				if err := a.writeDynamicToolFailure(requestID, codexAppDynamicToolMessage); err != nil {
+					log.Printf("[acp] failed to respond to server request %q: %v", method, err)
+				}
+			}, nil
 		}
 		if decodeErr != nil && a.shouldLogUnhandledMethod("codex-dynamic-tool:malformed", time.Now()) {
 			log.Printf("[acp] rejecting malformed Codex dynamic tool request: %v", decodeErr)
 		}
-		return a.writeDynamicToolFailure(*msg.ID, unsupportedDynamicToolMessage)
+		return func() {
+			if err := a.writeDynamicToolFailure(requestID, unsupportedDynamicToolMessage); err != nil {
+				log.Printf("[acp] failed to respond to server request %q: %v", method, err)
+			}
+		}, nil
 	case "item/tool/requestUserInput":
-		return a.handleToolUserInputRequest(msg)
+		return a.prepareToolUserInputRequest(msg)
 	default:
-		return a.writeRPCServerResponse(rpcServerResponse{
-			JSONRPC: "2.0",
-			ID:      *msg.ID,
-			Error: &rpcError{
-				Code:    rpcMethodNotFound,
-				Message: "Method not found",
-			},
-		})
+		return func() {
+			err := a.writeRPCServerResponse(rpcServerResponse{
+				JSONRPC: "2.0",
+				ID:      requestID,
+				Error: &rpcError{
+					Code:    rpcMethodNotFound,
+					Message: "Method not found",
+				},
+			})
+			if err != nil {
+				log.Printf("[acp] failed to respond to server request %q: %v", method, err)
+			}
+		}, nil
 	}
 }
 

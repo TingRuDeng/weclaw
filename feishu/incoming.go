@@ -6,10 +6,12 @@ import (
 	"html"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/fastclaw-ai/weclaw/internal/securefile"
 	"github.com/fastclaw-ai/weclaw/platform"
@@ -23,6 +25,90 @@ var htmlTagPattern = regexp.MustCompile(`<[^>]+>`)
 var repeatedNewlinePattern = regexp.MustCompile(`\n{2,}`)
 
 const maxFeishuResourceBytes int64 = 32 * 1024 * 1024
+
+type boundedFeishuHTTPClient struct {
+	client   *http.Client
+	maxBytes int64
+}
+
+func newBoundedFeishuHTTPClient(timeout time.Duration) *boundedFeishuHTTPClient {
+	return &boundedFeishuHTTPClient{
+		client:   &http.Client{Timeout: timeout},
+		maxBytes: maxFeishuResourceBytes,
+	}
+}
+
+func (c *boundedFeishuHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	resp, err := c.client.Do(req)
+	if err != nil || resp == nil || req == nil || req.URL == nil {
+		return resp, err
+	}
+	if !isFeishuMessageResourceRequest(req) || resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return resp, nil
+	}
+	limit := c.maxBytes
+	if limit <= 0 {
+		limit = maxFeishuResourceBytes
+	}
+	if resp.ContentLength > limit {
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, permanentResourceDownloadError{
+			message: fmt.Sprintf("feishu resource exceeds %d MiB", limit/(1024*1024)),
+			cause:   errFeishuResourceTooLarge,
+		}
+	}
+	if resp.Body != nil {
+		resp.Body = &boundedResourceReadCloser{rc: resp.Body, remaining: limit, limit: limit}
+	}
+	return resp, nil
+}
+
+func isFeishuMessageResourceRequest(req *http.Request) bool {
+	if req.Method != http.MethodGet {
+		return false
+	}
+	path := req.URL.Path
+	return strings.Contains(path, "/im/v1/messages/") && strings.Contains(path, "/resources/")
+}
+
+type boundedResourceReadCloser struct {
+	rc        io.ReadCloser
+	remaining int64
+	limit     int64
+}
+
+func (b *boundedResourceReadCloser) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if b.remaining <= 0 {
+		var probe [1]byte
+		n, err := b.rc.Read(probe[:])
+		if n > 0 {
+			return 0, permanentResourceDownloadError{
+				message: fmt.Sprintf("feishu resource exceeds %d MiB", b.limit/(1024*1024)),
+				cause:   errFeishuResourceTooLarge,
+			}
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	chunk := p
+	if int64(len(chunk)) > b.remaining {
+		chunk = p[:int(b.remaining)]
+	}
+	n, err := b.rc.Read(chunk)
+	b.remaining -= int64(n)
+	return n, err
+}
+
+func (b *boundedResourceReadCloser) Close() error {
+	return b.rc.Close()
+}
 
 // resourceDownloader 抽象飞书资源下载，便于单元测试替换 SDK 调用。
 type resourceDownloader interface {
@@ -142,7 +228,7 @@ func (a *Adapter) toIncomingEnvelopeFromMessage(event *larkim.P2MessageReceiveV1
 	}
 	scope := ExtractFeishuSessionScope(event)
 	scope.AccountID = a.creds.AppID
-	scope.IsMentioned = isMentionedBot(event, a.creds.AppID)
+	scope.IsMentioned = isMentionedBot(event, a.creds.AppID, a.currentBotOpenID())
 	if isFeishuGroupChat(scope.ChatType) {
 		log.Printf("[feishu] group mention check: account=%s mentioned=%t mention_count=%d", a.creds.AppID, scope.IsMentioned, len(feishuMessageMentions(event)))
 	}

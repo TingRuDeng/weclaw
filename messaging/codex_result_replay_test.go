@@ -397,3 +397,26 @@ func TestCodexFollowerCatchupDoesNotProjectUnknownInterruptAsUserStop(t *testing
 		t.Fatalf("unknown interrupted turn created a terminal delivery: %+v", f.outbox.entries)
 	}
 }
+
+func TestCodexReplayWakesRunningOutboxWorkerImmediately(t *testing.T) {
+	f := newReplayFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		f.outbox.run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-runDone
+	}()
+
+	state := replayState("thread-wake")
+	f.choose(t, state)
+
+	waitForRolloverCondition(t, func() bool {
+		f.reply.mu.Lock()
+		defer f.reply.mu.Unlock()
+		return len(f.reply.results) == 1
+	})
+}

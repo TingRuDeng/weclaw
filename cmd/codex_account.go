@@ -23,7 +23,12 @@ import (
 
 const codexAccountAPITimeout = 2 * time.Minute
 
-var codexAccountHTTPClient = &http.Client{Timeout: codexAccountAPITimeout}
+var codexAccountHTTPClient = &http.Client{
+	Timeout: codexAccountAPITimeout,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
 var codexCmd = &cobra.Command{
 	Use:   "codex",

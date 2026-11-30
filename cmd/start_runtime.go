@@ -87,7 +87,9 @@ func runBackgroundStartWithOps(cfg *config.Config, ops backgroundStartOps) error
 }
 
 // runForegroundStart 依次准备状态、账号、Agent、平台与服务运行时。
-func runForegroundStart(cfg *config.Config) error {
+func runForegroundStart(cfg *config.Config) (retErr error) {
+	notifier := newDaemonReadyNotifierFromEnv()
+	defer notifier.NotifyError(&retErr)
 	runtimeLock, err := acquireRuntimeLock()
 	if err != nil {
 		return err
@@ -96,7 +98,7 @@ func runForegroundStart(cfg *config.Config) error {
 	if err := writeCurrentRuntimeState(currentServiceMode()); err != nil {
 		return fmt.Errorf("write runtime state: %w", err)
 	}
-	defer removeRuntimeState()
+	defer func() { _ = removeRuntimeStateIfPID(os.Getpid()) }()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	signals := make(chan os.Signal, 1)
@@ -162,6 +164,7 @@ func runForegroundStart(cfg *config.Config) error {
 	if err := runtime.startServices(); err != nil {
 		return err
 	}
+	notifier.NotifyReady()
 	return runtime.runUntilShutdown(signals)
 }
 
@@ -453,11 +456,12 @@ func (runtime startRuntime) startServices() error {
 		api.WithTraceQueryProvider(runtime.trace),
 		api.WithTerminalOutboxController(runtime.handler),
 	)
-	if err := apiServer.Validate(); err != nil {
+	ln, err := apiServer.Listen()
+	if err != nil {
 		return err
 	}
 	go func() {
-		if err := apiServer.Run(runtime.ctx); err != nil {
+		if err := apiServer.Serve(runtime.ctx, ln); err != nil {
 			log.Printf("API server error: %v", err)
 		}
 	}()

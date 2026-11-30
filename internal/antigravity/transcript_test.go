@@ -1,6 +1,7 @@
 package antigravity
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -155,12 +156,70 @@ func TestReadTranscriptSanitizesErrors(t *testing.T) {
 }
 
 func TestTranscriptPathRejectsTraversal(t *testing.T) {
-	for _, id := range []string{"", "../escape", "a/b", ".", "..", "a b", "a\\b"} {
+	for _, id := range []string{"", "../escape", "a/b", ".", "..", "a b", "a\\b", "-flag", "--help"} {
 		if _, err := TranscriptPath(t.TempDir(), id); err == nil {
 			t.Fatalf("conversation id %q must be rejected", id)
 		}
 	}
 	if _, err := TranscriptPath(t.TempDir(), "0f5b4a8e-1c2d_3e4f"); err != nil {
 		t.Fatalf("safe id rejected: %v", err)
+	}
+}
+
+func TestReadTranscriptPreservesMultilineMarkdownAndIgnoresSystemMessage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	replyBody := "## Summary\n\n- item 1\n- item 2\n\n```go\nfunc main() {\n\tprintln(\"ok\")\n}\n```\n\ntoken=secret123"
+	replyJSON, err := json.Marshal(map[string]any{"type": "PLANNER_RESPONSE", "content": replyBody})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTranscript(t, path,
+		"{\"type\":\"USER_INPUT\",\"content\":\"question\"}\n",
+		"{\"type\":\"SYSTEM_MESSAGE\",\"content\":\"mid-turn system note\"}\n",
+		string(replyJSON)+"\n",
+	)
+	result, err := ReadTranscript(path, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Events) != 2 || result.Events[0].Kind != EventTurnInput || result.Events[1].Kind != EventReply {
+		t.Fatalf("events = %+v, want only USER_INPUT and PLANNER_RESPONSE", result.Events)
+	}
+	got := result.Events[1].Text
+	if !strings.Contains(got, "\n\n```go\nfunc main() {\n\tprintln(\"ok\")\n}\n```") {
+		t.Fatalf("multiline markdown formatting collapsed: %q", got)
+	}
+	if strings.Contains(got, "secret123") || !strings.Contains(got, "[redacted]") {
+		t.Fatalf("secret in multiline reply not redacted: %q", got)
+	}
+}
+
+func TestReadTranscriptAndBaselineSkipOversizedLineWithoutLivelock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	oversized := "{\"type\":\"TOOL_RESULT\",\"content\":\"" + strings.Repeat("x", maxTranscriptChunk+1024) + "\"}\n"
+	tail := "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"after-oversized\"}\n"
+	writeTranscript(t, path, oversized, tail)
+
+	baseline, err := ReadBaseline(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !baseline.HasHistory || baseline.LatestReply != "after-oversized" || baseline.Offset != int64(len(oversized)+len(tail)) {
+		t.Fatalf("baseline = %+v, want oversized line skipped to tail", baseline)
+	}
+
+	first, err := ReadTranscript(path, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.NextOffset != int64(len(oversized)) {
+		t.Fatalf("first.NextOffset = %d, want %d", first.NextOffset, len(oversized))
+	}
+	second, err := ReadTranscript(path, first.NextFileID, first.NextOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Events) != 1 || second.Events[0].Text != "after-oversized" {
+		t.Fatalf("second.Events = %+v, want after-oversized", second.Events)
 	}
 }

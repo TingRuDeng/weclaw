@@ -207,12 +207,17 @@ func codexOfficialDaemonHomeFromProcess(process codexHostProcessSnapshot) (strin
 	if !filepath.IsAbs(binary) || filepath.Base(binary) != "codex" {
 		return "", false
 	}
-	home := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(binary))))
-	relative, err := filepath.Rel(home, binary)
-	if err != nil || filepath.Clean(relative) != filepath.Join("packages", "standalone", "current", "codex") {
-		return "", false
+	fourLevelHome := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(binary))))
+	fiveLevelHome := filepath.Dir(fourLevelHome)
+	for _, home := range []string{fourLevelHome, fiveLevelHome} {
+		if home == "" || home == "/" || home == "." {
+			continue
+		}
+		if codexDaemonManagedBinaryPathMatches(home, binary) {
+			return home, true
+		}
 	}
-	return home, true
+	return "", false
 }
 
 func codexPrivateAppHostProcess(process codexHostProcessSnapshot) bool {
@@ -651,7 +656,7 @@ func codexHostProcessKind(command string) string {
 	switch {
 	case strings.Contains(lower, "/chatgpt.app/") || strings.Contains(lower, "/codex.app/"):
 		return "Codex App 私有 Host"
-	case strings.Contains(lower, "/packages/standalone/"):
+	case strings.Contains(lower, "/packages/standalone/"), strings.Contains(lower, "/packages/app-server-daemon/"):
 		return "Codex official daemon"
 	case strings.HasPrefix(strings.ToLower(filepath.Base(strings.Fields(command)[0])), "node"):
 		return "Codex Node app-server"

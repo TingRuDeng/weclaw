@@ -106,19 +106,17 @@ func (h *Handler) acquireCodexSessionWithBindingLocked(req codexSessionAcquireRe
 		}
 	}
 	preBindRuntime, preBindRuntimeErr := liveAgent.CurrentCodexRuntime(providerRequest)
-	unlockFollowerDelivery := func() {}
+	var committed codexRemoteSelectionResult
 	if req.platform == platform.PlatformFeishu {
 		h.codexFollowerDeliveryMu.Lock()
-		unlockFollowerDelivery = h.codexFollowerDeliveryMu.Unlock
 		if !h.codexFollowerIdentityAuthorized(req.platform, req.accountID, req.authorizedIdentity) {
-			unlockFollowerDelivery()
+			h.codexFollowerDeliveryMu.Unlock()
 			return codexSessionAcquireResult{}, errCodexFollowerAccessChanged
 		}
 	}
-	defer unlockFollowerDelivery()
 	follower, setFollower := codexFollowerFromAcquire(req)
 	followerBaseline := codexFollowerBaselineFromSources(providerRollout, preBindRuntime, preBindRuntimeErr)
-	committed, err := store.commitRemoteSelection(codexRemoteSelectionUpdate{
+	committed, err = store.commitRemoteSelection(codexRemoteSelectionUpdate{
 		BindingKey:              req.route.bindingKey,
 		WorkspaceRoot:           req.route.workspaceRoot,
 		TargetThreadID:          req.route.threadID,
@@ -131,6 +129,9 @@ func (h *Handler) acquireCodexSessionWithBindingLocked(req codexSessionAcquireRe
 		FollowerTurnPending:     setFollower && followerBaseline.pending,
 		Expected:                locked,
 	})
+	if req.platform == platform.PlatformFeishu {
+		h.codexFollowerDeliveryMu.Unlock()
+	}
 	if err != nil {
 		return codexSessionAcquireResult{}, err
 	}
@@ -454,8 +455,33 @@ func (h *Handler) attachCodexAcquireObserver(result codexSessionAcquireResult, r
 			}
 		}
 	}
+	var deliveryRLocked bool
+	unlockDeliveryR := func() {
+		if deliveryRLocked {
+			h.codexFollowerDeliveryMu.RUnlock()
+			deliveryRLocked = false
+		}
+	}
+	defer unlockDeliveryR()
+	_, expectFollower := codexFollowerFromAcquire(req)
+	if req.platform == platform.PlatformFeishu {
+		h.codexFollowerDeliveryMu.RLock()
+		deliveryRLocked = true
+		if !h.codexFollowerIdentityAuthorized(req.platform, req.accountID, req.authorizedIdentity) {
+			unlockDeliveryR()
+			return h.failCodexAcquireSync(result, liveAgent, errCodexFollowerAccessChanged), nil
+		}
+		if expectFollower {
+			snapshot, ok := h.ensureCodexSessions().followerSnapshot(req.route.bindingKey)
+			if !ok || snapshot.Target.ThreadID != req.route.threadID {
+				unlockDeliveryR()
+				return h.failCodexAcquireSync(result, liveAgent, errCodexRemoteSelectionChanged), nil
+			}
+		}
+	}
 	reservation, err := h.reserveExternalCodexTask(opts, prepared)
 	if err != nil {
+		unlockDeliveryR()
 		return h.failCodexAcquireSync(result, liveAgent, err), nil
 	}
 	if prepared.active {
@@ -463,12 +489,14 @@ func (h *Handler) attachCodexAcquireObserver(result codexSessionAcquireResult, r
 			reservation.task.setTerminalDeliveryKey(opts.terminalDeliveryKey)
 			reservation.task.setTerminalDeliveryGuard(terminalDeliveryGuardFromFollower(snapshot))
 			if err := h.ensureCodexSessions().commitFollowerTurnPending(snapshot, prepared.state.ActiveTurnID); err != nil {
+				unlockDeliveryR()
 				h.cancelExternalCodexTaskReservation(reservation)
 				return h.failCodexAcquireSync(result, liveAgent, err), nil
 			}
 		}
 	}
 	observerReady := h.activateExternalCodexTaskReservation(reservation)
+	unlockDeliveryR()
 	if prepared.active && !observerReady {
 		h.cancelExternalCodexTaskReservation(reservation)
 		return h.failCodexAcquireSync(result, liveAgent, errExternalCodexTaskReservationConflict), nil

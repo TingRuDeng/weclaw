@@ -352,6 +352,10 @@ func (h *Handler) runExternalCodexTaskWatcher(runtime externalCodexTaskRuntime) 
 		_ = finishProgress("", false)
 		return
 	}
+	if !runtime.task.shouldSendFinal() {
+		_ = finishProgress("", false)
+		return
+	}
 	if result.ConfirmedTerminal {
 		if reconcileErr := h.reconcileExternalCodexTerminal(runtime, result); reconcileErr != nil {
 			log.Printf("[codex-runtime] 外部任务终态同步失败 thread=%q turn=%q: %v",

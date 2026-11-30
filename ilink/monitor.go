@@ -39,7 +39,7 @@ type Monitor struct {
 	activityMu      sync.RWMutex
 	lastActivity    time.Time
 	queuesMu        sync.Mutex
-	queues          map[string]chan queuedWeixinMessage
+	queues          map[string]*monitorMessageQueue
 	aggregateWindow time.Duration
 	dispatchAsync   bool
 }
@@ -61,7 +61,7 @@ func NewMonitor(client *Client, handler MessageHandler) (*Monitor, error) {
 		handler:       handler,
 		bufPath:       bufPath,
 		lastActivity:  time.Now(),
-		queues:        make(map[string]chan queuedWeixinMessage),
+		queues:        make(map[string]*monitorMessageQueue),
 		dispatchAsync: true,
 	}
 	m.loadBuf()

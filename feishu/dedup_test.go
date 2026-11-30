@@ -3,6 +3,7 @@ package feishu
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -256,6 +257,74 @@ func TestHandleMessageEventDoesNotDispatchWhenDedupPersistenceFails(t *testing.T
 	}
 	if dispatches != 1 {
 		t.Fatalf("dispatches=%d, want retry dispatched once", dispatches)
+	}
+}
+
+func TestHandleMessageEventSkipsDedupAndDispatchQueueForUnauthorizedUser(t *testing.T) {
+	stateFile := filepath.Join(t.TempDir(), "feishu-dedup.json")
+	adapter := NewAdapter(Credentials{AppID: "cli_a", AppSecret: "secret"})
+	adapter.SetDedupStateFile(stateFile)
+	adapter.SetAccessControl(platform.NewAccessControl([]string{"ou_allowed"}))
+
+	// 通过 adapter.dispatches 直接占位一个“前序已授权排队任务”，不触发真实 dedup 落盘。
+	stallStarted := make(chan struct{})
+	releaseStall := make(chan struct{})
+	stallTicket := adapter.dispatches.reserve("cli_a:dm:oc_1:ou_stranger", "stalled-task")
+	go func() {
+		stallTicket.runWithWaitNotice(context.Background(), dispatchWaitOptions{
+			dispatch: func() {
+				close(stallStarted)
+				<-releaseStall
+			},
+		})
+	}()
+	<-stallStarted
+	defer close(releaseStall)
+
+	unauthEvent := newDMEvent(dedupTestEventOptions{
+		MessageID: "om_unauth", EventID: "evt_unauth", CreateTime: "1719730001000", Text: "hi",
+	})
+	unauthEvent.Event.Sender.SenderId.OpenId = stringPtr("ou_stranger")
+	unauthDispatched := make(chan struct{})
+	if err := adapter.handleMessageEvent(context.Background(), unauthEvent, func(context.Context, platform.IncomingMessage, platform.Replier) {
+		close(unauthDispatched)
+	}); err != nil {
+		t.Fatalf("unauth handleMessageEvent err=%v", err)
+	}
+	select {
+	case <-unauthDispatched:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("unauthorized message blocked on group/session dispatch queue")
+	}
+	if _, err := os.Stat(stateFile); !os.IsNotExist(err) {
+		t.Fatalf("unauthorized message created dedup state file: %v", err)
+	}
+}
+
+func TestFeishuEventDeduperEvictsOldestBeyondMaxEntries(t *testing.T) {
+	now := time.Unix(1000, 0)
+	d := newFeishuEventDeduper(time.Hour)
+	d.maxEntries = 3
+	d.now = func() time.Time { return now }
+
+	for i := 1; i <= 5; i++ {
+		now = now.Add(time.Second)
+		ev := newDMEvent(dedupTestEventOptions{
+			MessageID: fmt.Sprintf("om_%d", i), EventID: fmt.Sprintf("evt_%d", i),
+			CreateTime: "1719730000000", Text: "hi",
+		})
+		res, dup := d.reserve(ev, ExtractFeishuSessionScope(ev))
+		if dup {
+			t.Fatalf("unexpected dup for %d", i)
+		}
+		if _, err := res.complete(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.seen) > 3 {
+		t.Fatalf("deduper seen=%d, want <= 3", len(d.seen))
 	}
 }
 

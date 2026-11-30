@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -15,7 +16,10 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
-const feishuEventDedupTTL = 10 * time.Minute
+const (
+	feishuEventDedupTTL   = 10 * time.Minute
+	maxFeishuDedupEntries = 4096
+)
 
 type feishuEventDeduper struct {
 	mu               sync.Mutex
@@ -24,6 +28,7 @@ type feishuEventDeduper struct {
 	mirrorThreadSeen map[string][]feishuMirrorStamp
 	pendingMirrors   map[string][]*pendingGroupMirror
 	ttl              time.Duration
+	maxEntries       int
 	stateFile        string
 	mirrorWindow     time.Duration
 	now              func() time.Time
@@ -60,6 +65,7 @@ func newFeishuEventDeduper(ttl time.Duration) *feishuEventDeduper {
 		mirrorThreadSeen: make(map[string][]feishuMirrorStamp),
 		pendingMirrors:   make(map[string][]*pendingGroupMirror),
 		ttl:              ttl,
+		maxEntries:       maxFeishuDedupEntries,
 		mirrorWindow:     feishuMirrorDedupWindow,
 		now:              time.Now,
 	}
@@ -140,15 +146,22 @@ func (r feishuDedupReservation) complete() (bool, error) {
 		return false, nil
 	}
 	claims := make(map[string]feishuDedupClaim, len(r.keys))
+	evicted := make(map[string]time.Time)
 	for _, key := range r.keys {
 		claims[key] = r.deduper.processing[key]
 		delete(r.deduper.processing, key)
 		r.deduper.seen[key] = now
 	}
+	for _, entry := range r.deduper.evictOverflowLocked(r.keys) {
+		evicted[entry.key] = entry.seenAt
+	}
 	if err := r.deduper.persistStateLocked(now); err != nil {
 		for _, key := range r.keys {
 			delete(r.deduper.seen, key)
 			r.deduper.processing[key] = claims[key]
+		}
+		for key, seenAt := range evicted {
+			r.deduper.seen[key] = seenAt
 		}
 		return false, err
 	}
@@ -182,6 +195,58 @@ func (d *feishuEventDeduper) cleanupLocked(now time.Time) {
 			delete(d.processing, key)
 		}
 	}
+	d.evictOverflowLocked(nil)
+}
+
+func (d *feishuEventDeduper) maxEntriesLimit() int {
+	if d.maxEntries <= 0 {
+		return maxFeishuDedupEntries
+	}
+	return d.maxEntries
+}
+
+type evictedDedupEntry struct {
+	key    string
+	seenAt time.Time
+}
+
+func (d *feishuEventDeduper) evictOverflowLocked(protected []string) []evictedDedupEntry {
+	limit := d.maxEntriesLimit()
+	if len(d.seen) <= limit {
+		return nil
+	}
+	keep := make(map[string]bool, len(protected))
+	for _, key := range protected {
+		keep[key] = true
+	}
+	type item struct {
+		key    string
+		seenAt time.Time
+	}
+	candidates := make([]item, 0, len(d.seen))
+	for key, seenAt := range d.seen {
+		if keep[key] {
+			continue
+		}
+		candidates = append(candidates, item{key: key, seenAt: seenAt})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].seenAt.Equal(candidates[j].seenAt) {
+			return candidates[i].key < candidates[j].key
+		}
+		return candidates[i].seenAt.Before(candidates[j].seenAt)
+	})
+	excess := len(d.seen) - limit
+	if excess > len(candidates) {
+		excess = len(candidates)
+	}
+	evicted := make([]evictedDedupEntry, 0, excess)
+	for i := 0; i < excess; i++ {
+		c := candidates[i]
+		delete(d.seen, c.key)
+		evicted = append(evicted, evictedDedupEntry(c))
+	}
+	return evicted
 }
 
 func (d *feishuEventDeduper) loadStateLocked(now time.Time) {

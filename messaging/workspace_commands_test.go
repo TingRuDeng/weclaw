@@ -114,8 +114,10 @@ func TestWorkspaceRegistryOverlayMergesCodexAndClaudeCatalogs(t *testing.T) {
 }
 
 func TestRegisteredWorkspaceVisibleWithoutAdminFlag(t *testing.T) {
+	t.Setenv("CODEX_HOME", filepath.Join(t.TempDir(), "codex-home"))
 	registeredOutside := t.TempDir()
 	h := newWorkspaceCommandTestHandler(t, "codex")
+	h.SetCodexLocalSessionDir(t.TempDir())
 	if _, err := h.ensureWorkspaceRegistry().Add("codex", registeredOutside); err != nil {
 		t.Fatal(err)
 	}

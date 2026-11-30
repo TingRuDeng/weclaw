@@ -68,7 +68,7 @@ func TestMonitorSerializesMessagesFromSameUser(t *testing.T) {
 	secondHandled := make(chan struct{})
 	handled := make(chan string, 2)
 	monitor := &Monitor{
-		queues: make(map[string]chan queuedWeixinMessage),
+		queues: make(map[string]*monitorMessageQueue),
 		handler: func(_ context.Context, _ *Client, msg WeixinMessage) {
 			text := msg.ItemList[0].TextItem.Text
 			handled <- text
@@ -110,7 +110,7 @@ func TestMonitorAllowsDifferentUsersInParallel(t *testing.T) {
 	secondHandled := make(chan struct{})
 	releaseFirst := make(chan struct{})
 	monitor := &Monitor{
-		queues: make(map[string]chan queuedWeixinMessage),
+		queues: make(map[string]*monitorMessageQueue),
 		handler: func(_ context.Context, _ *Client, msg WeixinMessage) {
 			text := msg.ItemList[0].TextItem.Text
 			if text == "first" {
@@ -141,7 +141,7 @@ func TestFullUserQueueDoesNotHoldGlobalQueueLock(t *testing.T) {
 	fullQueue <- queuedWeixinMessage{message: textMonitorMessage("u1", "queued")}
 	secondHandled := make(chan struct{})
 	monitor := &Monitor{
-		queues: map[string]chan queuedWeixinMessage{"u1": fullQueue},
+		queues: map[string]*monitorMessageQueue{"u1": {ch: fullQueue}},
 		handler: func(_ context.Context, _ *Client, msg WeixinMessage) {
 			if msg.FromUserID == "u2" {
 				close(secondHandled)
@@ -181,7 +181,7 @@ func TestProcessUpdateResponseAdvancesCursorAfterDispatch(t *testing.T) {
 	monitor := &Monitor{
 		getUpdatesBuf: "before",
 		bufPath:       t.TempDir() + "/sync.json",
-		queues:        make(map[string]chan queuedWeixinMessage),
+		queues:        make(map[string]*monitorMessageQueue),
 		handler: func(context.Context, *Client, WeixinMessage) {
 			close(entered)
 			<-release
@@ -212,7 +212,7 @@ func TestProcessUpdateResponseDoesNotWaitForAsyncHandler(t *testing.T) {
 	monitor := &Monitor{
 		getUpdatesBuf: "before",
 		bufPath:       t.TempDir() + "/sync.json",
-		queues:        make(map[string]chan queuedWeixinMessage),
+		queues:        make(map[string]*monitorMessageQueue),
 		dispatchAsync: true,
 		handler: func(context.Context, *Client, WeixinMessage) {
 			close(entered)
@@ -249,7 +249,7 @@ func TestAsyncMonitorKeepsPerUserQueueSerialized(t *testing.T) {
 	releaseFirst := make(chan struct{})
 	secondHandled := make(chan struct{})
 	monitor := &Monitor{
-		queues:        make(map[string]chan queuedWeixinMessage),
+		queues:        make(map[string]*monitorMessageQueue),
 		dispatchAsync: true,
 		handler: func(_ context.Context, _ *Client, msg WeixinMessage) {
 			if msg.ItemList[0].TextItem.Text == "first" {
@@ -281,7 +281,7 @@ func TestMonitorRemovesIdleUserQueue(t *testing.T) {
 	defer cancel()
 	handled := make(chan struct{})
 	monitor := &Monitor{
-		queues: make(map[string]chan queuedWeixinMessage),
+		queues: make(map[string]*monitorMessageQueue),
 		handler: func(context.Context, *Client, WeixinMessage) {
 			close(handled)
 		},
@@ -330,6 +330,7 @@ func TestAggregateWeixinMessagesMergesTextAndAttachments(t *testing.T) {
 
 func TestRunMessageQueueFlushesBeforeCommand(t *testing.T) {
 	queue := make(chan queuedWeixinMessage, 4)
+	entry := &monitorMessageQueue{ch: queue}
 	got := make(chan WeixinMessage, 2)
 	monitor := &Monitor{
 		client:          &Client{},
@@ -338,7 +339,7 @@ func TestRunMessageQueueFlushesBeforeCommand(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go monitor.runMessageQueue(ctx, "u1", queue)
+	go monitor.runMessageQueue(ctx, "u1", entry)
 
 	queue <- queuedWeixinMessage{message: textMonitorMessage("u1", "第一句")}
 	queue <- queuedWeixinMessage{message: textMonitorMessage("u1", "/status")}
@@ -441,6 +442,97 @@ func TestRecoverSessionExpiredWithoutCursorUsesFatalBackoff(t *testing.T) {
 
 	if backoff != fatalSessionBackoff {
 		t.Fatalf("backoff=%s, want %s", backoff, fatalSessionBackoff)
+	}
+}
+
+func TestFullQueueWaiterIsNotOrphanedOnIdleDrain(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var handledCount atomic.Int32
+	allDone := make(chan struct{})
+	monitor := &Monitor{
+		queues: make(map[string]*monitorMessageQueue),
+		handler: func(_ context.Context, _ *Client, msg WeixinMessage) {
+			if msg.MessageID == 1 {
+				close(firstEntered)
+				<-releaseFirst
+			}
+			if handledCount.Add(1) == 66 {
+				close(allDone)
+			}
+		},
+	}
+	msgWithID := func(id int64) WeixinMessage {
+		msg := textMonitorMessage("u1", "msg")
+		msg.MessageID = id
+		return msg
+	}
+
+	firstAck, ok := monitor.enqueueMessageWithAck(ctx, msgWithID(1))
+	if !ok {
+		t.Fatal("first enqueue failed")
+	}
+	<-firstEntered
+
+	acks := make([]<-chan struct{}, 0, 65)
+	acks = append(acks, firstAck)
+	for i := int64(2); i <= 65; i++ {
+		ack, ok := monitor.enqueueMessageWithAck(ctx, msgWithID(i))
+		if !ok {
+			t.Fatalf("enqueue %d failed", i)
+		}
+		acks = append(acks, ack)
+	}
+
+	lastAckCh := make(chan (<-chan struct{}), 1)
+	go func() {
+		ack, ok := monitor.enqueueMessageWithAck(ctx, msgWithID(66))
+		if ok {
+			lastAckCh <- ack
+		}
+	}()
+
+	// 等待第 66 条消息确定已进入 pendingSenders 并阻塞在满通道上，再放行前 65 条排空。
+	deadline := time.Now().Add(time.Second)
+	for {
+		monitor.queuesMu.Lock()
+		entry := monitor.queues["u1"]
+		pending := 0
+		if entry != nil {
+			pending = entry.pendingSenders
+		}
+		monitor.queuesMu.Unlock()
+		if pending == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(releaseFirst)
+			t.Fatal("66th message did not register as pending sender")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	close(releaseFirst)
+	var lastAck <-chan struct{}
+	select {
+	case lastAck = <-lastAckCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("66th message blocked or failed after queue drained")
+	}
+	acks = append(acks, lastAck)
+	for i, ack := range acks {
+		select {
+		case <-ack:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("message %d ack was orphaned", i+1)
+		}
+	}
+	select {
+	case <-allDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("not all 66 messages were handled")
 	}
 }
 

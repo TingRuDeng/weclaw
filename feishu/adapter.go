@@ -2,11 +2,13 @@ package feishu
 
 import (
 	"context"
+	"errors"
 	"log"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/fastclaw-ai/weclaw/observability"
 	"github.com/fastclaw-ai/weclaw/platform"
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
@@ -18,11 +20,46 @@ type wsRunner interface {
 	Close()
 }
 
+type feishuWSClient struct {
+	raw      *larkws.Client
+	fatalCh  chan error
+	stopOnce sync.Once
+	stopped  chan struct{}
+}
+
+func (c *feishuWSClient) Start(ctx context.Context) error {
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- c.raw.Start(ctx)
+	}()
+	select {
+	case err := <-startErrCh:
+		c.Close()
+		return err
+	case err := <-c.fatalCh:
+		c.Close()
+		return err
+	case <-c.stopped:
+		return nil
+	case <-ctx.Done():
+		c.Close()
+		return ctx.Err()
+	}
+}
+
+func (c *feishuWSClient) Close() {
+	c.stopOnce.Do(func() {
+		close(c.stopped)
+		c.raw.Close()
+	})
+}
+
 const feishuIdentityCacheTTL = 24 * time.Hour
 
 const (
 	feishuReconnectInitialDelay = time.Second
 	feishuReconnectMaxDelay     = 30 * time.Second
+	feishuReconnectStableWindow = time.Minute
 )
 
 type cachedFeishuIdentity struct {
@@ -37,6 +74,7 @@ type Adapter struct {
 	sender              messageSender
 	cardKit             cardKitClient
 	validate            func(context.Context, Credentials) error
+	fetchBotOpenID      func(context.Context, Credentials) (string, error)
 	wsFactory           func(*dispatcher.EventDispatcher) wsRunner
 	session             FeishuSessionOptions
 	deduper             *feishuEventDeduper
@@ -44,6 +82,8 @@ type Adapter struct {
 	accessMu            sync.RWMutex
 	access              platform.AccessControl
 	accessSet           bool
+	botIdentityMu       sync.RWMutex
+	botOpenID           string
 	identityMu          sync.RWMutex
 	identities          map[string]cachedFeishuIdentity
 	identityCleanupAt   time.Time
@@ -69,13 +109,13 @@ func NewAdapter(creds Credentials) *Adapter {
 		creds.AppSecret,
 		lark.WithLogger(silentFeishuSDKLogger{}),
 		lark.WithReqTimeout(feishuSDKRequestTimeout),
+		lark.WithHttpClient(newBoundedFeishuHTTPClient(feishuSDKRequestTimeout)),
 	)
 	adapter := &Adapter{
 		creds:               creds,
 		downloader:          newSDKResourceDownloader(restClient, creds.AppID),
 		sender:              newSDKMessageSender(restClient, creds.AppID),
 		cardKit:             newSDKCardKitClient(restClient, creds.AppID),
-		validate:            ValidateCredentials,
 		session:             DefaultFeishuSessionOptions(),
 		deduper:             newFeishuEventDeduper(feishuEventDedupTTL),
 		dispatches:          newFeishuDispatchSequencer(),
@@ -92,14 +132,89 @@ func NewAdapter(creds Credentials) *Adapter {
 		reconnectWait:       waitForFeishuReconnect,
 	}
 	adapter.wsFactory = func(eventDispatcher *dispatcher.EventDispatcher) wsRunner {
-		return larkws.NewClient(
-			creds.AppID,
-			creds.AppSecret,
-			larkws.WithEventHandler(eventDispatcher),
-			larkws.WithLogger(silentFeishuSDKLogger{}),
-		)
+		return newFeishuWSClient(creds, eventDispatcher)
 	}
 	return adapter
+}
+
+func newFeishuWSClient(creds Credentials, eventDispatcher *dispatcher.EventDispatcher, extraOpts ...larkws.ClientOption) *feishuWSClient {
+	client := &feishuWSClient{
+		fatalCh: make(chan error, 1),
+		stopped: make(chan struct{}),
+	}
+	opts := []larkws.ClientOption{
+		larkws.WithEventHandler(eventDispatcher),
+		larkws.WithLogger(silentFeishuSDKLogger{}),
+		larkws.WithAutoReconnect(true),
+		larkws.WithOnReady(func() {
+			log.Printf("[feishu] websocket connected account=%s", creds.AppID)
+		}),
+		larkws.WithOnReconnecting(func() {
+			log.Printf("[feishu] websocket reconnecting account=%s", creds.AppID)
+		}),
+		larkws.WithOnReconnected(func() {
+			log.Printf("[feishu] websocket reconnected account=%s", creds.AppID)
+		}),
+		larkws.WithOnDisconnected(func() {
+			log.Printf("[feishu] websocket disconnected account=%s", creds.AppID)
+		}),
+		larkws.WithOnError(func(err error) {
+			if err == nil {
+				return
+			}
+			log.Printf("[feishu] websocket error account=%s: %s", creds.AppID, observability.SanitizeText(err.Error()))
+			var clientErr *larkws.ClientError
+			if errors.As(err, &clientErr) {
+				select {
+				case client.fatalCh <- err:
+				default:
+				}
+			}
+		}),
+	}
+	opts = append(opts, extraOpts...)
+	client.raw = larkws.NewClient(creds.AppID, creds.AppSecret, opts...)
+	return client
+}
+
+func (a *Adapter) SetBotOpenID(openID string) {
+	a.botIdentityMu.Lock()
+	a.botOpenID = strings.TrimSpace(openID)
+	a.botIdentityMu.Unlock()
+}
+
+func (a *Adapter) currentBotOpenID() string {
+	a.botIdentityMu.RLock()
+	defer a.botIdentityMu.RUnlock()
+	return a.botOpenID
+}
+
+func (a *Adapter) validateAndIdentify(ctx context.Context) error {
+	if a.validate != nil {
+		if err := a.validate(ctx, a.creds); err != nil {
+			return err
+		}
+		if a.fetchBotOpenID != nil && a.currentBotOpenID() == "" {
+			if openID, err := a.fetchBotOpenID(ctx, a.creds); err != nil {
+				log.Printf("[feishu] failed to resolve bot open_id: %s", observability.SanitizeText(err.Error()))
+			} else if strings.TrimSpace(openID) != "" {
+				a.SetBotOpenID(openID)
+			}
+		}
+		return nil
+	}
+	token, err := fetchTenantAccessToken(ctx, a.creds)
+	if err != nil {
+		return err
+	}
+	if a.currentBotOpenID() == "" {
+		if openID, infoErr := fetchBotOpenIDWithToken(ctx, token); infoErr != nil {
+			log.Printf("[feishu] failed to resolve bot open_id: %s", observability.SanitizeText(infoErr.Error()))
+		} else if strings.TrimSpace(openID) != "" {
+			a.SetBotOpenID(openID)
+		}
+	}
+	return nil
 }
 
 // SetSessionOptions 设置飞书群聊触发策略。
@@ -160,7 +275,7 @@ func (a *Adapter) NewReplierForRoute(route platform.DeliveryRoute) platform.Repl
 // Run 校验凭证并启动飞书长连接，收到事件后交给 dispatcher 处理。
 func (a *Adapter) Run(ctx context.Context, dispatch platform.DispatchFunc) error {
 	a.beginMessageAcceptance()
-	if err := a.validate(ctx, a.creds); err != nil {
+	if err := a.validateAndIdentify(ctx); err != nil {
 		return err
 	}
 	logPermissionGuide(a.creds.AppID)
@@ -178,7 +293,7 @@ func (a *Adapter) Run(ctx context.Context, dispatch platform.DispatchFunc) error
 				}
 				return err
 			}
-			if err := a.validate(ctx, a.creds); err != nil {
+			if err := a.validateAndIdentify(ctx); err != nil {
 				log.Printf("[feishu] reconnect credential validation failed; retrying")
 				delay = nextFeishuReconnectDelay(delay)
 				continue
@@ -187,6 +302,7 @@ func (a *Adapter) Run(ctx context.Context, dispatch platform.DispatchFunc) error
 		}
 		eventDispatcher := a.newEventDispatcher(dispatch)
 		wsClient := a.wsFactory(eventDispatcher)
+		startedAt := a.now()
 		errCh := make(chan error, 1)
 		go func() {
 			errCh <- wsClient.Start(ctx)
@@ -195,13 +311,22 @@ func (a *Adapter) Run(ctx context.Context, dispatch platform.DispatchFunc) error
 		case <-ctx.Done():
 			wsClient.Close()
 			return nil
-		case <-errCh:
+		case runErr := <-errCh:
+			wsClient.Close()
 			if ctx.Err() != nil {
 				return nil
 			}
-			log.Printf("[feishu] websocket connection stopped; retrying")
+			if runErr != nil {
+				log.Printf("[feishu] websocket connection stopped (%s); retrying", observability.SanitizeText(runErr.Error()))
+			} else {
+				log.Printf("[feishu] websocket connection stopped; retrying")
+			}
 			reconnecting = true
-			delay = nextFeishuReconnectDelay(delay)
+			if a.now().Sub(startedAt) >= feishuReconnectStableWindow {
+				delay = feishuReconnectInitialDelay
+			} else {
+				delay = nextFeishuReconnectDelay(delay)
+			}
 		}
 	}
 }

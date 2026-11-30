@@ -25,11 +25,35 @@ func (h *Handler) handleCwdForMessage(trimmed string, msg platform.IncomingMessa
 	if routeUserID == "" {
 		routeUserID = msg.UserID
 	}
-	return h.handleCwdWithRoute(trimmed, []string{routeUserID}, cwdRoute{
+	trimmed = strings.TrimSpace(trimmed)
+	if isCwdCommand(trimmed) {
+		if arg := strings.TrimSpace(strings.TrimPrefix(trimmed, "/cwd")); arg != "" {
+			if !h.isAdminMessage(msg) {
+				return "当前账号未授权切换工作目录，请将该身份加入当前机器人或平台的 allowed_users。"
+			}
+			if !isPrivatePlatformMessage(msg, routeUserID) {
+				return "请在与当前机器人的私聊中切换工作目录。"
+			}
+		}
+	}
+	reply := h.handleCwdWithRoute(trimmed, []string{routeUserID}, cwdRoute{
 		routeUserID: routeUserID,
 		platform:    msg.Platform,
 		accountID:   msg.AccountID,
 	})
+	if strings.HasPrefix(reply, "工作目录: ") {
+		actor := strings.TrimSpace(msg.UserID)
+		if identity, ok := msg.AuthorizedIdentity(); ok {
+			actor = strings.TrimSpace(identity)
+		}
+		h.auditRecord(auditEntry{
+			Platform: string(msg.Platform),
+			User:     actor,
+			Action:   "cwd_change",
+			Summary:  strings.TrimPrefix(reply, "工作目录: "),
+		})
+	}
+	return reply
 }
 
 func (h *Handler) handleCwdWithRoute(trimmed string, userID []string, route cwdRoute) string {

@@ -35,9 +35,12 @@ func isFeishuIdentityCommand(trimmed string) bool {
 	return trimmed == "/feishu users" || strings.HasPrefix(trimmed, "/feishu users ")
 }
 
-func (h *Handler) handleFeishuIdentityCommand(msg platform.IncomingMessage, trimmed string) string {
+func (h *Handler) handleFeishuIdentityCommand(msg platform.IncomingMessage, routeUserID string, trimmed string) string {
 	if !h.isAdminMessage(msg) {
 		return feishuIdentityCommandDeniedText
+	}
+	if !isPrivatePlatformMessage(msg, routeUserID) {
+		return "请在与当前机器人的私聊中管理飞书用户身份。"
 	}
 	fields := strings.Fields(trimmed)
 	if len(fields) < 3 {

@@ -319,11 +319,7 @@ func (h *Handler) trySavePlatformURL(runtime platformMessageRuntime, trimmed str
 func (h *Handler) dispatchParsedAgentMessage(runtime platformMessageRuntime) {
 	agentNames, message := h.parseCommand(runtime.text)
 	if len(agentNames) == 0 {
-		if isFeishuPrivateMessage(runtime.msg, runtime.routeUserID) && h.hasAntigravityBinding(runtime.msg.AccountID, runtime.routeUserID) {
-			h.handleAntigravityMessage(runtime)
-			return
-		}
-		h.sendToDefaultAgent(runtime.agentRequest(runtime.text))
+		h.dispatchDefaultOrAntigravity(runtime)
 		return
 	}
 	if message == "" {
@@ -336,7 +332,7 @@ func (h *Handler) dispatchParsedAgentMessage(runtime platformMessageRuntime) {
 	}
 	knownNames := h.knownAgentNames(agentNames)
 	if len(knownNames) == 0 {
-		h.sendToDefaultAgent(runtime.agentRequest(runtime.text))
+		h.dispatchDefaultOrAntigravity(runtime)
 		return
 	}
 	h.clearAntigravityBinding(runtime.msg.AccountID, runtime.routeUserID)
@@ -349,6 +345,14 @@ func (h *Handler) dispatchParsedAgentMessage(runtime platformMessageRuntime) {
 	h.broadcastToAgents(newBroadcastAgentsRequest(runtime, knownNames, message))
 }
 
+func (h *Handler) dispatchDefaultOrAntigravity(runtime platformMessageRuntime) {
+	if isFeishuPrivateMessage(runtime.msg, runtime.routeUserID) && h.hasAntigravityBinding(runtime.msg.AccountID, runtime.routeUserID) {
+		h.handleAntigravityMessage(runtime)
+		return
+	}
+	h.sendToDefaultAgent(runtime.agentRequest(runtime.text))
+}
+
 // handleAgentSwitchMessage 处理仅包含 Agent 名称的窗口切换消息。
 func (h *Handler) handleAgentSwitchMessage(runtime platformMessageRuntime, names []string) {
 	if len(names) != 1 {
@@ -356,7 +360,7 @@ func (h *Handler) handleAgentSwitchMessage(runtime platformMessageRuntime, names
 		return
 	}
 	if !h.isKnownAgent(names[0]) {
-		h.sendToDefaultAgent(runtime.agentRequest(runtime.text))
+		h.dispatchDefaultOrAntigravity(runtime)
 		return
 	}
 	runtime.sendText(h.switchDefault(runtime.ctx, runtime.routeUserID, names[0]))

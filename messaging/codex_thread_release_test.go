@@ -882,3 +882,68 @@ func TestTerminalDeliveryClaimRejectsTaskDetachedByPendingGuide(t *testing.T) {
 		t.Fatal("detached task claimed final delivery")
 	}
 }
+
+func TestCodexReleaseDoesNotDeadlockWithConfirmedTerminalWatcher(t *testing.T) {
+	h := NewHandler(nil, nil)
+	workspace := t.TempDir()
+	state := agent.CodexThreadState{
+		ThreadID: "thread-shared", Active: true, ActiveTurnID: "turn-active",
+	}
+	ag := newFakeCodexLiveAgent(agent.CodexRuntimeWeClaw, state)
+	h.SetDefaultAgent("codex", ag)
+	h.SetAgentWorkDirs(map[string]string{"codex": workspace})
+
+	routeUserID := "feishu:tenant:dm:chat:user"
+	bindingKey := codexBindingKey(routeUserID, "codex")
+	h.ensureCodexSessions().setActiveWorkspace(bindingKey, workspace)
+	h.ensureCodexSessions().setThread(bindingKey, workspace, "thread-shared")
+	conversationID := buildCodexConversationID(routeUserID, "codex", workspace)
+
+	watchStarted := make(chan struct{})
+	releaseWatcher := make(chan struct{})
+	prepared := preparedExternalCodexTask{
+		active: true,
+		state:  externalCodexTaskState{CodexThreadState: state, Controllable: true},
+		watch: func(ctx context.Context, _ func(agent.CodexThreadObserverReady) error, _ func(agent.ProgressEvent)) (string, error) {
+			close(watchStarted)
+			<-ctx.Done()
+			// 模拟 watcher 退出时恰巧已收到终态并触发终态同步（需要 thread 控制锁）。
+			return "done", nil
+		},
+	}
+	opts := externalCodexTaskOptions{
+		ctx: context.Background(), actorUserID: "user", routeUserID: routeUserID,
+		agentName: "codex", conversationID: conversationID, threadID: "thread-shared",
+		workspaceRoot: workspace, platform: platform.PlatformFeishu,
+		accountID: "bot", reply: platformtest.NewReplier(platform.Capabilities{Text: true}),
+	}
+	reservation, err := h.reserveExternalCodexTask(opts, prepared)
+	if err != nil || !h.activateExternalCodexTaskReservation(reservation) {
+		t.Fatalf("activate observer err=%v", err)
+	}
+	defer close(releaseWatcher)
+	<-watchStarted
+
+	releaseDone := make(chan string, 1)
+	go func() {
+		releaseDone <- h.handleCodexSessionCommandForRoute(context.Background(), codexSessionCommandRequest{
+			ActorUserID: "user", RouteUserID: routeUserID,
+			Trimmed: "/cx release", Platform: platform.PlatformFeishu,
+		})
+	}()
+
+	select {
+	case reply := <-releaseDone:
+		if !strings.Contains(reply, "已解除当前窗口") {
+			t.Fatalf("unexpected release reply=%q", reply)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("/cx release deadlocked or stalled waiting on watcher terminal reconciliation")
+	}
+
+	select {
+	case <-reservation.control.watcherDone:
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not exit cleanly after /cx release")
+	}
+}

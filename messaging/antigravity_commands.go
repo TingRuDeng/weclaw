@@ -388,6 +388,10 @@ func (h *Handler) bindAntigravityConversation(ctx context.Context, msg platform.
 		sendPlatformText(ctx, reply, msg.UserID, "切换失败，保留原绑定："+err.Error())
 		return
 	}
+	if strings.TrimSpace(conversation.ID) == "" {
+		sendPlatformText(ctx, reply, msg.UserID, "切换失败，保留原绑定：未返回有效会话 ID")
+		return
+	}
 	h.installAntigravityBinding(msg, routeUserID, reply, conversation, baseline)
 	text := fmt.Sprintf("已切换并绑定 Antigravity 会话：%s", antigravityDisplayTitle(conversation))
 	switch {
@@ -480,6 +484,10 @@ func (h *Handler) createAntigravityConversation(ctx context.Context, msg platfor
 	})
 	if err != nil {
 		sendPlatformText(ctx, reply, msg.UserID, "创建 Antigravity 会话失败："+err.Error())
+		return
+	}
+	if strings.TrimSpace(conversation.ID) == "" {
+		sendPlatformText(ctx, reply, msg.UserID, "创建 Antigravity 会话失败：未返回有效会话 ID")
 		return
 	}
 	h.installAntigravityBinding(msg, routeUserID, reply, conversation, baseline)

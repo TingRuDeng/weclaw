@@ -30,3 +30,7 @@ Thumbs.db
 
 # Agent 隔离工作区
 .worktrees/
+
+# Python
+__pycache__/
+*.pyc

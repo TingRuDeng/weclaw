@@ -18,7 +18,12 @@ import (
 
 const restartDrainTimeout = 60 * time.Second
 
-var restartDrainHTTPClient = &http.Client{Timeout: restartDrainTimeout}
+var restartDrainHTTPClient = &http.Client{
+	Timeout: restartDrainTimeout,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
 var errCoordinatedRestartUnsupported = errors.New("运行中的 WeClaw 不支持协调重启接口")
 

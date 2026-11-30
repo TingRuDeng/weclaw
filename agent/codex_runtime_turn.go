@@ -91,9 +91,15 @@ func (a *ACPAgent) runCodexTurn(ctx context.Context, req CodexTurnRequest, raceR
 		if err != nil {
 			return "", err
 		}
-		defer permit.release()
 		ctx = context.WithValue(ctx, codexAdmittedTurnContextKey{}, a)
 	}
+	releasePermit := func() {
+		if permit != nil {
+			permit.release()
+			permit = nil
+		}
+	}
+	defer releasePermit()
 	binding, err = a.prepareCodexRuntimeForWrite(ctx, req.Runtime, binding)
 	if err != nil {
 		return "", err
@@ -101,7 +107,7 @@ func (a *ACPAgent) runCodexTurn(ctx context.Context, req CodexTurnRequest, raceR
 	if binding.State.Active {
 		a.codexAdmissionMu.Unlock()
 		admissionLocked = false
-		return a.steerAndObserveCodexTurn(ctx, req, binding.State, raceRetries)
+		return a.steerAndObserveCodexTurnWithPermit(ctx, req, binding.State, raceRetries, releasePermit)
 	}
 	lease, err := a.codexOwners.beginTurn(req.Runtime)
 	if err != nil {
@@ -109,6 +115,7 @@ func (a *ACPAgent) runCodexTurn(ctx context.Context, req CodexTurnRequest, raceR
 			resolved, exists := a.codexOwners.writerLeaseResolution(req.Runtime.Ref.ThreadID)
 			a.codexAdmissionMu.Unlock()
 			admissionLocked = false
+			releasePermit()
 			if exists {
 				select {
 				case <-ctx.Done():
@@ -161,12 +168,14 @@ func (a *ACPAgent) runCodexTurn(ctx context.Context, req CodexTurnRequest, raceR
 				return "", err
 			}
 		}
+		releasePermit()
 		reply, runErr = a.WatchCodexThreadEventsForTurn(
 			ctx, req.Runtime.Ref.ConversationID, req.Runtime.Ref.ThreadID, turnID, req.OnProgressEvent,
 		)
 	}
 	if runErr != nil && raceRetries > 0 && isCodexTurnStateRace(runErr) {
 		lease.finish()
+		releasePermit()
 		return a.redispatchCodexTurn(ctx, req, raceRetries-1)
 	}
 	if runErr != nil && lease.acceptedTurnID() == "" {
@@ -373,7 +382,20 @@ func (a *ACPAgent) steerAndObserveCodexTurn(
 	state CodexThreadState,
 	raceRetries int,
 ) (string, error) {
+	return a.steerAndObserveCodexTurnWithPermit(ctx, req, state, raceRetries, nil)
+}
+
+func (a *ACPAgent) steerAndObserveCodexTurnWithPermit(
+	ctx context.Context,
+	req CodexTurnRequest,
+	state CodexThreadState,
+	raceRetries int,
+	releasePermit func(),
+) (string, error) {
 	turnID, err := a.submitCodexSteer(ctx, req, state, raceRetries)
+	if releasePermit != nil {
+		releasePermit()
+	}
 	if errors.Is(err, ErrCodexNoActiveTurn) && raceRetries > 0 {
 		return a.runCodexTurn(ctx, req, raceRetries-1)
 	}

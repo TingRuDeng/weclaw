@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -485,4 +487,63 @@ type acpServerRequestTestWriteCloser struct {
 
 func (acpServerRequestTestWriteCloser) Close() error {
 	return nil
+}
+
+type blockingServerReplyWriteCloser struct {
+	writeEntered chan struct{}
+	once         sync.Once
+	closed       chan struct{}
+	closeOnce    sync.Once
+}
+
+func (b *blockingServerReplyWriteCloser) Write(p []byte) (int, error) {
+	b.once.Do(func() { close(b.writeEntered) })
+	<-b.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (b *blockingServerReplyWriteCloser) Close() error {
+	b.closeOnce.Do(func() { close(b.closed) })
+	return nil
+}
+
+func TestHandleCurrentACPWireLineDoesNotDeadlockStopOnBlockingServerReply(t *testing.T) {
+	a, _ := newACPServerRequestTestAgent(t)
+	blocker := &blockingServerReplyWriteCloser{
+		writeEntered: make(chan struct{}),
+		closed:       make(chan struct{}),
+	}
+	scanner := newACPScanner(strings.NewReader(""))
+	a.mu.Lock()
+	a.stdin = blocker
+	a.scanner = scanner
+	a.wireEpoch = 1
+	a.started = true
+	a.mu.Unlock()
+
+	dispatchDone := make(chan bool, 1)
+	go func() {
+		dispatchDone <- a.handleCurrentACPWireLine(scanner, 1, `{"jsonrpc":"2.0","id":77,"method":"unknown/serverMethod","params":{}}`)
+	}()
+
+	select {
+	case <-blocker.writeEntered:
+	case <-time.After(time.Second):
+		t.Fatal("outbound server-request reply did not enter Write")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		a.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		_ = blocker.Close()
+		t.Fatal("Stop deadlocked on wireDispatchMu while server-request reply blocked on Write")
+	}
+	if ok := <-dispatchDone; !ok {
+		t.Fatal("handleCurrentACPWireLine unexpectedly returned false")
+	}
 }

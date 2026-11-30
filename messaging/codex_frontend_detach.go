@@ -7,6 +7,7 @@ import (
 
 type codexFrontendTaskDetachResult struct {
 	progress    *progressSession
+	watcherDone <-chan struct{}
 	detached    bool
 	terminal    bool
 	interaction bool
@@ -57,29 +58,43 @@ func (h *Handler) detachCodexFrontendTaskWithPrepare(
 	threadID string,
 	prepare func() error,
 ) (codexFrontendTaskDetachResult, error) {
-	return h.detachCodexFrontendTaskWithOptions(key, routeUserID, threadID, false, prepare)
+	return h.detachCodexFrontendTaskInternal(key, routeUserID, threadID, false, true, prepare)
 }
 
 // detachCodexFrontendTaskForReleaseWithPrepare lets an explicit route release
 // detach a waiting interaction only after its durable tombstone is prepared.
+// Waiting for watcher exit is returned to the caller so locks can be released first.
 func (h *Handler) detachCodexFrontendTaskForReleaseWithPrepare(
 	key string,
 	routeUserID string,
 	threadID string,
 	prepare func() error,
 ) (codexFrontendTaskDetachResult, error) {
-	return h.detachCodexFrontendTaskWithOptions(key, routeUserID, threadID, true, prepare)
+	return h.detachCodexFrontendTaskInternal(key, routeUserID, threadID, true, false, prepare)
 }
 
 // detachCodexFrontendTaskForAuthorizationRevocation 强制撤销该 route 的交互和投递。
 // 它只解除消息端观察，不取消或 interrupt 共享 Codex turn。
+// 返回的 watcherDone 应由调用方在释放锁之后等待。
 func (h *Handler) detachCodexFrontendTaskForAuthorizationRevocation(
 	key string,
 	routeUserID string,
 	threadID string,
 ) codexFrontendTaskDetachResult {
-	result, _ := h.detachCodexFrontendTaskWithOptions(key, routeUserID, threadID, true, nil)
+	result, _ := h.detachCodexFrontendTaskInternal(key, routeUserID, threadID, true, false, nil)
 	return result
+}
+
+func waitCodexWatcherDone(done <-chan struct{}) {
+	if done == nil {
+		return
+	}
+	timer := time.NewTimer(defaultCodexSessionLockWaitTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
 }
 
 func (h *Handler) detachCodexFrontendTaskWithOptions(
@@ -87,6 +102,17 @@ func (h *Handler) detachCodexFrontendTaskWithOptions(
 	routeUserID string,
 	threadID string,
 	forceInteractionDetach bool,
+	prepare func() error,
+) (codexFrontendTaskDetachResult, error) {
+	return h.detachCodexFrontendTaskInternal(key, routeUserID, threadID, forceInteractionDetach, true, prepare)
+}
+
+func (h *Handler) detachCodexFrontendTaskInternal(
+	key string,
+	routeUserID string,
+	threadID string,
+	forceInteractionDetach bool,
+	waitWatcher bool,
 	prepare func() error,
 ) (codexFrontendTaskDetachResult, error) {
 	key = strings.TrimSpace(key)
@@ -172,17 +198,19 @@ func (h *Handler) detachCodexFrontendTaskWithOptions(
 	task.mu.Unlock()
 	h.tasks.mu.Unlock()
 	close(task.done)
+	var waitDone <-chan struct{}
 	if cancelWatcher != nil {
 		cancelWatcher()
-		if watcherDone != nil {
-			select {
-			case <-watcherDone:
-			case <-time.After(defaultCodexSessionLockWaitTimeout):
-			}
+		if waitWatcher {
+			waitCodexWatcherDone(watcherDone)
+		} else {
+			waitDone = watcherDone
 		}
 	}
 	if detachObserver != nil {
 		detachObserver()
 	}
-	return codexFrontendTaskDetachResult{progress: progress, detached: true}, nil
+	return codexFrontendTaskDetachResult{
+		progress: progress, watcherDone: waitDone, detached: true,
+	}, nil
 }

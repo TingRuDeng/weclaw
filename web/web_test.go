@@ -1,8 +1,10 @@
 package web
 
 import (
+	"context"
 	"errors"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -94,6 +96,43 @@ func TestValidateRequiresExplicitInsecureHTTPForNonLoopback(t *testing.T) {
 	}
 	if err := NewServer(Options{Addr: "0.0.0.0:39282", AllowInsecureHTTP: true}).Validate(); err == nil {
 		t.Fatal("insecure non-loopback listener without token must still fail")
+	}
+}
+
+func TestServerListenFailsWhenPortOccupiedAndServeWorksOnPreboundListener(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+
+	conflictSrv := NewServer(Options{Addr: occupied.Addr().String(), Token: "secret"})
+	if _, err := conflictSrv.Listen(); err == nil {
+		t.Fatal("Listen must fail before opening browser when address is already in use")
+	}
+
+	srv := NewServer(Options{Addr: "127.0.0.1:0", Token: "secret"})
+	ln, err := srv.Listen()
+	if err != nil {
+		t.Fatalf("Listen(:0) error: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx, ln) }()
+
+	resp, err := http.Get("http://" + ln.Addr().String() + "/api/status")
+	if err != nil {
+		cancel()
+		t.Fatalf("GET /api/status failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		cancel()
+		t.Fatalf("status=%d, want 401 when token required", resp.StatusCode)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve returned error: %v", err)
 	}
 }
 

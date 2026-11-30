@@ -47,23 +47,36 @@ func ReadTranscript(path, requestedFileID string, requestedOffset int64) (Observ
 	if result.NextOffset == size {
 		return result, nil
 	}
-	chunk := make([]byte, maxTranscriptChunk)
 	readSize := size - result.NextOffset
-	if readSize > int64(len(chunk)) {
-		readSize = int64(len(chunk))
+	if readSize > maxTranscriptChunk {
+		readSize = maxTranscriptChunk
 	}
-	n, readErr := file.ReadAt(chunk[:readSize], result.NextOffset)
+	chunk := make([]byte, readSize)
+	n, readErr := file.ReadAt(chunk, result.NextOffset)
 	if readErr != nil && readErr != io.EOF {
 		return ObserveResult{}, fmt.Errorf("read antigravity transcript: %w", readErr)
 	}
 	data := chunk[:n]
 	complete := bytes.LastIndexByte(data, '\n')
 	if complete < 0 {
+		if int64(n) >= maxTranscriptChunk {
+			nextOffset, found, skipErr := skipOversizedTranscriptLine(file, result.NextOffset+int64(n), size)
+			if skipErr != nil {
+				return ObserveResult{}, skipErr
+			}
+			if found {
+				result.NextOffset = nextOffset
+			}
+		}
 		return result, nil
 	}
 	data = data[:complete+1]
 	cursor := result.NextOffset
+	accumulatedBytes := 0
 	for len(data) > 0 {
+		if len(result.Events) > 0 && accumulatedBytes >= maxObserveEventTextBytes {
+			break
+		}
 		lineEnd := bytes.IndexByte(data, '\n')
 		if lineEnd < 0 {
 			break
@@ -71,6 +84,9 @@ func ReadTranscript(path, requestedFileID string, requestedOffset int64) (Observ
 		line := data[:lineEnd]
 		if events, ok := parseTranscriptLine(line, cursor); ok {
 			result.Events = append(result.Events, events...)
+			for _, ev := range events {
+				accumulatedBytes += len(ev.Text) + len(ev.Focus) + len(ev.Tool)
+			}
 		}
 		cursor += int64(lineEnd) + 1
 		data = data[lineEnd+1:]
@@ -95,7 +111,14 @@ func ReadBaseline(path string) (Baseline, error) {
 		return Baseline{}, fmt.Errorf("stat antigravity transcript: %w", err)
 	}
 	baseline := Baseline{FileID: transcriptFileID(info)}
-	chunk := make([]byte, maxTranscriptChunk)
+	if info.Size() <= 0 {
+		return baseline, nil
+	}
+	bufSize := info.Size()
+	if bufSize > maxTranscriptChunk {
+		bufSize = maxTranscriptChunk
+	}
+	chunk := make([]byte, bufSize)
 	var offset int64
 	for offset < info.Size() {
 		readSize := info.Size() - offset
@@ -109,6 +132,16 @@ func ReadBaseline(path string) (Baseline, error) {
 		data := chunk[:n]
 		complete := bytes.LastIndexByte(data, '\n')
 		if complete < 0 {
+			if int64(n) >= maxTranscriptChunk {
+				nextOffset, found, skipErr := skipOversizedTranscriptLine(file, offset+int64(n), info.Size())
+				if skipErr != nil {
+					return Baseline{}, skipErr
+				}
+				if found {
+					offset = nextOffset
+					continue
+				}
+			}
 			break
 		}
 		data = data[:complete+1]
@@ -136,6 +169,35 @@ func ReadBaseline(path string) (Baseline, error) {
 	return baseline, nil
 }
 
+func skipOversizedTranscriptLine(file *os.File, start int64, size int64) (int64, bool, error) {
+	const scanStep = 64 << 10
+	buf := make([]byte, scanStep)
+	pos := start
+	for pos < size {
+		toRead := size - pos
+		if toRead > int64(len(buf)) {
+			toRead = int64(len(buf))
+		}
+		n, err := file.ReadAt(buf[:toRead], pos)
+		if n > 0 {
+			if nl := bytes.IndexByte(buf[:n], '\n'); nl >= 0 {
+				return pos + int64(nl) + 1, true, nil
+			}
+			pos += int64(n)
+		}
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return 0, false, fmt.Errorf("skip oversized antigravity transcript line: %w", err)
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return pos, false, nil
+}
+
 func parseTranscriptLine(line []byte, offset int64) ([]Event, bool) {
 	line = bytes.TrimSpace(line)
 	if len(line) == 0 {
@@ -148,7 +210,7 @@ func parseTranscriptLine(line []byte, offset int64) ([]Event, bool) {
 	kind := strings.ToUpper(firstJSONString(raw, "type", "kind", "event", "event_type"))
 	content := transcriptContent(raw)
 	switch kind {
-	case "USER_INPUT", "SYSTEM_MESSAGE":
+	case "USER_INPUT":
 		text := sanitizeTranscriptText(content, 0)
 		if text == "" {
 			return nil, true
@@ -168,7 +230,7 @@ func parseTranscriptLine(line []byte, offset int64) ([]Event, bool) {
 	case "PLANNER_RESPONSE":
 		toolCalls := transcriptToolCalls(raw)
 		events := make([]Event, 0, 1+len(toolCalls))
-		if text := sanitizeTranscriptText(content, 0); text != "" {
+		if text := sanitizeMultilineText(content, 0); text != "" {
 			eventKind := EventProgress
 			if len(toolCalls) == 0 {
 				eventKind = EventReply
@@ -283,9 +345,24 @@ var transcriptSecretPatterns = []*regexp.Regexp{
 }
 
 func sanitizeTranscriptText(text string, limit int) string {
+	return sanitizeSingleLineText(text, limit)
+}
+
+func sanitizeSingleLineText(text string, limit int) string {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
 	text = strings.Join(strings.Fields(text), " ")
+	return redactAndTruncateTranscriptText(text, limit)
+}
+
+func sanitizeMultilineText(text string, limit int) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	text = strings.TrimSpace(text)
+	return redactAndTruncateTranscriptText(text, limit)
+}
+
+func redactAndTruncateTranscriptText(text string, limit int) string {
 	for _, pattern := range transcriptSecretPatterns {
 		text = pattern.ReplaceAllString(text, "[redacted]")
 	}

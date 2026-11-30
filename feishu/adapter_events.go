@@ -64,19 +64,23 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, event *larkim.P2Messag
 		return nil
 	}
 	allowed := a.allowIncomingMessage(msg)
-	if allowed {
-		a.rememberUserIdentities(msg)
-		owned, err := a.attachReservedResources(reservedResourceRequest{
-			ctx: ctx, message: &msg, resources: resources, reservation: reservation,
-		})
-		if !owned {
-			newTemporaryAttachmentCleanup(msg.Attachments)()
-			return a.handleDedupOwnershipLoss(ctx, msg)
-		}
-		if err != nil {
-			newTemporaryAttachmentCleanup(msg.Attachments)()
-			return a.handleResourceDownloadFailure(ctx, msg, reservation, err)
-		}
+	if !allowed {
+		// 未授权身份不进入持久去重缓存、群镜像防抖与按会话排队的 dispatch 通道，避免占满去重状态与阻塞正常会话。
+		reservation.release()
+		a.dispatchMessage(context.WithoutCancel(ctx), msg, dispatch)
+		return nil
+	}
+	a.rememberUserIdentities(msg)
+	owned, err := a.attachReservedResources(reservedResourceRequest{
+		ctx: ctx, message: &msg, resources: resources, reservation: reservation,
+	})
+	if !owned {
+		newTemporaryAttachmentCleanup(msg.Attachments)()
+		return a.handleDedupOwnershipLoss(ctx, msg)
+	}
+	if err != nil {
+		newTemporaryAttachmentCleanup(msg.Attachments)()
+		return a.handleResourceDownloadFailure(ctx, msg, reservation, err)
 	}
 	cleanup := newTemporaryAttachmentCleanup(msg.Attachments)
 	cleanupOwned := true
@@ -85,7 +89,7 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, event *larkim.P2Messag
 			cleanup()
 		}
 	}()
-	if allowed && incomingMessageEmpty(msg) {
+	if incomingMessageEmpty(msg) {
 		if err := completeFeishuDedupReservation(reservation); err != nil {
 			reservation.release()
 			return err
@@ -323,6 +327,28 @@ func (a *Adapter) handleCardActionEvent(ctx context.Context, event *callback.Car
 	action.UserAliases = mergeUserAliases(action.UserID, action.UserAliases, a.identityKeysForUser(action.UserID))
 	if action.Kind == cardKindApproval {
 		return a.handleApprovalCardAction(ctx, action, dispatch), nil
+	}
+	if action.SessionKey != "" {
+		isGroup, expectedChatID, expectedDMOpenID, parsed := parseFeishuSessionKey(action.SessionKey)
+		if !parsed {
+			log.Printf("[feishu] rejected card action with invalid session key for user %q", action.UserID)
+			return &callback.CardActionTriggerResponse{
+				Toast: &callback.Toast{Type: "warning", Content: "该卡片会话已失效，请在原聊天窗口重新操作"},
+			}, nil
+		}
+		if action.ChatID != "" && action.ChatID != expectedChatID {
+			log.Printf("[feishu] rejected forwarded card action: chat=%q expected=%q user=%q", action.ChatID, expectedChatID, action.UserID)
+			return &callback.CardActionTriggerResponse{
+				Toast: &callback.Toast{Type: "warning", Content: "请在原聊天窗口中操作该卡片"},
+			}, nil
+		}
+		if !isGroup && expectedDMOpenID != "" && action.UserID != expectedDMOpenID {
+			log.Printf("[feishu] rejected cross-user DM card action: user=%q expected=%q", action.UserID, expectedDMOpenID)
+			return &callback.CardActionTriggerResponse{
+				Toast: &callback.Toast{Type: "warning", Content: "该私聊卡片仅限原会话用户操作"},
+			}, nil
+		}
+		action.SessionGroup = isGroup
 	}
 	if a.isDuplicateCardActionEvent(action) {
 		log.Printf("[feishu] ignored duplicate card action event: event_id=%s", action.EventID)

@@ -1385,3 +1385,36 @@ func remoteCodexRuntimeRequest(threadID string, routeKey string, revision uint64
 		},
 	}
 }
+
+func TestReconcileUncertainSharedHostLeaseClosesResolvedChannel(t *testing.T) {
+	registry := newCodexRuntimeOwnerRegistry()
+	req := remoteCodexRuntimeRequest("thread-1", "route-1", 1)
+	if _, err := registry.activateRuntime(req, CodexRuntimeWeClaw, CodexThreadState{ThreadID: "thread-1"}); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := registry.beginTurn(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.accept("turn-1"); err != nil {
+		t.Fatal(err)
+	}
+	lease.markUncertain()
+
+	resolved, exists := registry.writerLeaseResolution("thread-1")
+	if !exists || resolved == nil {
+		t.Fatal("missing uncertain lease resolution channel")
+	}
+
+	_, retained, err := registry.reconcileUncertainSharedHostLease(req, CodexThreadState{
+		ThreadID: "thread-1", Active: false, LastTurnID: "turn-1", LastTurnStatus: "completed",
+	})
+	if err != nil || retained {
+		t.Fatalf("retained=%v err=%v", retained, err)
+	}
+	select {
+	case <-resolved:
+	case <-time.After(time.Second):
+		t.Fatal("reconcileUncertainSharedHostLease did not close lease.resolvedCh")
+	}
+}

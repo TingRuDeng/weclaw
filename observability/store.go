@@ -186,7 +186,11 @@ func (store *Store) Record(event Event) error {
 		event.CreatedAt = event.CreatedAt.UTC()
 	}
 	event.Summary = SanitizeText(event.Summary)
-	event.Payload = truncateProtocolPayload(event.Payload)
+	if strings.TrimSpace(event.Payload) != "" {
+		event.Payload = sanitizeProtocolJSON([]byte(event.Payload))
+	} else {
+		event.Payload = ""
+	}
 	data, err := json.Marshal(event)
 	if err != nil {
 		store.lastErr = err

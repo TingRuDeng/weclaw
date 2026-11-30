@@ -370,3 +370,63 @@ func containsEnvValue(env []string, key string, value string) bool {
 	}
 	return false
 }
+
+func TestOfficialDaemonLayoutsSupportedInCLILaunchAndConflictHelpers(t *testing.T) {
+	home := newShortCodexHome(t)
+	cliCodex := filepath.Join(home, "packages", "standalone", "current", "bin", "codex")
+	daemonCodex := filepath.Join(home, "packages", "app-server-daemon", "current", "bin", "codex")
+	for _, p := range []string{cliCodex, daemonCodex} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	socketPath := codexDaemonSocketPath(home)
+	if err := os.MkdirAll(filepath.Dir(socketPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	a := NewACPAgent(ACPAgentConfig{
+		Command: "codex", Args: []string{"app-server"},
+		Env: map[string]string{"CODEX_HOME": home}, CodexHostMode: "daemon",
+	})
+	a.codexHostConflictPreflightCall = func(context.Context, int) error { return nil }
+	a.codexDaemonLifecycleCall = func(context.Context, string) (codexDaemonLifecycleOutput, error) {
+		output := testCodexDaemonOutput("running", "pid", socketPath)
+		output.ManagedCodexPath = daemonCodex
+		return output, nil
+	}
+	a.codexDaemonMetadataCall = testCodexDaemonMetadata
+
+	launch, err := a.PrepareCodexCLILaunch(context.Background(), CodexCLILaunchOptions{AllowHostStart: false})
+	if err != nil || launch.SocketPath != socketPath {
+		t.Fatalf("PrepareCodexCLILaunch with app-server-daemon binary failed: launch=%#v err=%v", launch, err)
+	}
+
+	layouts := []string{
+		filepath.Join(home, "packages", "standalone", "current", "codex"),
+		cliCodex,
+		daemonCodex,
+	}
+	for _, bin := range layouts {
+		proc := codexHostProcessSnapshot{
+			Executable: bin,
+			Command:    bin + " app-server --listen unix://socket",
+			Args:       []string{bin, "app-server", "--listen", "unix://socket"},
+		}
+		gotHome, ok := codexOfficialDaemonHomeFromProcess(proc)
+		if !ok || filepath.Clean(gotHome) != filepath.Clean(home) {
+			t.Fatalf("codexOfficialDaemonHomeFromProcess(%q)=(%q,%v), want (%q,true)", bin, gotHome, ok, home)
+		}
+		if kind := codexHostProcessKind(proc.Command); kind != "Codex official daemon" {
+			t.Fatalf("codexHostProcessKind(%q)=%q, want Codex official daemon", bin, kind)
+		}
+	}
+}

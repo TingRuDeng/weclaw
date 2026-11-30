@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fastclaw-ai/weclaw/internal/auththrottle"
 	"github.com/fastclaw-ai/weclaw/platform"
 )
 
@@ -24,6 +25,15 @@ type FeishuIdentityApproveCodeRequest struct {
 	FilePath    string
 }
 
+func (h *Handler) feishuIdentityAuthCodeThrottle() *auththrottle.Throttle {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.feishuAuthCodeThrottle == nil {
+		h.feishuAuthCodeThrottle = auththrottle.New()
+	}
+	return h.feishuAuthCodeThrottle
+}
+
 func (h *Handler) handleFeishuIdentityApproveCode(msg platform.IncomingMessage, args []string) string {
 	opts, err := parseFeishuIdentityApproveCodeOptions(args)
 	if err != nil {
@@ -34,12 +44,23 @@ func (h *Handler) handleFeishuIdentityApproveCode(msg platform.IncomingMessage, 
 		return err.Error()
 	}
 	opts.AccountID = strings.TrimSpace(msg.AccountID)
+	actor := strings.TrimSpace(msg.UserID)
+	if identity, ok := msg.AuthorizedIdentity(); ok {
+		actor = strings.TrimSpace(identity)
+	}
+	throttleKey := opts.AccountID + "\x00" + actor
+	throttle := h.feishuIdentityAuthCodeThrottle()
+	if throttle.Blocked(throttleKey) {
+		return "授权码尝试过于频繁，请稍后重试。"
+	}
 	h.feishuIdentityMutationMu.Lock()
 	defer h.feishuIdentityMutationMu.Unlock()
 	result, err := approveFeishuIdentityByCode(h.ensureFeishuIdentities(), opts)
 	if err != nil {
+		throttle.Fail(throttleKey)
 		return err.Error()
 	}
+	throttle.Reset(throttleKey)
 	h.refreshFeishuAccountAccess(opts.AccountID, result.allowedUsers)
 	h.auditFeishuIdentityMutation(msg, "feishu_identity_approve", result.Identity, result.Bots)
 	return RenderFeishuIdentityApproval(result)
@@ -100,7 +121,7 @@ func ApproveFeishuIdentityByCode(req FeishuIdentityApproveCodeRequest) (FeishuId
 
 func approveFeishuIdentityByCode(store *feishuIdentityStore, opts feishuIdentityApproveCodeOptions) (FeishuIdentityApproveResult, error) {
 	record, ok := store.FindByAuthCode(opts.Code, time.Now().UTC())
-	if !ok {
+	if !ok || (opts.AccountID != "" && !feishuIdentityRecordSeenOnAccount(record, opts.AccountID)) {
 		return FeishuIdentityApproveResult{}, fmt.Errorf("授权码无效或已过期。")
 	}
 	if opts.DisplayName != "" {

@@ -2,6 +2,7 @@ package messaging
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -401,10 +402,95 @@ func feishuAdminCommandMessage(t *testing.T, text string) platform.IncomingMessa
 		Platform:  platform.PlatformFeishu,
 		AccountID: "cli_a",
 		UserID:    "ou_admin",
-		Metadata:  map[string]string{"feishu_union_id": "on_admin"},
+		ChatID:    "oc_admin",
+		Route:     platform.SessionRoute{Key: "feishu:cli_a:tenant:dm:oc_admin:ou_admin"},
+		Metadata:  map[string]string{"feishu_union_id": "on_admin", "feishu_chat_type": "p2p"},
 		MessageID: strings.ReplaceAll(text, " ", "-"),
 		Text:      text,
 	}, "on_admin")
+}
+
+func TestFeishuIdentityCommandRejectsGroupChatAndNeverLeaksAuthCode(t *testing.T) {
+	setupFeishuIdentityCommandConfig(t)
+	handler := newFeishuIdentityCommandHandler(t)
+	handler.ObserveFeishuIdentity(feishuIdentityMessage("cli_a", "ou_pending", "user_pending", "on_pending"))
+	record, ok := handler.ensureFeishuIdentities().IssueAuthCode("on_pending", time.Now().UTC())
+	if !ok {
+		t.Fatal("IssueAuthCode ok=false")
+	}
+
+	for _, cmd := range []string{
+		"/feishu users pending",
+		"/feishu users list",
+		"/feishu users approve on_pending",
+		"/feishu users approve-code " + record.AuthCode,
+		"/feishu users revoke on_pending",
+	} {
+		reply := newAdminCommandTestReplier()
+		msg := authorizeIncomingMessageForTest(t, platform.IncomingMessage{
+			Platform:  platform.PlatformFeishu,
+			AccountID: "cli_a",
+			UserID:    "ou_admin",
+			ChatID:    "oc_group",
+			Route:     platform.SessionRoute{Key: "feishu:cli_a:tenant:group:oc_group", IsGroup: true},
+			Metadata:  map[string]string{"feishu_union_id": "on_admin", "feishu_chat_type": "group"},
+			MessageID: strings.ReplaceAll(cmd, " ", "-"),
+			Text:      cmd,
+		}, "on_admin")
+		handler.handleMessageForTest(context.Background(), msg, reply)
+		texts := reply.waitTexts(t, 1)
+		if !strings.Contains(texts[0], "私聊") {
+			t.Fatalf("%s in group returned %q, want private-chat rejection", cmd, texts[0])
+		}
+		if strings.Contains(texts[0], record.AuthCode) {
+			t.Fatalf("%s in group leaked auth code %q: %q", cmd, record.AuthCode, texts[0])
+		}
+	}
+}
+
+func TestFeishuIdentityApproveCodeCrossBotDoesNotMutateOrExposeExistenceAndThrottles(t *testing.T) {
+	setupFeishuIdentityCommandConfig(t)
+	handler := newFeishuIdentityCommandHandler(t)
+	handler.ObserveFeishuIdentity(feishuIdentityMessage("cli_b", "ou_b", "user_b", "on_other_bot"))
+	otherRecord, ok := handler.ensureFeishuIdentities().IssueAuthCode("on_other_bot", time.Now().UTC())
+	if !ok {
+		t.Fatal("IssueAuthCode ok=false")
+	}
+
+	replyOther := newAdminCommandTestReplier()
+	handler.handleMessageForTest(context.Background(), feishuAdminCommandMessage(t, "/feishu users approve-code "+otherRecord.AuthCode+" --name Tampered"), replyOther)
+	otherTexts := replyOther.waitTexts(t, 1)
+
+	replyUnknown := newAdminCommandTestReplier()
+	handler.handleMessageForTest(context.Background(), feishuAdminCommandMessage(t, "/feishu users approve-code 000000"), replyUnknown)
+	unknownTexts := replyUnknown.waitTexts(t, 1)
+
+	if otherTexts[0] != unknownTexts[0] || !strings.Contains(otherTexts[0], "授权码无效或已过期") {
+		t.Fatalf("cross-bot error=%q vs unknown=%q, want identical invalid/expired error", otherTexts[0], unknownTexts[0])
+	}
+	reloaded := newFeishuIdentityStore()
+	reloaded.SetFilePath(DefaultFeishuIdentityFile())
+	if err := reloaded.LoadError(); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range reloaded.ListPending() {
+		if item.Key == "on_other_bot" && item.DisplayName == "Tampered" {
+			t.Fatalf("cross-bot approve-code mutated another bot record display name: %+v", item)
+		}
+	}
+
+	// Trigger per-actor auth code failure throttling after 10 failures (2 already failed above).
+	for i := 0; i < 8; i++ {
+		r := newAdminCommandTestReplier()
+		handler.handleMessageForTest(context.Background(), feishuAdminCommandMessage(t, fmt.Sprintf("/feishu users approve-code 99999%d", i)), r)
+		_ = r.waitTexts(t, 1)
+	}
+	throttledReply := newAdminCommandTestReplier()
+	handler.handleMessageForTest(context.Background(), feishuAdminCommandMessage(t, "/feishu users approve-code 999999"), throttledReply)
+	throttledTexts := throttledReply.waitTexts(t, 1)
+	if !strings.Contains(throttledTexts[0], "过于频繁") {
+		t.Fatalf("reply=%q, want throttle lockout after repeated failed attempts", throttledTexts[0])
+	}
 }
 
 func testStringSliceContains(values []string, want string) bool {

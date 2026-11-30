@@ -6,6 +6,7 @@ import (
 
 	"github.com/fastclaw-ai/weclaw/agent"
 	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/fastclaw-ai/weclaw/internal/auththrottle"
 )
 
 // NewHandler creates a new message handler.
@@ -40,6 +41,7 @@ func newHandler(factory AgentFactoryWithError, saveDefault SaveDefaultFunc) *Han
 		sessions:                newSessionService(),
 		workspaceRegistry:       newWorkspaceRegistry(),
 		feishuIdentities:        newFeishuIdentityStore(),
+		feishuAuthCodeThrottle:  auththrottle.New(),
 		taskLocks:               make(map[string]*executionLock),
 		pendingApprovals:        make(map[string]*pendingApproval),
 		resolvedApprovalCodes:   make(map[string]time.Time),

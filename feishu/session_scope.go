@@ -20,11 +20,44 @@ func isLegacyFeishuGroupSessionKey(sessionKey string) bool {
 	return strings.Contains(normalized, ":group:")
 }
 
+// parseFeishuSessionKey 解析飞书会话路由键中的群聊/私聊标志、chat_id 与私聊发送者 open_id。
+func parseFeishuSessionKey(sessionKey string) (isGroup bool, chatID string, dmOpenID string, ok bool) {
+	parts := strings.Split(strings.TrimSpace(sessionKey), ":")
+	if len(parts) < 3 || parts[0] != feishuScopePrefix {
+		return false, "", "", false
+	}
+	for i := 1; i < len(parts); i++ {
+		switch parts[i] {
+		case "dm":
+			if i+2 >= len(parts) {
+				return false, "", "", false
+			}
+			chat := strings.TrimSpace(parts[i+1])
+			openID := strings.TrimSpace(parts[i+2])
+			if chat == "" || openID == "" {
+				return false, "", "", false
+			}
+			return false, chat, openID, true
+		case "group":
+			if i+1 >= len(parts) {
+				return false, "", "", false
+			}
+			chat := strings.TrimSpace(parts[i+1])
+			if chat == "" {
+				return false, "", "", false
+			}
+			return true, chat, "", true
+		}
+	}
+	return false, "", "", false
+}
+
 type feishuMentionCheck struct {
 	NormalizedMentioned bool
 	Mentions            []*larkim.MentionEvent
 	Content             string
 	AppID               string
+	BotOpenID           string
 }
 
 // FeishuSessionScope 描述飞书消息进入 agent 前需要固定的会话维度。
@@ -126,7 +159,7 @@ func hasAnyMention(msg *larkim.EventMessage) bool {
 }
 
 // isMentionedBot 判断消息是否明确 @ 当前机器人。
-func isMentionedBot(event *larkim.P2MessageReceiveV1, appID string) bool {
+func isMentionedBot(event *larkim.P2MessageReceiveV1, appID string, botOpenID string) bool {
 	normalized := normalize.ParseMessage(event)
 	mentionedBot := false
 	content := ""
@@ -139,18 +172,32 @@ func isMentionedBot(event *larkim.P2MessageReceiveV1, appID string) bool {
 		Mentions:            feishuMessageMentions(event),
 		Content:             content,
 		AppID:               appID,
+		BotOpenID:           botOpenID,
 	})
 }
 
-// isMentionedBotFromParts 按可信度识别 @bot，避免把普通用户 @ 误判为 bot。
+// isMentionedBotFromParts 按可信度识别 @bot，避免把普通用户或其它机器人 @ 误判为当前 bot。
 func isMentionedBotFromParts(check feishuMentionCheck) bool {
+	botOpenID := strings.TrimSpace(check.BotOpenID)
+	appID := strings.TrimSpace(check.AppID)
+	if botOpenID != "" {
+		for _, mention := range check.Mentions {
+			if mention == nil {
+				continue
+			}
+			mentionID := strings.TrimSpace(valueFromUserID(mention.Id))
+			if mentionID == botOpenID || (appID != "" && mentionID == appID) {
+				return true
+			}
+		}
+		return false
+	}
 	if check.NormalizedMentioned {
 		return true
 	}
 	if len(check.Mentions) == 0 {
 		return false
 	}
-	appID := strings.TrimSpace(check.AppID)
 	for _, mention := range check.Mentions {
 		if mention == nil {
 			continue

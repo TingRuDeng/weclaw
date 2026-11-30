@@ -23,11 +23,17 @@ jobs:
       - name: Install script contract
         run: sh scripts/install_test.sh
 
+      - name: Gitee retention tests
+        run: python3 -B scripts/gitee_retention_test.py
+
       - name: Documentation check
         run: python3 scripts/validate_docs.py . --profile generic
 
       - name: Build
         run: go build ./...
+
+      - name: Cross-compile macOS arm64
+        run: GOOS=darwin GOARCH=arm64 go build ./...
 
       - name: Module tidy check
         run: go mod tidy -diff

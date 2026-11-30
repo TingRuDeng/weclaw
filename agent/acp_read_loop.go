@@ -3,6 +3,7 @@ package agent
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"log"
 	"os/exec"
 	"strings"
@@ -72,29 +73,39 @@ func reapACPProcess(cmd *exec.Cmd) error {
 }
 
 // handleCurrentACPWireLine 在同一临界区核对 reader generation 并完成分发。
-// 账号切换断开旧连接后，旧 reader 即使还读到缓存帧也只能丢弃。
+// 任何同步回包都延迟到释放 wireDispatchMu 后写入，避免阻塞写入时与 Stop/断连互斥锁死锁。
 func (a *ACPAgent) handleCurrentACPWireLine(scanner *bufio.Scanner, epoch uint64, line string) bool {
 	a.wireDispatchMu.Lock()
-	defer a.wireDispatchMu.Unlock()
 	a.mu.Lock()
 	current := a.scanner == scanner && a.wireEpoch == epoch
 	a.mu.Unlock()
 	if !current {
+		a.wireDispatchMu.Unlock()
 		return false
 	}
-	a.handleACPWireLine(line)
+	replyFn := a.processACPWireLine(line)
+	a.wireDispatchMu.Unlock()
+	if replyFn != nil {
+		replyFn()
+	}
 	return true
 }
 
 // handleACPWireLine 解析单条 NDJSON，并区分响应、服务端请求与主动通知。
 func (a *ACPAgent) handleACPWireLine(line string) {
+	if replyFn := a.processACPWireLine(line); replyFn != nil {
+		replyFn()
+	}
+}
+
+func (a *ACPAgent) processACPWireLine(line string) func() {
 	if line == "" {
-		return
+		return nil
 	}
 	msg, kind, err := unmarshalRPCMessage(line)
 	if err != nil {
 		log.Printf("[acp] failed to parse message: %v", err)
-		return
+		return nil
 	}
 	msg.Sequence = a.wireSequence.Add(1)
 	a.mu.Lock()
@@ -103,20 +114,22 @@ func (a *ACPAgent) handleACPWireLine(line string) {
 	a.recordProtocolTrace("inbound", epoch, msg.Sequence, observability.TraceContext{}, []byte(line))
 	if kind == rpcMessageResponse {
 		a.dispatchACPResponse(&msg)
-		return
+		return nil
 	}
 	if kind == rpcMessageRequest {
-		if err := a.dispatchACPServerRequest(msg, line); err != nil {
-			log.Printf("[acp] failed to respond to server request %q: %v", msg.Method, err)
+		replyFn, reqErr := a.prepareACPServerRequest(msg, line)
+		if reqErr != nil {
+			log.Printf("[acp] failed to respond to server request %q: %v", msg.Method, reqErr)
 		}
-		return
+		return replyFn
 	}
-	if a.dispatchACPNotification(msg, line) {
-		return
+	if handled, replyFn := a.dispatchACPNotificationWithReply(msg, line); handled {
+		return replyFn
 	}
 	if a.shouldLogUnhandledMethod(msg.Method, time.Now()) {
 		log.Printf("[acp] unhandled method: %s", msg.Method)
 	}
+	return nil
 }
 
 func (a *ACPAgent) recordProtocolTrace(direction string, epoch uint64, sequence uint64, trace observability.TraceContext, raw []byte) {
@@ -134,26 +147,35 @@ func (a *ACPAgent) dispatchACPResponse(msg *rpcResponse) {
 	a.pending.deliver(msg)
 }
 
-// dispatchACPNotification 处理标准 ACP 通知并转交 Codex 专属分组。
-func (a *ACPAgent) dispatchACPNotification(msg rpcResponse, line string) bool {
+// dispatchACPNotificationWithReply 处理标准 ACP 通知并转交 Codex 专属分组，返回锁外执行的回复回调。
+func (a *ACPAgent) dispatchACPNotificationWithReply(msg rpcResponse, line string) (bool, func()) {
 	switch msg.Method {
 	case "session/update":
 		a.handleSessionUpdateAt(msg.Params, msg.Sequence)
-		return true
+		return true, nil
 	case "session/request_permission":
-		a.handlePermissionRequestAt(line, msg.Sequence)
-		return true
+		return true, a.preparePermissionRequestAt(line, msg.Sequence)
 	default:
-		return a.dispatchCodexNotification(msg, line)
+		return a.dispatchCodexNotificationWithReply(msg, line)
 	}
 }
 
 // dispatchCodexNotification 按职责分组处理 Codex app-server 事件。
 func (a *ACPAgent) dispatchCodexNotification(msg rpcResponse, line string) bool {
-	return a.dispatchCodexMessageNotification(msg) ||
+	handled, replyFn := a.dispatchCodexNotificationWithReply(msg, line)
+	if replyFn != nil {
+		replyFn()
+	}
+	return handled
+}
+
+func (a *ACPAgent) dispatchCodexNotificationWithReply(msg rpcResponse, line string) (bool, func()) {
+	if a.dispatchCodexMessageNotification(msg) ||
 		a.dispatchCodexTurnNotification(msg) ||
-		a.dispatchCodexProgressNotification(msg) ||
-		a.dispatchCodexKnownNotification(msg, line)
+		a.dispatchCodexProgressNotification(msg) {
+		return true, nil
+	}
+	return a.dispatchCodexKnownNotificationWithReply(msg, line)
 }
 
 // dispatchCodexMessageNotification 处理消息增量和 item 生命周期事件。
@@ -208,34 +230,41 @@ func (a *ACPAgent) dispatchCodexProgressNotification(msg rpcResponse) bool {
 
 // dispatchCodexKnownNotification 消费已知状态事件和 Codex 审批请求。
 func (a *ACPAgent) dispatchCodexKnownNotification(msg rpcResponse, line string) bool {
+	handled, replyFn := a.dispatchCodexKnownNotificationWithReply(msg, line)
+	if replyFn != nil {
+		replyFn()
+	}
+	return handled
+}
+
+func (a *ACPAgent) dispatchCodexKnownNotificationWithReply(msg rpcResponse, line string) (bool, func()) {
 	switch msg.Method {
 	case "codex/event/agent_message", "codex/event/task_complete",
 		"codex/event/item_completed", "codex/event/token_count", "thread/tokenUsage/updated",
 		"account/rateLimits/updated", "thread/status/changed", "mcpServer/startupStatus/updated",
 		"remoteControl/status/changed":
-		return true
+		return true, nil
 	case "thread/settings/updated":
 		a.handleCodexThreadSettingsUpdated(msg.Params, msg.Sequence)
-		return true
+		return true, nil
 	case "thread/archived":
 		a.handleCodexThreadArchivedNotification(msg.Params)
-		return true
+		return true, nil
 	case "thread/unarchived":
 		a.handleCodexThreadUnarchivedNotification(msg.Params)
-		return true
+		return true, nil
 	case "serverRequest/resolved":
 		a.handleCodexServerRequestResolved(msg.Params)
-		return true
+		return true, nil
 	case "turn/approval/request", "item/fileChange/requestApproval",
 		"item/commandExecution/requestApproval", "item/permissions/requestApproval":
-		a.handlePermissionRequestAt(line, msg.Sequence)
-		return true
+		return true, a.preparePermissionRequestAt(line, msg.Sequence)
 	default:
-		return false
+		return false, nil
 	}
 }
 
-// finishReadLoop 清理当前 runtime，并唤醒所有仍在等待的调用者。
+// finishReadLoop 清理当前 runtime，关闭旧 transport，并唤醒所有仍在等待的调用者。
 func (a *ACPAgent) finishReadLoop(scanner *bufio.Scanner, epoch uint64, waitErr error) {
 	exitReason := "ACP runtime exited"
 	var cause error
@@ -254,10 +283,12 @@ func (a *ACPAgent) finishReadLoop(scanner *bufio.Scanner, epoch uint64, waitErr 
 		// its response was lost.
 		cause = errACPRuntimeExited
 	}
+	var oldStdin io.Closer
 	a.wireDispatchMu.Lock()
 	a.mu.Lock()
 	currentScanner := a.scanner == scanner && a.wireEpoch == epoch
 	if currentScanner {
+		oldStdin = a.stdin
 		a.started = false
 		a.stdin = nil
 		a.cmd = nil
@@ -266,6 +297,9 @@ func (a *ACPAgent) finishReadLoop(scanner *bufio.Scanner, epoch uint64, waitErr 
 	}
 	a.mu.Unlock()
 	a.wireDispatchMu.Unlock()
+	if oldStdin != nil {
+		_ = oldStdin.Close()
+	}
 	if currentScanner {
 		a.failRuntimeWaitersUncertainWithCause(exitReason, cause)
 	}

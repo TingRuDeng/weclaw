@@ -4,6 +4,9 @@ After=network.target
 
 [Service]
 Type=simple
+# User=weclaw
+# Group=weclaw
+UMask=0077
 Environment=WECLAW_SERVICE_MANAGER=systemd
 ExecStart=/usr/local/bin/weclaw start --foreground
 Restart=on-failure

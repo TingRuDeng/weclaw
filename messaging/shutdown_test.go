@@ -3,6 +3,8 @@ package messaging
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -98,6 +100,7 @@ func TestForceDrainCancelsNonLiveCodexBackend(t *testing.T) {
 }
 
 func TestForceDrainPreservesExternalCodexRecoveryWithoutStoppedTerminal(t *testing.T) {
+	t.Setenv("CODEX_HOME", filepath.Join(t.TempDir(), "codex-home"))
 	h := NewHandler(nil, nil)
 	outbox, _ := attachTestTerminalOutbox(t, h)
 	reply := newReanchorTestReplier()
@@ -296,5 +299,86 @@ func TestForceDrainDetachesInProcessCodexObserverWithoutTerminal(t *testing.T) {
 	outbox.mu.Unlock()
 	if len(entries) != 1 || entries[0].Stream == nil || entries[0].Checkpoint != nil {
 		t.Fatalf("drain did not preserve in-process recovery: %#v", entries)
+	}
+}
+
+func TestForceDrainDoesNotFallbackToTerminalRolloutAfterRuntimeCancel(t *testing.T) {
+	codexHome := filepath.Join(t.TempDir(), "codex-home")
+	t.Setenv("CODEX_HOME", codexHome)
+	rolloutDir := filepath.Join(codexHome, "sessions", "2026", "04", "17")
+	if err := os.MkdirAll(rolloutDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rolloutPath := filepath.Join(rolloutDir, "rollout-2026-04-17T10-00-00-thread-1.jsonl")
+	rolloutBody := `{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn-1","reason":"interrupted"}}` + "\n"
+	if err := os.WriteFile(rolloutPath, []byte(rolloutBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandler(nil, nil)
+	h.SetCodexLocalSessionDir(filepath.Join(codexHome, "sessions"))
+	outbox, _ := attachTestTerminalOutbox(t, h)
+	reply := newReanchorTestReplier()
+	reply.route = platform.DeliveryRoute{
+		Platform: platform.PlatformFeishu, AccountID: "bot", ChatID: "chat",
+	}
+	watchStarted := make(chan struct{})
+	prepared := preparedExternalCodexTask{
+		active: true,
+		state: externalCodexTaskState{CodexThreadState: agent.CodexThreadState{
+			ThreadID: "thread-1", Active: true, ActiveTurnID: "turn-1",
+		}},
+		watch: func(ctx context.Context, onReady func(agent.CodexThreadObserverReady) error, _ func(agent.ProgressEvent)) (string, error) {
+			close(watchStarted)
+			if onReady != nil {
+				if err := onReady(agent.CodexThreadObserverReady{ThreadID: "thread-1", TurnID: "turn-1"}); err != nil {
+					return "", err
+				}
+			}
+			<-ctx.Done()
+			return "", ctx.Err()
+		},
+	}
+	opts := externalCodexTaskOptions{
+		ctx: context.Background(), actorUserID: "user", routeUserID: "route",
+		agentName: "codex", conversationID: "conversation", threadID: "thread-1",
+		workspaceRoot: "/workspace/project", platform: platform.PlatformFeishu,
+		accountID: "bot", reply: reply,
+		progressCfg: config.ProgressConfig{
+			Mode: progressModeStream, InitialDelaySeconds: 0, SendAcceptance: boolPtr(false),
+		},
+	}
+	reservation, err := h.reserveExternalCodexTask(opts, prepared)
+	if err != nil || !h.activateExternalCodexTaskReservation(reservation) {
+		t.Fatalf("activate observer err=%v", err)
+	}
+	select {
+	case <-watchStarted:
+	case <-time.After(time.Second):
+		t.Fatal("external observer did not start")
+	}
+	waitForRolloverCondition(t, func() bool {
+		outbox.mu.Lock()
+		defer outbox.mu.Unlock()
+		return len(outbox.entries) == 1 && outbox.entries[0].Stream != nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := h.Drain(ctx, true); err != nil {
+		t.Fatalf("Drain force: %v", err)
+	}
+	reply.stream.mu.Lock()
+	failedCount := len(reply.stream.failed)
+	reply.stream.mu.Unlock()
+	if failedCount != 0 || reply.stream.completedCount() != 0 {
+		t.Fatalf("force drain fell back to terminal rollout: failed=%d completed=%d", failedCount, reply.stream.completedCount())
+	}
+	outbox.mu.Lock()
+	entriesCount := len(outbox.entries)
+	hasCheckpoint := entriesCount > 0 && outbox.entries[0].Checkpoint != nil
+	outbox.mu.Unlock()
+	if entriesCount != 1 || hasCheckpoint {
+		t.Fatalf("expected active recovery without terminal checkpoint, count=%d hasCheckpoint=%v", entriesCount, hasCheckpoint)
 	}
 }

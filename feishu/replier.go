@@ -155,7 +155,7 @@ func (r *Replier) DeliverTerminal(ctx context.Context, checkpoint platform.Termi
 			return err
 		}
 		if r.taskCards != nil && op.TaskCard != nil {
-			r.taskCards.recordWithSequence(op.CardID, op.TaskCard.cardOptions(op.CardID), op.UpdateSeq)
+			r.taskCards.upsertTerminalWithSequence(op.CardID, op.TaskCard.cardOptions(op.CardID), op.UpdateSeq)
 		}
 		return nil
 	})
@@ -170,7 +170,7 @@ func (r *Replier) DeliverSupersede(ctx context.Context, checkpoint platform.Supe
 			return err
 		}
 		if r.taskCards != nil && op.TaskCard != nil {
-			r.taskCards.recordWithSequence(op.CardID, op.TaskCard.cardOptions(op.CardID), op.UpdateSeq)
+			r.taskCards.upsertTerminalWithSequence(op.CardID, op.TaskCard.cardOptions(op.CardID), op.UpdateSeq)
 		}
 		return nil
 	})

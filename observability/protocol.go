@@ -265,15 +265,22 @@ func protocolSummary(direction string, method string, requestID string) string {
 	return strings.Join(parts, " ")
 }
 
-var sensitiveProtocolKeys = map[string]struct{}{
-	"accesstoken": {}, "refreshtoken": {}, "idtoken": {}, "apikey": {},
-	"authorization": {}, "cookie": {}, "password": {}, "secret": {}, "token": {},
+func isSensitiveProtocolKey(key string) bool {
+	normalized := strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(key))
+	for _, sensitive := range []string{
+		"token", "secret", "password", "passwd", "apikey", "authorization", "cookie", "privatekey",
+	} {
+		if normalized == sensitive || strings.HasSuffix(normalized, sensitive) {
+			return true
+		}
+	}
+	return false
 }
 
 func sanitizeProtocolJSON(raw []byte) string {
 	var value any
 	if err := json.Unmarshal(raw, &value); err != nil {
-		return SanitizeText(string(raw))
+		return truncateProtocolPayload(sanitizeTextUnbounded(string(raw)))
 	}
 	value = redactProtocolValue(value)
 	data, err := json.Marshal(value)
@@ -288,8 +295,7 @@ func redactProtocolValue(value any) any {
 	case map[string]any:
 		result := make(map[string]any, len(typed))
 		for key, child := range typed {
-			normalized := strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(key))
-			if _, sensitive := sensitiveProtocolKeys[normalized]; sensitive || strings.HasSuffix(normalized, "token") {
+			if isSensitiveProtocolKey(key) {
 				result[key] = "[REDACTED]"
 				continue
 			}

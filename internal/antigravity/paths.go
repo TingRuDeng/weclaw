@@ -77,7 +77,7 @@ func TranscriptPath(appDataDir, conversationID string) (string, error) {
 }
 
 func validateConversationID(conversationID string) error {
-	if conversationID == "" || len(conversationID) > 128 {
+	if conversationID == "" || len(conversationID) > 128 || conversationID[0] == '-' {
 		return fmt.Errorf("invalid antigravity conversation id")
 	}
 	for _, char := range conversationID {

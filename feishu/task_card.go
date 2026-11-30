@@ -86,6 +86,49 @@ func (r *taskCardRegistry) recordWithSequence(cardID string, opts cardOptions, s
 	}
 }
 
+func (r *taskCardRegistry) upsertTerminalWithSequence(cardID string, opts cardOptions, sequence int) {
+	if r == nil || strings.TrimSpace(cardID) == "" {
+		return
+	}
+	if sequence < 0 {
+		sequence = 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.purgeLocked()
+	state := r.cards[cardID]
+	if state == nil {
+		r.cards[cardID] = &taskCardState{
+			taskCardID:         cardID,
+			title:              opts.Title,
+			status:             normalizeCardStatus(opts.Status),
+			content:            opts.Content,
+			summary:            opts.Summary,
+			approvals:          append([]string(nil), opts.Approvals...),
+			sequence:           sequence,
+			inlineActiveStatus: opts.InlineActiveStatus,
+			updatedAt:          r.nowOrDefault(),
+		}
+		return
+	}
+	if strings.TrimSpace(opts.Title) != "" {
+		state.title = opts.Title
+	}
+	if strings.TrimSpace(opts.Status) != "" {
+		state.status = normalizeCardStatus(opts.Status)
+	}
+	state.content = opts.Content
+	state.summary = opts.Summary
+	state.approvals = append([]string(nil), opts.Approvals...)
+	state.inlineActiveStatus = opts.InlineActiveStatus
+	state.waitingApprovals = nil
+	state.recoveryChanged = nil
+	if sequence > state.sequence {
+		state.sequence = sequence
+	}
+	state.updatedAt = r.nowOrDefault()
+}
+
 func (r *taskCardRegistry) updateContent(cardID string, content string) {
 	r.update(cardID, "", content)
 }
@@ -301,6 +344,9 @@ func (s *taskCardState) cardOptions() cardOptions {
 func (r *taskCardRegistry) purgeLocked() {
 	now := r.nowOrDefault()
 	for cardID, state := range r.cards {
+		if state.status == cardStatusThinking || state.status == cardStatusStreaming {
+			continue
+		}
 		if now.Sub(state.updatedAt) > taskCardRecordTTL {
 			delete(r.cards, cardID)
 		}

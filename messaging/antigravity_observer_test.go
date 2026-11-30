@@ -300,3 +300,134 @@ func TestAntigravityObserverAttributesConsecutiveTurns(t *testing.T) {
 		t.Fatalf("consecutive turns must use distinct delivery keys: %+v", results)
 	}
 }
+
+func TestAntigravityObserverPostRotationOffsetZeroAndTailReadAndCancelledTurn(t *testing.T) {
+	t.Run("post-rotation offset 0 turn is delivered", func(t *testing.T) {
+		route := "feishu:bot:tenant:dm:chat:user"
+		msg := antigravityTestMessage(route)
+		reply := newAntigravityFakeReplier(platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: msg.AccountID, ChatID: msg.ChatID})
+		client := &antigravityFakeClient{}
+		calls := 0
+		client.observeFn = func(conversationID, fileID string, offset int64) (antigravity.ObserveResult, error) {
+			calls++
+			if calls == 1 {
+				return antigravity.ObserveResult{
+					Conversation:  antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+					Discontinuous: true,
+					Events: []antigravity.Event{
+						{Kind: antigravity.EventTurnInput, Text: "q2", Offset: 0},
+						{Kind: antigravity.EventReply, Text: "a2", Offset: 1},
+					},
+					NextFileID: "f2", NextOffset: 10,
+				}, nil
+			}
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+				NextFileID:   "f2", NextOffset: 10,
+			}, nil
+		}
+		h := newAntigravityTestHandler(client)
+		defer h.StopAntigravityObservers()
+		observer := h.installAntigravityBinding(msg, route, reply, antigravity.Conversation{ID: "conv-a", Title: "Alpha"}, antigravity.Baseline{FileID: "f1", Offset: 0})
+		observer.deliverTurnWithFile("a1", "f1", 0)
+		waitForAntigravity(t, func() bool { return len(reply.snapshotResults()) == 2 })
+		results := reply.snapshotResults()
+		if results[0].text != "a1" || results[1].text != "a2" {
+			t.Fatalf("results=%+v, want both a1 and post-rotation a2", results)
+		}
+	})
+
+	t.Run("idle tail read preserves turn 1 and turn 2", func(t *testing.T) {
+		route := "feishu:bot:tenant:dm:chat:user"
+		msg := antigravityTestMessage(route)
+		reply := newAntigravityFakeReplier(platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: msg.AccountID, ChatID: msg.ChatID})
+		client := &antigravityFakeClient{}
+		calls := 0
+		client.observeFn = func(conversationID, fileID string, offset int64) (antigravity.ObserveResult, error) {
+			calls++
+			switch calls {
+			case 1:
+				return antigravity.ObserveResult{
+					Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+					Events: []antigravity.Event{
+						{Kind: antigravity.EventTurnInput, Text: "q1", Offset: 0},
+						{Kind: antigravity.EventProgress, Text: "p1", Offset: 1},
+					},
+					NextFileID: "f1", NextOffset: 10,
+				}, nil
+			case 2:
+				// Tail read sees Turn 1 reply AND Turn 2 starting immediately.
+				return antigravity.ObserveResult{
+					Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+					Events: []antigravity.Event{
+						{Kind: antigravity.EventReply, Text: "a1", Offset: 10},
+						{Kind: antigravity.EventTurnInput, Text: "q2", Offset: 20},
+						{Kind: antigravity.EventReply, Text: "a2", Offset: 21},
+					},
+					NextFileID: "f1", NextOffset: 30,
+				}, nil
+			default:
+				return antigravity.ObserveResult{
+					Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+					NextFileID:   "f1", NextOffset: 30,
+				}, nil
+			}
+		}
+		h := newAntigravityTestHandler(client)
+		defer h.StopAntigravityObservers()
+		h.installAntigravityBinding(msg, route, reply, antigravity.Conversation{ID: "conv-a", Title: "Alpha"}, antigravity.Baseline{})
+		waitForAntigravity(t, func() bool { return len(reply.snapshotResults()) == 2 })
+		results := reply.snapshotResults()
+		if results[0].text != "a1" || results[1].text != "a2" {
+			t.Fatalf("results=%+v, want both a1 and a2", results)
+		}
+	})
+
+	t.Run("cancelled turn followed by new turn suppresses cancelled reply and closes open stream", func(t *testing.T) {
+		route := "feishu:bot:tenant:dm:chat:user"
+		msg := antigravityTestMessage(route)
+		reply := newAntigravityFakeReplier(platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: msg.AccountID, ChatID: msg.ChatID})
+		client := &antigravityFakeClient{}
+		calls := 0
+		client.observeFn = func(conversationID, fileID string, offset int64) (antigravity.ObserveResult, error) {
+			calls++
+			switch calls {
+			case 1:
+				return antigravity.ObserveResult{
+					Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_CANCELLING"},
+					Events: []antigravity.Event{
+						{Kind: antigravity.EventTurnInput, Text: "q1", Offset: 0},
+						{Kind: antigravity.EventReply, Text: "cancelled partial", Offset: 5},
+					},
+					NextFileID: "f1", NextOffset: 10,
+				}, nil
+			case 2:
+				return antigravity.ObserveResult{
+					Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+					Events: []antigravity.Event{
+						{Kind: antigravity.EventTurnInput, Text: "q2", Offset: 10},
+						{Kind: antigravity.EventReply, Text: "a2", Offset: 15},
+					},
+					NextFileID: "f1", NextOffset: 20,
+				}, nil
+			default:
+				return antigravity.ObserveResult{
+					Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+					NextFileID:   "f1", NextOffset: 20,
+				}, nil
+			}
+		}
+		h := newAntigravityTestHandler(client)
+		defer h.StopAntigravityObservers()
+		h.installAntigravityBinding(msg, route, reply, antigravity.Conversation{ID: "conv-a", Title: "Alpha"}, antigravity.Baseline{})
+		waitForAntigravity(t, func() bool { return len(reply.snapshotResults()) == 1 })
+		results := reply.snapshotResults()
+		if results[0].text != "a2" {
+			t.Fatalf("results=%+v, want only a2 (cancelled partial must not deliver)", results)
+		}
+		_, _, failed, _, _ := reply.stream.snapshot()
+		if !strings.Contains(failed, "上一轮结果未确认") {
+			t.Fatalf("expected open stream from cancelled turn to close via Fail, got failed=%q", failed)
+		}
+	})
+}

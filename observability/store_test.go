@@ -298,6 +298,24 @@ func TestProtocolPayloadOptInRedactsCredentials(t *testing.T) {
 	}
 }
 
+func TestStoreRecordDirectlySanitizesPayload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state", "trace.jsonl")
+	store, err := NewStore(StoreOptions{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Record(Event{
+		Stage:   "test.payload",
+		Payload: `{"app_secret":"direct-secret","dsn":"postgres://u:direct-pw@host/db"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw := string(mustReadFile(t, path))
+	if strings.Contains(raw, "direct-secret") || strings.Contains(raw, "direct-pw") {
+		t.Fatalf("Store.Record leaked Payload credentials: %s", raw)
+	}
+}
+
 func mustReadFile(t *testing.T, path string) []byte {
 	t.Helper()
 	data, err := os.ReadFile(path)

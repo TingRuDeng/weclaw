@@ -11,6 +11,7 @@ import (
 
 	"github.com/fastclaw-ai/weclaw/platform"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 )
 
 type fakeWSRunner struct {
@@ -302,5 +303,107 @@ func TestAdapterRunRevalidatesCredentialsBeforeReconnect(t *testing.T) {
 	}
 	if validations != 3 || attempts != 2 {
 		t.Fatalf("validations=%d attempts=%d, want 3 validations and 2 websocket attempts", validations, attempts)
+	}
+}
+
+type closeTrackingWSRunner struct {
+	startFn func(context.Context) error
+	closed  int
+	onClose func()
+}
+
+func (c *closeTrackingWSRunner) Start(ctx context.Context) error {
+	return c.startFn(ctx)
+}
+
+func (c *closeTrackingWSRunner) Close() {
+	c.closed++
+	if c.onClose != nil {
+		c.onClose()
+	}
+}
+
+func TestAdapterRunClosesWSRunnerOnErrorAndResetsBackoffAfterStableUptime(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	currentNow := time.Unix(1000, 0)
+	adapter := NewAdapter(Credentials{AppID: "cli_a", AppSecret: "secret"})
+	adapter.now = func() time.Time { return currentNow }
+	adapter.validate = func(context.Context, Credentials) error { return nil }
+	var delays []time.Duration
+	adapter.reconnectWait = func(_ context.Context, d time.Duration) error {
+		delays = append(delays, d)
+		return nil
+	}
+
+	var runners []*closeTrackingWSRunner
+	attempt := 0
+	thirdStarted := make(chan struct{})
+	adapter.wsFactory = func(*dispatcher.EventDispatcher) wsRunner {
+		attempt++
+		switch attempt {
+		case 1:
+			r := &closeTrackingWSRunner{startFn: func(context.Context) error {
+				currentNow = currentNow.Add(2 * time.Second)
+				return errors.New("short disconnect")
+			}}
+			runners = append(runners, r)
+			return r
+		case 2:
+			r := &closeTrackingWSRunner{startFn: func(context.Context) error {
+				currentNow = currentNow.Add(feishuReconnectStableWindow + time.Second)
+				return errors.New("stable disconnect")
+			}}
+			runners = append(runners, r)
+			return r
+		default:
+			r := &closeTrackingWSRunner{startFn: func(runCtx context.Context) error {
+				close(thirdStarted)
+				<-runCtx.Done()
+				return nil
+			}}
+			runners = append(runners, r)
+			return r
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- adapter.Run(ctx, func(context.Context, platform.IncomingMessage, platform.Replier) {})
+	}()
+	select {
+	case <-thirdStarted:
+	case <-time.After(time.Second):
+		t.Fatal("third websocket runner did not start")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run error=%v", err)
+	}
+	if len(runners) < 3 || runners[0].closed != 1 || runners[1].closed != 1 {
+		t.Fatalf("expected Close() called on failed runners, got=%+v", runners)
+	}
+	if len(delays) != 2 || delays[0] != 2*feishuReconnectInitialDelay || delays[1] != feishuReconnectInitialDelay {
+		t.Fatalf("delays=%v, want [2s 1s] (double after short run, reset after stable uptime)", delays)
+	}
+}
+
+func TestFeishuWSClientExitsOnFatalClientError(t *testing.T) {
+	wrapper := newFeishuWSClient(Credentials{AppID: "cli_a", AppSecret: "secret"}, dispatcher.NewEventDispatcher("", ""))
+	wrapper.fatalCh <- larkws.NewClientError(99991663, "invalid app secret")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err := func() error {
+		select {
+		case fatalErr := <-wrapper.fatalCh:
+			wrapper.Close()
+			return fatalErr
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}()
+	var clientErr *larkws.ClientError
+	if !errors.As(err, &clientErr) {
+		t.Fatalf("expected *larkws.ClientError, got %v", err)
 	}
 }

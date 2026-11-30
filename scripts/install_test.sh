@@ -181,7 +181,7 @@ run_installer() {
       GITHUB_TOKEN="${GITHUB_TOKEN:-}" GH_TOKEN="${GH_TOKEN:-}" \
       WECLAW_INSTALL_INTERACTIVE="${WECLAW_INSTALL_INTERACTIVE:-0}" \
       WECLAW_SKIP_DEPENDENCY_SETUP="${WECLAW_SKIP_DEPENDENCY_SETUP:-0}" \
-      sh "$ROOT_DIR/install.sh" >"$output_file" 2>&1
+      sh "$ROOT_DIR/install.sh" </dev/null >"$output_file" 2>&1
   fi
   status=$?
   set -e
@@ -197,7 +197,7 @@ run_installer_without_install_dir() {
     GITHUB_TOKEN="${GITHUB_TOKEN:-}" GH_TOKEN="${GH_TOKEN:-}" \
     WECLAW_INSTALL_INTERACTIVE="${WECLAW_INSTALL_INTERACTIVE:-0}" \
     WECLAW_SKIP_DEPENDENCY_SETUP="${WECLAW_SKIP_DEPENDENCY_SETUP:-0}" \
-    sh "$ROOT_DIR/install.sh" >"$output_file" 2>&1
+    sh "$ROOT_DIR/install.sh" </dev/null >"$output_file" 2>&1
   status=$?
   set -e
   output=$(cat "$output_file")
@@ -455,6 +455,21 @@ test_release_gate_runs_install_tests() {
   printf '通过：发布门禁运行安装脚本测试\n'
 }
 
+test_installed_binary_has_0755_permissions_and_curl_timeouts() {
+  setup_case
+  WECLAW_INSTALL_INTERACTIVE=0 WECLAW_SKIP_CLAUDE_ACP=1 run_installer
+  [ "$status" -eq 0 ] || fail "安装权限检查失败：$output"
+  perms=$(ls -l "$INSTALL_DIR/weclaw" | awk '{print substr($1, 1, 10)}')
+  case "$perms" in
+    -rwxr-xr-x*) ;;
+    *) fail "安装后二进制权限应为 0755，实际为 $perms" ;;
+  esac
+  assert_file_contains "$CURL_ARGS_FILE" "<--connect-timeout>"
+  assert_file_contains "$CURL_ARGS_FILE" "<--max-time>"
+  assert_file_not_contains "$CALLS_FILE" "weclaw doctor --fix"
+  finish_case "安装二进制权限为 0755 且 curl 配置超时"
+}
+
 test_noninteractive_install_runs_read_only_doctor
 test_interactive_install_enters_dependency_wizard
 test_existing_claude_is_not_modified_without_selection
@@ -477,4 +492,5 @@ test_checksum_mismatch_keeps_existing_binary
 test_checksum_missing_entry_keeps_existing_binary
 test_github_token_is_not_exposed_in_curl_argv
 test_release_gate_runs_install_tests
+test_installed_binary_has_0755_permissions_and_curl_timeouts
 printf '安装脚本测试全部通过：%s 个用例\n' "$PASS_COUNT"

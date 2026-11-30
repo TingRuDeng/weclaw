@@ -101,18 +101,12 @@ func (r *codexRuntimeOwnerRegistry) reconcileSharedHostObservedTurn(req CodexRun
 			return binding, ErrCodexWriterBusy
 		}
 	}
-	if state.Active && binding.State.Active {
-		activeTurnID := strings.TrimSpace(binding.State.ActiveTurnID)
-		if activeTurnID == "" || activeTurnID != turnID {
-			err := r.markConflictLocked(threadID, "共享 Host 观察到的 active turn 与当前任务不一致")
-			return r.threads[threadID], err
-		}
-	}
+	// 单一官方 shared daemon 上没有本地 writer lease 时，其他前端发起的新 turn 或终态切替
+	// 属于正常多端协同推进，不应把 thread 永久打成 conflict。
 	if !state.Active && binding.State.Active {
 		activeTurnID := strings.TrimSpace(binding.State.ActiveTurnID)
 		if activeTurnID == "" || activeTurnID != turnID {
-			err := r.markConflictLocked(threadID, "共享 Host 观察到的 terminal turn 与当前任务不一致")
-			return r.threads[threadID], err
+			return binding, ErrCodexControlChanged
 		}
 	}
 	if !state.Active && !binding.State.Active {

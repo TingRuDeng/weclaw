@@ -13,6 +13,12 @@ func (a *ACPAgent) handlePermissionRequest(raw string) {
 }
 
 func (a *ACPAgent) handlePermissionRequestAt(raw string, sequence uint64) {
+	if replyFn := a.preparePermissionRequestAt(raw, sequence); replyFn != nil {
+		replyFn()
+	}
+}
+
+func (a *ACPAgent) preparePermissionRequestAt(raw string, sequence uint64) func() {
 	var req struct {
 		ID     json.RawMessage         `json:"id"`
 		Method string                  `json:"method"`
@@ -20,7 +26,7 @@ func (a *ACPAgent) handlePermissionRequestAt(raw string, sequence uint64) {
 	}
 	if err := json.Unmarshal([]byte(raw), &req); err != nil {
 		log.Printf("[acp] failed to parse permission request: %v", err)
-		return
+		return nil
 	}
 
 	responseFormat := permissionResponseFormatForMethod(req.Method)
@@ -54,15 +60,18 @@ func (a *ACPAgent) handlePermissionRequestAt(raw string, sequence uint64) {
 		return err
 	}
 	if a.dispatchToTurnCh(routeID, event) {
-		return
+		return nil
 	}
 	if a.protocol == protocolCodexAppServer {
 		a.rememberPendingCodexInteraction(routeID, event)
-		return
+		return nil
 	}
 	optionID := selectPermissionOption(req.Params, defaultDenyDecision(approval.Request.Options))
-	if err := a.respondPermissionRequest(req.ID, optionID, responseFormat, req.Params.Permissions); err != nil {
-		log.Printf("[acp] failed to deny unroutable permission request: %v", err)
+	permissions := req.Params.Permissions
+	return func() {
+		if err := a.respondPermissionRequest(req.ID, optionID, responseFormat, permissions); err != nil {
+			log.Printf("[acp] failed to deny unroutable permission request: %v", err)
+		}
 	}
 }
 

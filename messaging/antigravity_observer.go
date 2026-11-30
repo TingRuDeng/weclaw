@@ -12,6 +12,11 @@ import (
 	"github.com/fastclaw-ai/weclaw/platform"
 )
 
+type antigravityTurnKey struct {
+	fileID string
+	offset int64
+}
+
 type antigravityObserver struct {
 	h                  *Handler
 	key                string
@@ -28,9 +33,10 @@ type antigravityObserver struct {
 	cancelFn           context.CancelFunc
 	done               chan struct{}
 
+	deliveryMu  sync.RWMutex
 	mu          sync.Mutex
 	stream      platform.Stream
-	delivered   map[int64]bool
+	delivered   map[antigravityTurnKey]bool
 	deliveredMu sync.Mutex
 }
 
@@ -48,7 +54,7 @@ func newAntigravityObserver(
 		h: h, key: key, generation: generation, accountID: accountID, routeUserID: routeUserID,
 		authorizedIdentity: authorizedIdentity, deliveryRoute: deliveryRoute, fallbackReply: fallbackReply,
 		conversationID: conversationID, projectName: projectName, title: title,
-		ctx: ctx, cancelFn: cancel, done: make(chan struct{}), delivered: make(map[int64]bool),
+		ctx: ctx, cancelFn: cancel, done: make(chan struct{}), delivered: make(map[antigravityTurnKey]bool),
 	}
 }
 
@@ -78,6 +84,12 @@ func (o *antigravityObserver) active() bool {
 	return binding != nil && binding.generation == o.generation && binding.observer == o
 }
 
+func (o *antigravityObserver) hasOpenStream() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.stream != nil
+}
+
 func (o *antigravityObserver) run(fileID string, offset int64) {
 	defer close(o.done)
 	defer o.detachStream()
@@ -86,11 +98,73 @@ func (o *antigravityObserver) run(fileID string, offset int64) {
 		return
 	}
 	cursorFileID, cursorOffset := fileID, offset
-	turnStart := offset
+	turnFileID, turnStart := fileID, offset
 	var progress []string
 	replyText := ""
 	activity := false
 	cancelling := false
+	applyEvents := func(events []antigravity.Event, eventFileID string) {
+		for _, event := range events {
+			switch event.Kind {
+			case antigravity.EventTurnInput:
+				if activity {
+					if strings.TrimSpace(replyText) != "" && !cancelling && (turnFileID != eventFileID || turnStart != event.Offset) {
+						o.deliverTurnWithFile(replyText, turnFileID, turnStart)
+					} else if turnFileID != eventFileID || turnStart != event.Offset {
+						o.finishUnconfirmed("桌面端开始了新一轮，上一轮结果未确认。")
+					}
+				} else if o.hasOpenStream() {
+					o.finishUnconfirmed("桌面端开始了新一轮，上一轮结果未确认。")
+				}
+				turnFileID = eventFileID
+				turnStart = event.Offset
+				progress = nil
+				replyText = ""
+				activity = false
+				cancelling = false
+			case antigravity.EventProgress:
+				if !activity && turnFileID == "" {
+					turnFileID = eventFileID
+				}
+				activity = true
+				progress = appendAntigravityProgress(progress, event.Text)
+			case antigravity.EventFocus:
+				if !activity && turnFileID == "" {
+					turnFileID = eventFileID
+				}
+				activity = true
+				if strings.TrimSpace(event.Focus) != "" {
+					progress = appendAntigravityProgress(progress, "聚焦："+event.Focus)
+				}
+			case antigravity.EventTool:
+				if !activity && turnFileID == "" {
+					turnFileID = eventFileID
+				}
+				activity = true
+				if strings.TrimSpace(event.Tool) != "" {
+					progress = appendAntigravityProgress(progress, "工具："+event.Tool)
+				}
+			case antigravity.EventAwaitDesktop:
+				if !activity && turnFileID == "" {
+					turnFileID = eventFileID
+				}
+				activity = true
+				progress = appendAntigravityProgress(progress, "等待桌面端回答，请回到 Antigravity 或官方 Remote Control 处理。")
+			case antigravity.EventError:
+				if !activity && turnFileID == "" {
+					turnFileID = eventFileID
+				}
+				activity = true
+				progress = appendAntigravityProgress(progress, "错误："+event.Text)
+			case antigravity.EventReply:
+				if !activity && turnFileID == "" {
+					turnFileID = eventFileID
+				}
+				activity = true
+				replyText = event.Text
+			}
+		}
+	}
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -115,53 +189,18 @@ func (o *antigravityObserver) run(fileID string, offset int64) {
 		if result.Discontinuous {
 			o.finishUnconfirmed("会话日志已重置，本轮结果未确认。")
 			cursorFileID, cursorOffset = result.NextFileID, result.NextOffset
-			turnStart = cursorOffset
+			turnFileID, turnStart = result.NextFileID, 0
 			progress = nil
 			replyText = ""
 			activity = false
 			cancelling = false
-			timer.Reset(antigravityObserveIdle)
-			continue
-		}
-		for _, event := range result.Events {
-			switch event.Kind {
-			case antigravity.EventTurnInput:
-				if activity && replyText != "" && turnStart != event.Offset {
-					o.deliverTurn(replyText, turnStart)
-					progress = nil
-					replyText = ""
-					activity = false
-					cancelling = false
-				}
-				turnStart = event.Offset
-				progress = nil
-				replyText = ""
-				activity = false
-				cancelling = false
-			case antigravity.EventProgress:
-				activity = true
-				progress = appendAntigravityProgress(progress, event.Text)
-			case antigravity.EventFocus:
-				activity = true
-				if strings.TrimSpace(event.Focus) != "" {
-					progress = appendAntigravityProgress(progress, "聚焦："+event.Focus)
-				}
-			case antigravity.EventTool:
-				activity = true
-				if strings.TrimSpace(event.Tool) != "" {
-					progress = appendAntigravityProgress(progress, "工具："+event.Tool)
-				}
-			case antigravity.EventAwaitDesktop:
-				activity = true
-				progress = appendAntigravityProgress(progress, "等待桌面端回答，请回到 Antigravity 或官方 Remote Control 处理。")
-			case antigravity.EventError:
-				activity = true
-				progress = appendAntigravityProgress(progress, "错误："+event.Text)
-			case antigravity.EventReply:
-				activity = true
-				replyText = event.Text
+			if len(result.Events) == 0 {
+				turnStart = cursorOffset
+				timer.Reset(antigravityObserveIdle)
+				continue
 			}
 		}
+		applyEvents(result.Events, result.NextFileID)
 		if len(result.Events) > 0 && activity {
 			o.updateStream(antigravityProgressText(progress))
 		}
@@ -180,22 +219,48 @@ func (o *antigravityObserver) run(fileID string, offset int64) {
 				extra, extraErr := client.Observe(callCtx, o.conversationID, cursorFileID, cursorOffset)
 				tailCancel()
 				if extraErr == nil {
-					for _, event := range extra.Events {
-						if event.Kind == antigravity.EventReply {
-							replyText = event.Text
+					if extra.Discontinuous {
+						o.finishUnconfirmed("会话日志已重置，本轮结果未确认。")
+						cursorFileID, cursorOffset = extra.NextFileID, extra.NextOffset
+						turnFileID, turnStart = extra.NextFileID, 0
+						progress = nil
+						replyText = ""
+						activity = false
+						cancelling = false
+						if len(extra.Events) > 0 {
+							applyEvents(extra.Events, extra.NextFileID)
 						}
+					} else {
+						applyEvents(extra.Events, extra.NextFileID)
+						cursorFileID, cursorOffset = extra.NextFileID, extra.NextOffset
 					}
-					cursorFileID, cursorOffset = extra.NextFileID, extra.NextOffset
+					extraState := strings.TrimSpace(extra.Conversation.RunState)
+					if extraState == "RUN_STATE_CANCELLING" {
+						cancelling = true
+						o.updateStream("桌面端正在取消本轮…")
+						timer.Reset(antigravityObserveRunning)
+						continue
+					}
+					if extraState == "RUN_STATE_RUNNING" {
+						if activity {
+							o.updateStream(antigravityProgressText(progress))
+						}
+						timer.Reset(antigravityObserveRunning)
+						continue
+					}
 				}
-				if strings.TrimSpace(replyText) != "" && !cancelling {
-					o.deliverTurn(replyText, turnStart)
-				} else {
-					o.finishUnconfirmed("会话已空闲，本轮结果未确认。")
+				if activity {
+					if strings.TrimSpace(replyText) != "" && !cancelling {
+						o.deliverTurnWithFile(replyText, turnFileID, turnStart)
+					} else {
+						o.finishUnconfirmed("会话已空闲，本轮结果未确认。")
+					}
+					progress = nil
+					replyText = ""
+					activity = false
+					cancelling = false
 				}
-				progress = nil
-				replyText = ""
-				activity = false
-				cancelling = false
+				turnFileID = cursorFileID
 				turnStart = cursorOffset
 			}
 			timer.Reset(antigravityObserveIdle)
@@ -211,8 +276,8 @@ func (o *antigravityObserver) updateStream(content string) {
 	if strings.TrimSpace(content) == "" {
 		return
 	}
-	o.h.antigravityDeliveryMu.RLock()
-	defer o.h.antigravityDeliveryMu.RUnlock()
+	o.deliveryMu.RLock()
+	defer o.deliveryMu.RUnlock()
 	if o.ctx.Err() != nil {
 		return
 	}
@@ -262,19 +327,24 @@ func (o *antigravityObserver) updateStream(content string) {
 }
 
 func (o *antigravityObserver) deliverTurn(text string, turnStart int64) {
+	o.deliverTurnWithFile(text, "", turnStart)
+}
+
+func (o *antigravityObserver) deliverTurnWithFile(text string, turnFileID string, turnStart int64) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return
 	}
+	turnKey := antigravityTurnKey{fileID: turnFileID, offset: turnStart}
 	o.deliveredMu.Lock()
-	if o.delivered[turnStart] {
+	if o.delivered[turnKey] {
 		o.deliveredMu.Unlock()
 		return
 	}
-	o.delivered[turnStart] = true
+	o.delivered[turnKey] = true
 	o.deliveredMu.Unlock()
-	o.h.antigravityDeliveryMu.RLock()
-	defer o.h.antigravityDeliveryMu.RUnlock()
+	o.deliveryMu.RLock()
+	defer o.deliveryMu.RUnlock()
 	if o.ctx.Err() != nil {
 		return
 	}
@@ -303,6 +373,9 @@ func (o *antigravityObserver) deliverTurn(text string, turnStart int64) {
 	}
 	title := antigravityProgressTitle(o.projectName, o.title)
 	deliveryKey := fmt.Sprintf("antigravity:%s:%s:%s:%d", o.accountID, o.routeUserID, o.conversationID, turnStart)
+	if strings.TrimSpace(turnFileID) != "" {
+		deliveryKey = fmt.Sprintf("%s:%s", deliveryKey, strings.TrimSpace(turnFileID))
+	}
 	if idempotent, supported := optionalIdempotentResultReplier(reply); supported {
 		ctx, cancel := o.writeContext(10 * time.Second)
 		defer cancel()
@@ -322,8 +395,8 @@ func (o *antigravityObserver) deliverTurn(text string, turnStart int64) {
 }
 
 func (o *antigravityObserver) finishUnconfirmed(notice string) {
-	o.h.antigravityDeliveryMu.RLock()
-	defer o.h.antigravityDeliveryMu.RUnlock()
+	o.deliveryMu.RLock()
+	defer o.deliveryMu.RUnlock()
 	if o.ctx.Err() != nil {
 		return
 	}

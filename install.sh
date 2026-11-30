@@ -62,14 +62,14 @@ release_download() {
   download_url=$2
   download_output=$3
   if [ "$download_source" = "github" ] && [ -n "$TOKEN" ]; then
-    if http_code=$(curl -sSL --proto '=https' --tlsv1.2 --netrc-file "$TOKEN_FILE" -H "User-Agent: weclaw-installer" -o "$download_output" -w '%{http_code}' "$download_url"); then
+    if http_code=$(curl -sSL --connect-timeout 15 --max-time 300 --proto '=https' --tlsv1.2 --netrc-file "$TOKEN_FILE" -H "User-Agent: weclaw-installer" -o "$download_output" -w '%{http_code}' "$download_url"); then
       :
     else
       classify_curl_failure "$?" "$download_source"
       return "$CURL_FAILURE_STATUS"
     fi
   else
-    if http_code=$(curl -sSL --proto '=https' --tlsv1.2 -H "User-Agent: weclaw-installer" -o "$download_output" -w '%{http_code}' "$download_url"); then
+    if http_code=$(curl -sSL --connect-timeout 15 --max-time 300 --proto '=https' --tlsv1.2 -H "User-Agent: weclaw-installer" -o "$download_output" -w '%{http_code}' "$download_url"); then
       :
     else
       classify_curl_failure "$?" "$download_source"
@@ -98,14 +98,14 @@ release_download() {
 
 github_latest_version() {
   if [ -n "$TOKEN" ]; then
-    if latest_result=$(curl -sSLI --proto '=https' --tlsv1.2 --netrc-file "$TOKEN_FILE" -o /dev/null -w '%{http_code}\n%{url_effective}' -H "User-Agent: weclaw-installer" "https://github.com/${GITHUB_REPO}/releases/latest"); then
+    if latest_result=$(curl -sSLI --connect-timeout 15 --max-time 300 --proto '=https' --tlsv1.2 --netrc-file "$TOKEN_FILE" -o /dev/null -w '%{http_code}\n%{url_effective}' -H "User-Agent: weclaw-installer" "https://github.com/${GITHUB_REPO}/releases/latest"); then
       :
     else
       classify_curl_failure "$?" "GitHub latest"
       return "$CURL_FAILURE_STATUS"
     fi
   else
-    if latest_result=$(curl -sSLI --proto '=https' --tlsv1.2 -o /dev/null -w '%{http_code}\n%{url_effective}' -H "User-Agent: weclaw-installer" "https://github.com/${GITHUB_REPO}/releases/latest"); then
+    if latest_result=$(curl -sSLI --connect-timeout 15 --max-time 300 --proto '=https' --tlsv1.2 -o /dev/null -w '%{http_code}\n%{url_effective}' -H "User-Agent: weclaw-installer" "https://github.com/${GITHUB_REPO}/releases/latest"); then
       :
     else
       classify_curl_failure "$?" "GitHub latest"
@@ -302,13 +302,19 @@ run_dependency_setup() {
       ;;
   esac
 
-  if [ "${WECLAW_INSTALL_INTERACTIVE:-0}" = "1" ] || [ -t 0 ]; then
+  if [ "${WECLAW_INSTALL_INTERACTIVE:-}" = "1" ]; then
     "$installed_weclaw" doctor --fix
     return
   fi
-  if [ -t 1 ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
-    "$installed_weclaw" doctor --fix </dev/tty >/dev/tty 2>&1
-    return
+  if [ "${WECLAW_INSTALL_INTERACTIVE:-}" != "0" ]; then
+    if [ -t 0 ]; then
+      "$installed_weclaw" doctor --fix
+      return
+    fi
+    if [ -t 1 ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
+      "$installed_weclaw" doctor --fix </dev/tty >/dev/tty 2>&1
+      return
+    fi
   fi
 
   echo "未检测到交互终端，未自动安装任何依赖。"
@@ -358,8 +364,18 @@ fi
 TMP=$(mktemp)
 ARCHIVE_TMP=$(mktemp)
 CHECKSUM_TMP=$(mktemp)
+STAGE_TMP=""
+USE_SUDO=0
 cleanup_downloads() {
   rm -f "$TMP" "$ARCHIVE_TMP" "$CHECKSUM_TMP" "$TOKEN_FILE"
+  if [ -n "${STAGE_TMP:-}" ]; then
+    if [ "${USE_SUDO:-0}" = "1" ]; then
+      sudo rm -f "$STAGE_TMP" 2>/dev/null || true
+    else
+      rm -f "$STAGE_TMP" 2>/dev/null || true
+    fi
+    STAGE_TMP=""
+  fi
 }
 trap cleanup_downloads 0
 trap 'exit 1' 1 2 15
@@ -376,23 +392,33 @@ else
   fi
 fi
 
-# Install
-chmod +x "$TMP"
+# Install atomically within the target directory with 0755 permissions.
 if [ -d "$INSTALL_DIR" ] && [ -w "$INSTALL_DIR" ]; then
-  mv "$TMP" "${INSTALL_DIR}/${BINARY}"
+  STAGE_TMP=$(mktemp "${INSTALL_DIR}/.${BINARY}.tmp.XXXXXX")
+  cp "$TMP" "$STAGE_TMP"
+  chmod 755 "$STAGE_TMP"
+  if [ "$OS" = "darwin" ]; then
+    xattr -d com.apple.quarantine "$STAGE_TMP" 2>/dev/null || true
+    xattr -d com.apple.provenance "$STAGE_TMP" 2>/dev/null || true
+  fi
+  mv -f "$STAGE_TMP" "${INSTALL_DIR}/${BINARY}"
+  STAGE_TMP=""
 else
   echo "Installing to ${INSTALL_DIR} (requires sudo)..."
+  USE_SUDO=1
   sudo mkdir -p "$INSTALL_DIR"
-  sudo mv "$TMP" "${INSTALL_DIR}/${BINARY}"
+  STAGE_TMP="${INSTALL_DIR}/.${BINARY}.tmp.$$"
+  sudo cp "$TMP" "$STAGE_TMP"
+  sudo chmod 755 "$STAGE_TMP"
+  if [ "$OS" = "darwin" ]; then
+    sudo xattr -d com.apple.quarantine "$STAGE_TMP" 2>/dev/null || true
+    sudo xattr -d com.apple.provenance "$STAGE_TMP" 2>/dev/null || true
+  fi
+  sudo mv -f "$STAGE_TMP" "${INSTALL_DIR}/${BINARY}"
+  STAGE_TMP=""
 fi
 cleanup_downloads
 trap - 0 1 2 15
-
-# Clear macOS quarantine attributes
-if [ "$OS" = "darwin" ]; then
-  xattr -d com.apple.quarantine "${INSTALL_DIR}/${BINARY}" 2>/dev/null || true
-  xattr -d com.apple.provenance "${INSTALL_DIR}/${BINARY}" 2>/dev/null || true
-fi
 
 INSTALLED_WECLAW=$(absolute_file_path "${INSTALL_DIR}/${BINARY}")
 

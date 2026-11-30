@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -688,5 +690,111 @@ func (s *fakeCodexHost) serve(conn *websocket.Conn) {
 			}
 		}
 		_ = conn.WriteJSON(map[string]interface{}{"id": *req.ID, "result": result})
+	}
+}
+
+func TestFinishReadLoopClosesWebSocketTransportOnOversizedFrame(t *testing.T) {
+	serverConnReady := make(chan *websocket.Conn, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		serverConnReady <- conn
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	clientConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConn := <-serverConnReady
+	defer serverConn.Close()
+
+	transport := newCodexWebSocketTransport(clientConn)
+	// 发送超过 acpScannerMaxTokenSize 的超长单行，触发 ErrACPFrameTooLarge 并验证 transport 被关闭。
+	if err := serverConn.WriteMessage(websocket.TextMessage, []byte(strings.Repeat("x", 1024))); err != nil {
+		t.Fatal(err)
+	}
+
+	a := NewACPAgent(ACPAgentConfig{Command: "codex", Args: []string{"app-server"}, StateFile: filepath.Join(t.TempDir(), "s.json")})
+	scanner := bufio.NewScanner(transport)
+	scanner.Buffer(make([]byte, 0, 64), 128)
+	waiter := a.pending.register(1)
+	a.mu.Lock()
+	a.stdin = transport
+	a.scanner = scanner
+	a.wireEpoch = 1
+	a.started = true
+	a.mu.Unlock()
+
+	for scanner.Scan() {
+	}
+	a.finishReadLoop(scanner, 1, nil)
+
+	if !transport.closed.Load() {
+		t.Fatal("finishReadLoop did not close oversized WebSocket transport")
+	}
+	if resp := <-waiter; resp == nil || !errors.Is(resp.Cause, ErrACPFrameTooLarge) {
+		t.Fatalf("waiter resp=%#v, want Cause ErrACPFrameTooLarge", resp)
+	}
+}
+
+func TestStopCancelsAndDrainsInFlightStart(t *testing.T) {
+	home := newShortCodexHome(t)
+	managedCodex := codexDaemonManagedBinaryPath(home)
+	if err := os.MkdirAll(filepath.Dir(managedCodex), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(managedCodex, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a := NewACPAgent(ACPAgentConfig{
+		Command: "codex", Args: []string{"app-server"}, CodexHostMode: codexHostModeDaemon,
+		Env: map[string]string{"CODEX_HOME": home}, StateFile: filepath.Join(t.TempDir(), "s.json"),
+	})
+	startEntered := make(chan struct{})
+	a.codexHostConflictPreflightCall = func(context.Context, int) error { return nil }
+	a.codexDaemonLifecycleCall = func(ctx context.Context, _ string) (codexDaemonLifecycleOutput, error) {
+		close(startEntered)
+		<-ctx.Done()
+		return codexDaemonLifecycleOutput{}, ctx.Err()
+	}
+
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- a.Start(context.Background())
+	}()
+	select {
+	case <-startEntered:
+	case <-time.After(time.Second):
+		t.Fatal("Start did not enter lifecycle")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		a.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not cancel and drain in-flight Start")
+	}
+	select {
+	case err := <-startErrCh:
+		if err == nil {
+			t.Fatal("Start succeeded despite concurrent Stop")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Start did not return after Stop")
+	}
+	a.mu.Lock()
+	started := a.started
+	a.mu.Unlock()
+	if started {
+		t.Fatal("ACPAgent remained started after Stop during Start")
 	}
 }

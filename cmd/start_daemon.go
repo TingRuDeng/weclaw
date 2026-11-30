@@ -1,11 +1,14 @@
 package cmd
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -28,8 +31,8 @@ func resolveWeclawFile(name string) (string, error) {
 const (
 	gracefulStopChecks   = 20
 	gracefulStopInterval = 500 * time.Millisecond
-	daemonReadyChecks    = 50
-	daemonReadyInterval  = 100 * time.Millisecond
+	daemonReadyTimeout   = 10 * time.Second
+	daemonReadyFDEnv     = "WECLAW_DAEMON_READY_FD"
 )
 
 // runDaemon 启动后台子进程；普通 start 只负责启动，不隐式停止既有服务。
@@ -68,37 +71,35 @@ func runDaemon(claudePreflightFingerprint string) error {
 		return fmt.Errorf("find executable: %w", err)
 	}
 
+	readyR, readyW, err := os.Pipe()
+	if err != nil {
+		_ = lf.Close()
+		return fmt.Errorf("create daemon readiness pipe: %w", err)
+	}
 	cmd := exec.Command(exe, "start", "-f")
-	cmd.Env = daemonChildEnvironment(os.Environ(), claudePreflightFingerprint)
+	cmd.Env = append(daemonChildEnvironment(os.Environ(), claudePreflightFingerprint), daemonReadyFDEnv+"=3")
+	cmd.ExtraFiles = []*os.File{readyW}
 	cmd.Stdout = lf
 	cmd.Stderr = lf
 	setSysProcAttr(cmd)
 
 	if err := cmd.Start(); err != nil {
+		_ = readyR.Close()
+		_ = readyW.Close()
 		lf.Close()
 		return fmt.Errorf("start daemon: %w", err)
 	}
+	_ = readyW.Close()
 
 	pid := cmd.Process.Pid
-	if err := writeRuntimeState(runtimeState{
-		PID:       pid,
-		Exe:       exe,
-		Version:   Version,
-		Mode:      "background",
-		StartedAt: time.Now(),
-	}); err != nil {
-		lf.Close()
-		return handleDaemonPIDWriteResult(err, daemonPIDWriteProcess{
-			kill:    cmd.Process.Kill,
-			wait:    cmd.Wait,
-			release: cmd.Process.Release,
-		})
-	}
-	if err := waitDaemonChildReady(pid); err != nil {
+	waitErr := waitDaemonReadyPipe(readyR, pid, daemonReadyTimeout)
+	_ = readyR.Close()
+	if waitErr != nil {
 		lf.Close()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		return err
+		_ = removeRuntimeStateIfPID(pid)
+		return waitErr
 	}
 
 	// 启动确认后释放子进程，避免父进程阻塞。
@@ -118,8 +119,9 @@ func daemonChildEnvironment(base []string, claudePreflightFingerprint string) []
 	result := make([]string, 0, len(base)+2)
 	childPrefix := daemonChildEnv + "="
 	preflightPrefix := daemonClaudePreflightEnv + "="
+	readyPrefix := daemonReadyFDEnv + "="
 	for _, entry := range base {
-		if strings.HasPrefix(entry, childPrefix) || strings.HasPrefix(entry, preflightPrefix) {
+		if strings.HasPrefix(entry, childPrefix) || strings.HasPrefix(entry, preflightPrefix) || strings.HasPrefix(entry, readyPrefix) {
 			continue
 		}
 		result = append(result, entry)
@@ -131,20 +133,90 @@ func daemonChildEnvironment(base []string, claudePreflightFingerprint string) []
 	return result
 }
 
-// waitDaemonChildReady 等待后台子进程真正持有 runtime lock，避免父进程提前返回造成并发 start 抢占。
-func waitDaemonChildReady(pid int) error {
-	for i := 0; i < daemonReadyChecks; i++ {
-		if !processExists(pid) {
+// waitDaemonReadyPipe 通过父子匿名管道等待后台子进程完成锁、PID、配置与 API 监听初始化。
+func waitDaemonReadyPipe(r *os.File, pid int, timeout time.Duration) error {
+	if r == nil {
+		return fmt.Errorf("weclaw 后台子进程 pid=%d 缺少启动就绪管道", pid)
+	}
+	if timeout > 0 {
+		_ = r.SetReadDeadline(time.Now().Add(timeout))
+	}
+	line, err := bufio.NewReader(r).ReadString('\n')
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "ok" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "err:") {
+		detail := strings.TrimSpace(strings.TrimPrefix(trimmed, "err:"))
+		if detail == "" {
+			detail = "unknown startup error"
+		}
+		return fmt.Errorf("weclaw 后台子进程 pid=%d 启动失败: %s", pid, detail)
+	}
+	if err != nil {
+		if errors.Is(err, io.EOF) {
 			return fmt.Errorf("weclaw 后台子进程 pid=%d 已退出，未完成启动", pid)
 		}
-		lock, err := acquireRuntimeLock()
-		if err != nil {
-			return nil
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return fmt.Errorf("weclaw 后台子进程 pid=%d 未在超时内完成启动", pid)
 		}
-		_ = lock.Close()
-		time.Sleep(daemonReadyInterval)
+		return fmt.Errorf("weclaw 后台子进程 pid=%d 读取启动状态失败: %w", pid, err)
 	}
-	return fmt.Errorf("weclaw 后台子进程 pid=%d 未在超时内完成启动", pid)
+	return fmt.Errorf("weclaw 后台子进程 pid=%d 返回无效启动状态 %q", pid, trimmed)
+}
+
+type daemonReadyNotifier struct {
+	file *os.File
+}
+
+func newDaemonReadyNotifierFromEnv() *daemonReadyNotifier {
+	raw := strings.TrimSpace(os.Getenv(daemonReadyFDEnv))
+	_ = os.Unsetenv(daemonReadyFDEnv)
+	if raw == "" {
+		return nil
+	}
+	fd, err := strconv.Atoi(raw)
+	if err != nil || fd < 3 {
+		return nil
+	}
+	syscall.CloseOnExec(fd)
+	file := os.NewFile(uintptr(fd), "weclaw-daemon-ready")
+	if file == nil {
+		return nil
+	}
+	return &daemonReadyNotifier{file: file}
+}
+
+func (n *daemonReadyNotifier) NotifyReady() {
+	if n == nil || n.file == nil {
+		return
+	}
+	_, _ = n.file.Write([]byte("ok\n"))
+	_ = n.file.Close()
+	n.file = nil
+}
+
+func (n *daemonReadyNotifier) NotifyError(errPtr *error) {
+	if n == nil || n.file == nil {
+		return
+	}
+	msg := "startup terminated unexpectedly"
+	if errPtr != nil && *errPtr != nil {
+		msg = singleLineDaemonError((*errPtr).Error())
+	}
+	_, _ = n.file.Write([]byte("err:" + msg + "\n"))
+	_ = n.file.Close()
+	n.file = nil
+}
+
+func singleLineDaemonError(msg string) string {
+	msg = strings.ReplaceAll(msg, "\r", " ")
+	msg = strings.ReplaceAll(msg, "\n", " ")
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return "unknown startup error"
+	}
+	return msg
 }
 
 type daemonPIDWriteProcess struct {

@@ -44,7 +44,7 @@ func (h *Handler) routeServicePlatformCommand(ctx context.Context, req platformC
 	case isServiceAdminCommand(req.Trimmed):
 		h.handleServiceAdminCommand(ctx, msg, routeUserID, req.Trimmed, req.Reply)
 	case isFeishuIdentityCommand(req.Trimmed):
-		replyPlatformCommand(ctx, req, h.handleFeishuIdentityCommand(msg, req.Trimmed))
+		replyPlatformCommand(ctx, req, h.handleFeishuIdentityCommand(msg, routeUserID, req.Trimmed))
 	case isAntigravityCommand(req.Trimmed):
 		return h.handleAntigravityCommand(ctx, msg, routeUserID, req.Reply, req.Trimmed)
 	case req.Trimmed == "/status":

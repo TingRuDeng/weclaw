@@ -1,12 +1,14 @@
 package messaging
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/fastclaw-ai/weclaw/platform/platformtest"
 )
 
 // TestResolveCwdPathReturnsCanonicalPath 验证工作目录校验后使用真实路径而不是符号链接入口。
@@ -95,10 +97,62 @@ func TestCwdFeishuAuthorizedUnionIDCanSwitchDirectory(t *testing.T) {
 	got := h.handleCwdForMessage("/cwd "+dir, authorizeIncomingMessageForTest(t, platform.IncomingMessage{
 		Platform: platform.PlatformFeishu,
 		UserID:   "ou_admin",
-		Metadata: map[string]string{"feishu_union_id": "on_admin"},
+		Metadata: map[string]string{"feishu_union_id": "on_admin", "feishu_chat_type": "p2p"},
 	}, "on_admin"), "")
 
 	if !strings.Contains(got, "工作目录: "+canonicalTestPath(t, dir)) {
 		t.Fatalf("authorized Feishu union_id should switch cwd, got %q", got)
+	}
+}
+
+func TestCwdMutationRequiresAuthorizationAndPrivateChatWithAudit(t *testing.T) {
+	dir := t.TempDir()
+	h := NewHandler(nil, nil)
+	recorder := &recordingAuditLogger{}
+	h.SetAuditLogger(recorder)
+
+	unauthReply := h.handleCwdForMessage("/cwd "+dir, platform.IncomingMessage{
+		Platform: platform.PlatformFeishu,
+		UserID:   "ou_stranger",
+		ChatID:   "oc_dm",
+		Metadata: map[string]string{"feishu_chat_type": "p2p"},
+	}, "feishu:cli_a:tenant:dm:oc_dm:ou_stranger")
+	if !strings.Contains(unauthReply, "未授权") {
+		t.Fatalf("unauthorized /cwd reply=%q, want denial", unauthReply)
+	}
+
+	groupMsg := authorizeIncomingMessageForTest(t, platform.IncomingMessage{
+		Platform:    platform.PlatformFeishu,
+		UserID:      "ou_admin",
+		UserAliases: []string{"on_admin"},
+		ChatID:      "oc_group",
+		Route:       platform.SessionRoute{Key: "feishu:cli_a:tenant:group:oc_group", IsGroup: true},
+	}, "on_admin")
+	groupReply := h.handleCwdForMessage("/cwd "+dir, groupMsg, groupMsg.SessionRouteKey())
+	if !strings.Contains(groupReply, "私聊") {
+		t.Fatalf("group /cwd <path> reply=%q, want private-chat requirement", groupReply)
+	}
+	readOnlyReply := h.handleCwdForMessage("/cwd", groupMsg, groupMsg.SessionRouteKey())
+	if strings.Contains(readOnlyReply, "私聊") || strings.Contains(readOnlyReply, "未授权") {
+		t.Fatalf("read-only /cwd in group should remain allowed, got %q", readOnlyReply)
+	}
+
+	privateMsg := authorizeIncomingMessageForTest(t, platform.IncomingMessage{
+		Platform:    platform.PlatformFeishu,
+		UserID:      "ou_admin",
+		UserAliases: []string{"on_admin"},
+		ChatID:      "oc_dm",
+		Route:       platform.SessionRoute{Key: "feishu:cli_a:tenant:dm:oc_dm:ou_admin"},
+		Metadata:    map[string]string{"feishu_chat_type": "p2p"},
+	}, "on_admin")
+	privateMsg.Text = "/cwd " + dir
+	reply := platformtest.NewReplier(platform.Capabilities{Text: true})
+	h.HandleMessage(context.Background(), privateMsg, reply)
+	texts := reply.TextsSnapshot()
+	if len(texts) == 0 || !strings.Contains(texts[0], "工作目录: "+canonicalTestPath(t, dir)) {
+		t.Fatalf("private authorized /cwd reply=%#v", texts)
+	}
+	if !auditEntriesContain(recorder.snapshot(), "cwd_change", canonicalTestPath(t, dir)) {
+		t.Fatalf("audit entries=%#v, want cwd_change audit record", recorder.snapshot())
 	}
 }

@@ -98,6 +98,20 @@ def backup_check(deleted):
             raise ValueError(f"GitHub 备份缺失：{row['tag_name']} {source}")
 
 
+def inventory_fingerprint(rows):
+    return tuple(sorted(
+        (
+            row['id'],
+            row['tag_name'],
+            tuple(sorted(
+                (a['id'], a['name'], a['size'])
+                for a in row.get('attachments', [])
+            )),
+        )
+        for row in rows
+    ))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('tag')
@@ -111,15 +125,17 @@ def main():
         raise ValueError('目标仓库不匹配')
     rows = api.inventory()
     keep, deleted = plan(rows, args.tag)
-    backup_check(deleted)
     print('保护版本：' + ', '.join(sorted(keep, key=version)), flush=True)
     print(f'清理预览：{len(deleted)} 个附件，{sum(a["size"] for r, a in deleted) / 1048576:.2f} MiB', flush=True)
+    if not deleted:
+        return
+    backup_check(deleted)
     for row, asset in deleted:
         print(f"  {row['tag_name']} / {asset['name']} ({asset['size']} bytes)", flush=True)
     if not args.apply:
         return
-    # 开始删除前核对整个清单未变化；所有 API/备份检查都先于第一次删除。
-    if api.inventory() != rows:
+    # 开始删除前核对整个清单稳定字段未变化；所有 API/备份检查都先于第一次删除。
+    if inventory_fingerprint(api.inventory()) != inventory_fingerprint(rows):
         raise ValueError('盘点期间附件发生变化，停止清理')
     for row, asset in deleted:
         path = f"/releases/{row['id']}/attach_files/{asset['id']}"

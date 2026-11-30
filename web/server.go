@@ -76,25 +76,42 @@ func (s *Server) Validate() error {
 	return nil
 }
 
-// Run 启动 HTTP 服务，阻塞直到 ctx 取消。
-func (s *Server) Run(ctx context.Context) error {
+// Listen 校验配置并同步绑定 TCP 监听端口，避免打开浏览器时端口尚未就绪或被占用。
+func (s *Server) Listen() (net.Listener, error) {
+	if err := s.Validate(); err != nil {
+		return nil, err
+	}
+	return net.Listen("tcp", s.addr)
+}
+
+// Serve 在已绑定的监听端口上启动 HTTP 服务，阻塞直到 ctx 取消。
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
 	mux := http.NewServeMux()
 	s.routes(mux)
 
-	srv := newHTTPServer(s.addr, s.guard(mux))
+	srv := newHTTPServer(ln.Addr().String(), s.guard(mux))
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		return err
 	}
 	return nil
+}
+
+// Run 启动 HTTP 服务，阻塞直到 ctx 取消。
+func (s *Server) Run(ctx context.Context) error {
+	ln, err := s.Listen()
+	if err != nil {
+		return err
+	}
+	return s.Serve(ctx, ln)
 }
 
 func newHTTPServer(addr string, handler http.Handler) *http.Server {

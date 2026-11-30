@@ -22,7 +22,7 @@ const (
 
 // Start launches the ACP subprocess；并发调用会等待同一次初始化结果。
 func (a *ACPAgent) Start(ctx context.Context) (err error) {
-	leader, done := a.beginACPStart()
+	leader, done, stopSeq := a.beginACPStart()
 	if !leader {
 		if done == nil {
 			return nil
@@ -31,11 +31,20 @@ func (a *ACPAgent) Start(ctx context.Context) (err error) {
 	}
 	// ACPAgent is a shared runtime. Once a caller becomes the startup leader,
 	// cancellation of that frontend request must not tear down the Host for
-	// other waiters. A fixed owner timeout still bounds the lifecycle.
+	// other waiters. A fixed owner timeout (plus Stop cancellation) bounds the lifecycle.
 	startupCtx, cancelStartup := context.WithTimeout(context.WithoutCancel(ctx), acpStartupTimeout)
+	a.mu.Lock()
+	stoppedBeforeSet := a.stopRequested != stopSeq
+	if !stoppedBeforeSet {
+		a.startCancel = cancelStartup
+	}
+	a.mu.Unlock()
+	if stoppedBeforeSet {
+		cancelStartup()
+	}
 	defer cancelStartup()
 	defer func() {
-		err = a.finishACPStart(err)
+		err = a.finishACPStart(err, stopSeq)
 	}()
 	if err := a.validateCodexLiveTestPathIsolation(); err != nil {
 		return err
@@ -219,19 +228,19 @@ func (a *ACPAgent) failACPStartup(pid int, startErr error) error {
 	return fmt.Errorf("agent startup failed (pid=%d): %w", pid, startErr)
 }
 
-func (a *ACPAgent) beginACPStart() (bool, <-chan struct{}) {
+func (a *ACPAgent) beginACPStart() (bool, <-chan struct{}, uint64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.starting {
-		return false, a.startDone
+		return false, a.startDone, a.stopRequested
 	}
 	if a.started {
-		return false, nil
+		return false, nil, a.stopRequested
 	}
 	a.starting = true
 	a.startDone = make(chan struct{})
 	a.startErr = nil
-	return true, a.startDone
+	return true, a.startDone, a.stopRequested
 }
 
 func (a *ACPAgent) waitACPStart(ctx context.Context, done <-chan struct{}) error {
@@ -245,20 +254,60 @@ func (a *ACPAgent) waitACPStart(ctx context.Context, done <-chan struct{}) error
 	}
 }
 
-func (a *ACPAgent) finishACPStart(startErr error) error {
+func (a *ACPAgent) finishACPStart(startErr error, stopSeq uint64) error {
 	a.mu.Lock()
+	stoppedDuringStart := a.stopRequested != stopSeq
+	a.startCancel = nil
+	if stoppedDuringStart && startErr == nil {
+		startErr = context.Canceled
+	}
 	if startErr == nil && !a.started && a.codexRuntimeMode != CodexRuntimeDesktop {
 		startErr = fmt.Errorf("ACP runtime exited during startup")
 	}
+	needsCleanup := stoppedDuringStart && (a.started || a.stdin != nil || a.cmd != nil || a.hostCmd != nil)
 	a.starting = false
 	a.startErr = startErr
 	done := a.startDone
 	a.startDone = nil
 	a.mu.Unlock()
+	if needsCleanup {
+		a.cleanupStartedRuntimeOnStop()
+	}
 	if done != nil {
 		close(done)
 	}
 	return startErr
+}
+
+func (a *ACPAgent) cleanupStartedRuntimeOnStop() {
+	if a.desktopRuntime != nil {
+		_ = a.desktopRuntime.disconnect()
+	}
+	if a.codexRuntimeModeSnapshot() == CodexRuntimeDesktop {
+		a.setCodexRuntimeMode(CodexRuntimeUnknown)
+	}
+	if a.usesCodexSharedHost() {
+		connection, cmd, done := a.disconnectCodexHostClient(true)
+		if connection != nil {
+			_ = connection.Close()
+		}
+		stopCodexHostProcess(cmd, done)
+		return
+	}
+	a.wireDispatchMu.Lock()
+	a.mu.Lock()
+	stdin := a.stdin
+	cmd := a.cmd
+	processDone := a.acpProcessDone
+	a.started = false
+	a.stdin = nil
+	a.cmd = nil
+	a.scanner = nil
+	a.acpProcessDone = nil
+	a.wireEpoch++
+	a.mu.Unlock()
+	a.wireDispatchMu.Unlock()
+	stopACPProcess(stdin, cmd, processDone)
 }
 
 // stopACPProcess 关闭 ACP 子进程资源；启动失败和显式 Stop 都必须容忍 readLoop 已经清理状态。
@@ -336,8 +385,27 @@ func newACPScanner(reader io.Reader) *bufio.Scanner {
 	return scanner
 }
 
-// Stop terminates the subprocess.
+// Stop terminates the subprocess and cancels any in-flight Start.
 func (a *ACPAgent) Stop() {
+	a.mu.Lock()
+	a.stopRequested++
+	cancelStart := a.startCancel
+	var startDone <-chan struct{}
+	if a.starting {
+		startDone = a.startDone
+	}
+	a.mu.Unlock()
+	if cancelStart != nil {
+		cancelStart()
+	}
+	if startDone != nil {
+		timer := time.NewTimer(acpKillGrace)
+		select {
+		case <-startDone:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
 	if a.desktopRuntime != nil {
 		_ = a.desktopRuntime.disconnect()
 	}
@@ -347,6 +415,7 @@ func (a *ACPAgent) Stop() {
 	if a.usesCodexSharedHost() {
 		connection, cmd, done := a.disconnectCodexHostClient(true)
 		if connection == nil && cmd == nil {
+			a.failRuntimeWaiters("Codex app-server client stopped")
 			return
 		}
 		if connection != nil {
@@ -361,6 +430,7 @@ func (a *ACPAgent) Stop() {
 	if !a.started && a.stdin == nil && a.cmd == nil {
 		a.mu.Unlock()
 		a.wireDispatchMu.Unlock()
+		a.failRuntimeWaiters("ACP runtime stopped")
 		return
 	}
 	stdin := a.stdin

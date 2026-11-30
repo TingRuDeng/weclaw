@@ -355,8 +355,17 @@ func TestReleaseTagFromLatestRedirect(t *testing.T) {
 }
 
 func TestReleaseTagFromLatestRedirectRejectsInvalidLocation(t *testing.T) {
-	if _, err := releaseTagFromLatestRedirect("https://github.com/TingRuDeng/weclaw/releases"); err == nil {
-		t.Fatal("expected invalid redirect error")
+	for _, location := range []string{
+		"https://github.com/TingRuDeng/weclaw/releases",
+		"http://github.com/TingRuDeng/weclaw/releases/tag/v0.1.3",
+		"https://evil.example/TingRuDeng/weclaw/releases/tag/v0.1.3",
+		"https://github.com/other/repo/releases/tag/v0.1.3",
+		"https://github.com/TingRuDeng/weclaw/releases/tag/v0.1.3-beta.1",
+		"https://github.com/TingRuDeng/weclaw/releases/tag/v0.1.3/../../evil",
+	} {
+		if _, err := releaseTagFromLatestRedirect(location); err == nil {
+			t.Fatalf("expected invalid redirect error for %q", location)
+		}
 	}
 }
 
@@ -566,6 +575,25 @@ func TestFinishUpdateRejectsDowngrade(t *testing.T) {
 	}
 	if applied {
 		t.Fatal("downgrade must not replace the binary")
+	}
+}
+
+func TestFinishUpdateRejectsNonStableTargetTag(t *testing.T) {
+	applied := false
+	err := finishUpdate(
+		context.Background(), "v0.1.10", "v0.1.11-rc.1", false, false,
+		func(string) (updateTransaction, error) {
+			applied = true
+			return updateTransaction{}, nil
+		},
+		updateCompletionOps{},
+		&bytes.Buffer{},
+	)
+	if err == nil || !strings.Contains(err.Error(), "vX.Y.Z") {
+		t.Fatalf("finishUpdate error=%v, want non-stable tag rejection", err)
+	}
+	if applied {
+		t.Fatal("non-stable tag must not replace the binary")
 	}
 }
 

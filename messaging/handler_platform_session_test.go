@@ -355,11 +355,12 @@ func TestHandleMessageUsesFeishuSessionKeyForWorkspaceCommands(t *testing.T) {
 	h.handleMessageForTest(context.Background(), platform.IncomingMessage{
 		Platform: platform.PlatformFeishu,
 		UserID:   "ou_user",
+		ChatID:   "oc_1",
 		Text:     "/cwd " + workspaceRoot,
-		Metadata: map[string]string{"feishu_session_key": "feishu:tenant_1:group:oc_1:om_root"},
+		Metadata: map[string]string{"feishu_session_key": "feishu:tenant_1:dm:oc_1:ou_user", "feishu_chat_type": "p2p"},
 	}, reply)
 
-	sessionKey := "feishu:tenant_1:group:oc_1:om_root"
+	sessionKey := "feishu:tenant_1:dm:oc_1:ou_user"
 	sessionWorkspace, ok := h.ensureCodexSessions().getActiveWorkspace(codexBindingKey(sessionKey, "codex"))
 	wantWorkspace := canonicalTestPath(t, workspaceRoot)
 	if !ok || sessionWorkspace != normalizeCodexWorkspaceRoot(wantWorkspace) {

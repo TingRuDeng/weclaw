@@ -32,14 +32,27 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
-        with:
-          go-version: '1.26.11'
-
       - name: Download authoritative GitHub Release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          case "$RELEASE_TAG" in
+            v[0-9]*.[0-9]*.[0-9]*)
+              if ! printf '%s\n' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+                echo "Invalid release tag: $RELEASE_TAG" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Invalid release tag: $RELEASE_TAG" >&2
+              exit 1
+              ;;
+          esac
+          release_state=$(gh release view "$RELEASE_TAG" --repo TingRuDeng/weclaw --json isDraft,isPrerelease --jq '"\(.isDraft)|\(.isPrerelease)"')
+          if [ "$release_state" != "false|false" ]; then
+            echo "Refusing to mirror draft or prerelease tag $RELEASE_TAG (state=$release_state)" >&2
+            exit 1
+          fi
           asset_dir="dist/$RELEASE_TAG"
           mkdir -p "$asset_dir"
           gh release download "$RELEASE_TAG" --repo TingRuDeng/weclaw --dir "$asset_dir"

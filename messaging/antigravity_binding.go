@@ -94,12 +94,20 @@ func (h *Handler) antigravityBindingSnapshot(accountID, routeUserID string) (ant
 	return *binding, true
 }
 
-func (h *Handler) nextAntigravityGenerationLocked(key string) uint64 {
-	if h.antigravityGenerations == nil {
-		h.antigravityGenerations = make(map[string]uint64)
+func (h *Handler) nextAntigravityGenerationLocked() uint64 {
+	h.antigravityNextGen++
+	return h.antigravityNextGen
+}
+
+func stopAndDetachAntigravityObserver(observer *antigravityObserver) {
+	if observer == nil {
+		return
 	}
-	h.antigravityGenerations[key]++
-	return h.antigravityGenerations[key]
+	observer.cancel()
+	// 屏障等待仍在途的旧投递退出，并在返回前收敛旧流式卡（只阻塞当前窗口观察器）。
+	observer.deliveryMu.Lock()
+	observer.detachStream()
+	observer.deliveryMu.Unlock()
 }
 
 // clearAntigravityBinding mutes the window immediately. The old observer is
@@ -108,18 +116,43 @@ func (h *Handler) clearAntigravityBinding(accountID, routeUserID string) {
 	key := antigravityBindingKey(accountID, routeUserID)
 	h.antigravityMu.Lock()
 	binding := h.antigravityBindings[key]
+	if binding == nil {
+		h.antigravityMu.Unlock()
+		return
+	}
 	delete(h.antigravityBindings, key)
-	h.nextAntigravityGenerationLocked(key)
+	h.nextAntigravityGenerationLocked()
 	h.antigravityMu.Unlock()
-	if binding != nil && binding.observer != nil {
-		binding.observer.cancel()
+	stopAndDetachAntigravityObserver(binding.observer)
+}
+
+// detachUnauthorizedAntigravityBindings revokes active Antigravity observers
+// whose stored identity is no longer allowed on the given platform account.
+func (h *Handler) detachUnauthorizedAntigravityBindings(registry *platform.Registry, platformName platform.PlatformName, accountID string) {
+	if registry == nil || platformName != platform.PlatformFeishu {
+		return
 	}
-	// 屏障等待仍在途的旧投递退出，并在返回前收敛旧流式卡。
-	h.antigravityDeliveryMu.Lock()
-	if binding != nil && binding.observer != nil {
-		binding.observer.detachStream()
+	accountID = strings.TrimSpace(accountID)
+	h.antigravityMu.Lock()
+	var revoked []*antigravityBinding
+	for key, binding := range h.antigravityBindings {
+		if binding == nil || binding.observer == nil {
+			continue
+		}
+		if strings.TrimSpace(binding.observer.accountID) != accountID {
+			continue
+		}
+		if registry.AllowsStoredIdentity(platform.PlatformFeishu, accountID, []string{binding.authorizedIdentity}) {
+			continue
+		}
+		delete(h.antigravityBindings, key)
+		h.nextAntigravityGenerationLocked()
+		revoked = append(revoked, binding)
 	}
-	h.antigravityDeliveryMu.Unlock()
+	h.antigravityMu.Unlock()
+	for _, binding := range revoked {
+		stopAndDetachAntigravityObserver(binding.observer)
+	}
 }
 
 // StopAntigravityObservers cancels every observer and waits a bounded time so
@@ -147,13 +180,14 @@ func (h *Handler) StopAntigravityObservers() {
 }
 
 func antigravityDeliveryRoute(msg platform.IncomingMessage, reply platform.Replier) platform.DeliveryRoute {
-	if reporter, ok := reply.(platform.DeliveryRouteReporter); ok {
+	baseReply := progressReplier(reply)
+	if reporter, ok := optionalDeliveryRouteReporter(baseReply); ok {
 		if route := reporter.DeliveryRoute(); route.Valid() {
 			return route
 		}
 	}
 	return platform.DeliveryRoute{
-		Platform: msg.Platform, AccountID: msg.AccountID, ChatID: msg.ChatID, ReplyToID: msg.ReplyToID,
+		Platform: msg.Platform, AccountID: msg.AccountID, ChatID: firstNonBlank(msg.ChatID, msg.UserID), ReplyToID: msg.ReplyToID,
 	}
 }
 
@@ -164,32 +198,27 @@ func (h *Handler) installAntigravityBinding(
 	conversation antigravity.Conversation,
 	baseline antigravity.Baseline,
 ) *antigravityObserver {
+	baseReply := progressReplier(reply)
 	key := antigravityBindingKey(msg.AccountID, routeUserID)
 	identity, _ := msg.AuthorizedIdentity()
 	h.antigravityMu.Lock()
 	old := h.antigravityBindings[key]
-	generation := h.nextAntigravityGenerationLocked(key)
+	generation := h.nextAntigravityGenerationLocked()
 	if h.antigravityBindings == nil {
 		h.antigravityBindings = make(map[string]*antigravityBinding)
 	}
 	observer := newAntigravityObserver(h, key, generation, msg.AccountID, routeUserID, identity,
-		antigravityDeliveryRoute(msg, reply), reply, conversation.ID, conversation.ProjectName, conversation.Title)
+		antigravityDeliveryRoute(msg, baseReply), baseReply, conversation.ID, conversation.ProjectName, conversation.Title)
 	binding := &antigravityBinding{
 		conversationID: conversation.ID, projectID: conversation.ProjectID, projectName: conversation.ProjectName,
 		title: conversation.Title, generation: generation, authorizedIdentity: identity,
-		deliveryRoute: observer.deliveryRoute, fallbackReply: reply, observer: observer,
+		deliveryRoute: observer.deliveryRoute, fallbackReply: baseReply, observer: observer,
 	}
 	h.antigravityBindings[key] = binding
 	h.antigravityMu.Unlock()
-	if old != nil && old.observer != nil {
-		old.observer.cancel()
+	if old != nil {
+		stopAndDetachAntigravityObserver(old.observer)
 	}
-	// 屏障保证切换返回前旧观察器停止投递并收敛旧进度卡。
-	h.antigravityDeliveryMu.Lock()
-	if old != nil && old.observer != nil {
-		old.observer.detachStream()
-	}
-	h.antigravityDeliveryMu.Unlock()
 	go observer.run(baseline.FileID, baseline.Offset)
 	return observer
 }

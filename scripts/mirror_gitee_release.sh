@@ -85,6 +85,31 @@ actual_count="$(find "$ASSET_DIR" -maxdepth 1 -type f | wc -l | tr -d '[:space:]
 for asset_name in "${SOURCE_ASSETS[@]}" checksums.txt; do
   [[ -f "$ASSET_DIR/$asset_name" ]] || fail "缺少资产：$asset_name"
 done
+python3 - "$ASSET_DIR/checksums.txt" "${SOURCE_ASSETS[@]}" <<'PY' || fail "checksums.txt 条目校验失败"
+import re
+import sys
+
+checksum_path = sys.argv[1]
+expected = set(sys.argv[2:])
+entries = {}
+with open(checksum_path, encoding="utf-8") as handle:
+    for lineno, raw in enumerate(handle, 1):
+        line = raw.strip()
+        if not line:
+            continue
+        match = re.fullmatch(r"([0-9a-fA-F]{64})\s+\*?(\S+)", line)
+        if not match:
+            raise SystemExit(f"checksums.txt 第 {lineno} 行格式无效: {line}")
+        _, name = match.groups()
+        if name in entries:
+            raise SystemExit(f"checksums.txt 存在重复条目: {name}")
+        entries[name] = True
+
+if set(entries) != expected:
+    missing = sorted(expected - set(entries))
+    extra = sorted(set(entries) - expected)
+    raise SystemExit(f"checksums.txt 条目与期望资产不匹配: missing={missing} extra={extra}")
+PY
 (cd "$ASSET_DIR" && shasum -a 256 -c checksums.txt) >/dev/null || fail "本地资产摘要校验失败"
 
 umask 077
@@ -221,17 +246,40 @@ attachment_json="$TEMP_DIR/attachments.json"
 curl -fsS "${CURL_SECURE[@]}" --get \
   -o "$attachment_json" \
   "${GITEE_API_BASE}/repos/${GITEE_REPO}/releases/${release_id}/attach_files"
-python3 - "$attachment_json" "$TEMP_DIR/existing-assets" <<'PY'
+python3 - "$attachment_json" "$TEMP_DIR/existing-assets" "$MIRROR_DIR" "${EXPECTED_ASSETS[@]}" <<'PY' || fail "Gitee 既有附件校验失败"
 import json
+import os
 import sys
 
-with open(sys.argv[1], encoding="utf-8") as handle:
+attachment_path, output_path, mirror_dir, *expected = sys.argv[1:]
+expected_set = set(expected)
+with open(attachment_path, encoding="utf-8") as handle:
     attachments = json.load(handle)
-with open(sys.argv[2], "w", encoding="utf-8") as output:
-    for attachment in attachments:
-        name = attachment.get("name", "")
-        if name:
-            output.write(name + "\n")
+
+seen = {}
+for attachment in attachments:
+    name = attachment.get("name", "")
+    if not name:
+        continue
+    if name in expected_set and name in seen:
+        raise SystemExit(f"Gitee 存在重复附件，停止跳过上传: {name}")
+    seen[name] = attachment
+
+verified = []
+for name in expected:
+    if name not in seen:
+        continue
+    local_size = os.path.getsize(os.path.join(mirror_dir, name))
+    remote_size = seen[name].get("size")
+    if not isinstance(remote_size, int) or remote_size != local_size:
+        raise SystemExit(
+            f"Gitee 已存在附件 {name} 大小不一致: remote={remote_size} local={local_size}"
+        )
+    verified.append(name)
+
+with open(output_path, "w", encoding="utf-8") as output:
+    for name in verified:
+        output.write(name + "\n")
 PY
 
 for asset_name in "${EXPECTED_ASSETS[@]}"; do

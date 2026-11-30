@@ -73,6 +73,53 @@ class BoundaryTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 api.listing('/releases')
 
+    def test_no_deletions_skips_backup_check_and_reinventory(self):
+        rows = [release(i) for i in (9, 10, 11)]
+        with patch.object(retention, 'API') as api_cls, \
+                patch.object(retention, 'backup_check') as backup_mock, \
+                patch.object(retention.sys, 'argv', ['gitee_retention.py', 'v0.1.11', '--auth-header', 'h', '--apply']):
+            api = api_cls.return_value
+            api.repo = 'jimdeng891/weclaw'
+            api.request.return_value = {'full_name': 'jimdeng891/weclaw'}
+            api.inventory.return_value = rows
+            retention.main()
+        backup_mock.assert_not_called()
+        self.assertEqual(api.inventory.call_count, 1)
+
+    def test_download_count_drift_does_not_abort_apply(self):
+        row8 = release(8)
+        initial = [dict(row8, attachments=[dict(a, download_count=1) for a in row8['attachments']])]
+        for i in (9, 10, 11):
+            initial.append(release(i))
+        refreshed = [dict(row8, attachments=[dict(a, download_count=9) for a in row8['attachments']])]
+        for i in (9, 10, 11):
+            refreshed.append(release(i))
+        deleted_row8 = [release(i) for i in (9, 10, 11)]
+
+        with patch.object(retention, 'API') as api_cls, \
+                patch.object(retention, 'backup_check') as backup_mock, \
+                patch.object(retention.sys, 'argv', ['gitee_retention.py', 'v0.1.11', '--auth-header', 'h', '--apply']):
+            api = api_cls.return_value
+            api.repo = 'jimdeng891/weclaw'
+
+            def fake_request(path, method='GET'):
+                if path == '':
+                    return {'full_name': 'jimdeng891/weclaw'}
+                if method == 'GET':
+                    attach_id = int(path.rsplit('/', 1)[-1])
+                    for a in row8['attachments']:
+                        if a['id'] == attach_id:
+                            return {'id': a['id'], 'name': a['name'], 'size': a['size']}
+                return {}
+
+            api.request.side_effect = fake_request
+            api.inventory.side_effect = [initial, refreshed, deleted_row8]
+            retention.main()
+
+        backup_mock.assert_called_once()
+        delete_calls = [c for c in api.request.call_args_list if len(c.args) > 1 and c.args[1] == 'DELETE']
+        self.assertEqual(len(delete_calls), len(retention.REQUIRED))
+
 
 if __name__ == '__main__':
     unittest.main()

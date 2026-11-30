@@ -74,6 +74,8 @@ type ACPAgent struct {
 	starting                bool
 	startDone               chan struct{}
 	startErr                error
+	startCancel             context.CancelFunc
+	stopRequested           uint64
 	nextID                  atomic.Int64
 	wireSequence            atomic.Uint64
 	sessions                map[string]string // conversationID -> sessionID (legacy ACP)

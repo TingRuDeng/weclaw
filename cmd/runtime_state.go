@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -92,6 +93,23 @@ func removeRuntimeState() error {
 		return nil
 	}
 	return err
+}
+
+func removeRuntimeStateIfPID(pid int) error {
+	if pid <= 0 {
+		return nil
+	}
+	state, err := readRuntimeState()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if state.PID != pid {
+		return nil
+	}
+	return removeRuntimeState()
 }
 
 func currentServiceMode() string {

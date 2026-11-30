@@ -48,7 +48,7 @@ func TestHandleCardActionEventDispatchesRawCommand(t *testing.T) {
 	event := &callback.CardActionTriggerEvent{
 		Event: &callback.CardActionTriggerRequest{
 			Operator: &callback.Operator{OpenID: "ou_user"},
-			Context:  &callback.Context{OpenChatID: "oc_chat", OpenMessageID: "om_msg"},
+			Context:  &callback.Context{OpenChatID: "oc_1", OpenMessageID: "om_msg"},
 			Action: &callback.CallBackAction{Value: map[string]interface{}{
 				"action":                     cardActionChoice,
 				"choice":                     "1",
@@ -83,7 +83,7 @@ func TestHandleCardActionEventDispatchesRawCommand(t *testing.T) {
 		if msg.RawCommand == nil || msg.RawCommand.Action != cardActionChoice || msg.RawCommand.Value["choice"] != "1" {
 			t.Fatalf("msg.RawCommand=%#v, want choice command", msg.RawCommand)
 		}
-		if msg.Platform != platform.PlatformFeishu || msg.UserID != "ou_user" || msg.ChatID != "oc_chat" {
+		if msg.Platform != platform.PlatformFeishu || msg.UserID != "ou_user" || msg.ChatID != "oc_1" {
 			t.Fatalf("msg=%#v, want feishu ids", msg)
 		}
 		if msg.SessionRouteKey() != "feishu:tenant_1:group:oc_1:om_root" || !msg.IsGroupSession() {
@@ -471,5 +471,82 @@ func TestHandleCardActionEventAllowsOperatorUserIDAlias(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for callback dispatch")
+	}
+}
+
+func TestHandleCardActionEventRejectsForwardedAndCrossUserSessionCards(t *testing.T) {
+	cases := []struct {
+		name       string
+		operatorID string
+		chatID     string
+		sessionKey string
+		groupFlag  string
+	}{
+		{
+			name:       "forwarded DM card clicked in group",
+			operatorID: "ou_alice",
+			chatID:     "oc_group",
+			sessionKey: "feishu:cli_a:tenant:dm:oc_dm:ou_alice",
+		},
+		{
+			name:       "DM card clicked by another authorized user",
+			operatorID: "ou_bob",
+			chatID:     "oc_dm",
+			sessionKey: "feishu:cli_a:tenant:dm:oc_dm:ou_alice",
+		},
+		{
+			name:       "DM card clicked by another user without chat ID",
+			operatorID: "ou_bob",
+			chatID:     "",
+			sessionKey: "feishu:cli_a:tenant:dm:oc_dm:ou_alice",
+		},
+		{
+			name:       "group card forwarded to another group",
+			operatorID: "ou_alice",
+			chatID:     "oc_group_2",
+			sessionKey: "feishu:cli_a:tenant:group:oc_group_1",
+			groupFlag:  "1",
+		},
+		{
+			name:       "malformed session key",
+			operatorID: "ou_alice",
+			chatID:     "oc_dm",
+			sessionKey: "feishu:tenant:invalid",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter := NewAdapter(Credentials{AppID: "cli_a", AppSecret: "secret"})
+			adapter.SetAccessControl(platform.NewAccessControl([]string{"ou_alice", "ou_bob"}))
+			value := map[string]interface{}{
+				"action":             cardActionChoice,
+				"choice":             "/ag switch conv-1",
+				"feishu_session_key": tc.sessionKey,
+			}
+			if tc.groupFlag != "" {
+				value[feishuSessionGroupValueKey] = tc.groupFlag
+			}
+			event := &callback.CardActionTriggerEvent{
+				Event: &callback.CardActionTriggerRequest{
+					Operator: &callback.Operator{OpenID: tc.operatorID},
+					Context:  &callback.Context{OpenChatID: tc.chatID, OpenMessageID: "om_card"},
+					Action:   &callback.CallBackAction{Value: value},
+				},
+			}
+			called := false
+			resp, err := adapter.handleCardActionEvent(context.Background(), event, func(context.Context, platform.IncomingMessage, platform.Replier) {
+				called = true
+			})
+			if err != nil {
+				t.Fatalf("handleCardActionEvent error: %v", err)
+			}
+			if called {
+				t.Fatal("forwarded or mismatched card action must not dispatch")
+			}
+			if resp == nil || resp.Toast == nil || resp.Toast.Type != "warning" {
+				t.Fatalf("response=%#v, want warning toast", resp)
+			}
+		})
 	}
 }

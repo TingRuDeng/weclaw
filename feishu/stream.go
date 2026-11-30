@@ -44,6 +44,7 @@ type feishuStream struct {
 	pendingPresentationCtx  context.Context
 	hasPendingPresentation  bool
 	presentationTimer       *time.Timer
+	presentationGeneration  uint64
 	cardJSONSoftLimitBytes  int
 	preserveTerminalContent bool
 	inlineActiveStatus      bool
@@ -108,110 +109,171 @@ func (s *feishuStream) UpdatePresentation(ctx context.Context, p platform.Stream
 	if err := s.PreflightPresentation(p); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return nil
-	}
-	if delay := s.throttleDelay(s.now()); delay > 0 {
-		s.pendingPresentation, s.hasPendingPresentation = p, true
-		s.pendingPresentationCtx = ctx
-		if s.presentationTimer == nil {
-			s.presentationTimer = time.AfterFunc(delay, func() { s.flushPresentation() })
-		}
-		s.mu.Unlock()
-		return nil
-	}
-	s.mu.Unlock()
-	return s.updatePresentationNow(ctx, p)
-}
-
-func (s *feishuStream) flushPresentation() {
-	s.mu.Lock()
-	if s.closed || !s.hasPendingPresentation {
-		s.presentationTimer = nil
-		s.mu.Unlock()
-		return
-	}
-	p := s.pendingPresentation
-	ctx := s.pendingPresentationCtx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	s.hasPendingPresentation = false
-	s.pendingPresentationCtx = nil
-	s.presentationTimer = nil
-	s.mu.Unlock()
-	flushCtx, cancel := context.WithTimeout(ctx, feishuPresentationFlushTimeout)
-	defer cancel()
-	if err := s.updatePresentationNow(flushCtx, p); err != nil {
-		log.Printf("[feishu] failed to flush presentation: %v", err)
-	}
-}
-
-func (s *feishuStream) updatePresentationNow(ctx context.Context, p platform.StreamPresentation) error {
 	return s.withCardOperation(func() error {
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
 			return nil
 		}
-		content := presentationVisibleContent(p)
-		op := feishuStreamUpdateOp{content: content}
-		if !s.structured {
-			opts := cardOptions{
-				Status: cardStatusThinking, Title: s.title, Summary: p.Summary, Content: content,
-				InlineActiveStatus: s.inlineActiveStatus,
-				Approvals:          append([]string(nil), s.preservedApprovals...),
-			}
-			if s.taskCards != nil {
-				if snapshot, sequence, ok := s.taskCards.updatePresentationWithSequence(s.cardID, p.Summary, content); ok {
-					opts = snapshot
-					op.taskUpdateSeq = sequence
-					s.sequence = sequence
-				}
-			}
-			if op.taskUpdateSeq == 0 {
-				op.taskUpdateSeq = s.nextSequence()
-			}
-			cardJSON, err := buildCardV2(opts)
-			if err != nil {
-				s.mu.Unlock()
-				return err
-			}
-			op.taskCardJSON = cardJSON
-		} else if s.taskCards != nil {
-			snapshot, sequence, ok := s.taskCards.updatePresentationWithSequence(s.cardID, p.Summary, content)
-			if ok {
-				s.sequence = sequence
-				op.content = snapshot.Content
-				op.detailsSeq = sequence
-			}
-		}
-		s.lastSummary = p.Summary
-		s.lastContent = content
-		s.lastUpdate = s.now()
-		s.mu.Unlock()
-		s.ioMu.Lock()
-		defer s.ioMu.Unlock()
-		if op.taskCardJSON != "" {
-			err := s.cardKit.UpdateCard(ctx, s.cardID, op.taskCardJSON, op.taskUpdateSeq)
-			if ignored := ignoreCardKitUpdateError(err); ignored != nil {
-				return ignored
-			}
-			if err != nil {
-				log.Printf("[feishu] ignored non-fatal structured layout update error: %v", err)
-			}
-			s.mu.Lock()
-			s.structured = true
+		now := s.now()
+		if delay := s.throttleDelay(now); delay > 0 {
+			s.queuePendingPresentation(ctx, p, delay)
 			s.mu.Unlock()
 			return nil
 		}
-		if op.detailsSeq == 0 {
+		s.cancelPendingPresentation()
+		op, err := s.preparePresentationNowLocked(p, now)
+		s.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		return s.runPresentationNow(ctx, op)
+	})
+}
+
+func (s *feishuStream) queuePendingPresentation(ctx context.Context, p platform.StreamPresentation, delay time.Duration) {
+	s.pendingPresentation = p
+	s.pendingPresentationCtx = ctx
+	s.hasPendingPresentation = true
+	if s.presentationTimer != nil {
+		return
+	}
+	s.schedulePendingPresentation(delay)
+}
+
+func (s *feishuStream) schedulePendingPresentation(delay time.Duration) {
+	s.presentationGeneration++
+	generation := s.presentationGeneration
+	s.presentationTimer = time.AfterFunc(delay, func() {
+		s.flushPresentationForGeneration(generation)
+	})
+}
+
+func (s *feishuStream) flushPresentation() {
+	s.flushPresentationInternal(0, false)
+}
+
+func (s *feishuStream) flushPresentationForGeneration(generation uint64) {
+	s.flushPresentationInternal(generation, true)
+}
+
+func (s *feishuStream) flushPresentationInternal(generation uint64, checkTimer bool) {
+	_ = s.withCardOperation(func() error {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
 			return nil
 		}
-		return s.streamComponentWithRetry(ctx, cardMainContentID, op.content, op.detailsSeq)
+		if checkTimer && (generation != s.presentationGeneration || s.presentationTimer == nil) {
+			s.mu.Unlock()
+			return nil
+		}
+		if s.presentationTimer != nil {
+			s.presentationTimer.Stop()
+			s.presentationTimer = nil
+		}
+		if !s.hasPendingPresentation {
+			s.mu.Unlock()
+			return nil
+		}
+		now := s.now()
+		if checkTimer {
+			if delay := s.throttleDelay(now); delay > 0 {
+				s.schedulePendingPresentation(delay)
+				s.mu.Unlock()
+				return nil
+			}
+		}
+		p := s.pendingPresentation
+		ctx := s.pendingPresentationCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		s.pendingPresentation = platform.StreamPresentation{}
+		s.hasPendingPresentation = false
+		s.pendingPresentationCtx = nil
+		op, err := s.preparePresentationNowLocked(p, now)
+		s.mu.Unlock()
+		if err != nil {
+			log.Printf("[feishu] failed to build throttled presentation: %v", err)
+			return nil
+		}
+		flushCtx, cancel := context.WithTimeout(ctx, feishuPresentationFlushTimeout)
+		defer cancel()
+		if err := s.runPresentationNow(flushCtx, op); err != nil {
+			log.Printf("[feishu] failed to flush presentation: %v", err)
+		}
+		return nil
 	})
+}
+
+func (s *feishuStream) preparePresentationNowLocked(p platform.StreamPresentation, now time.Time) (feishuStreamUpdateOp, error) {
+	content := presentationVisibleContent(p)
+	op := feishuStreamUpdateOp{content: content}
+	if !s.structured {
+		opts := cardOptions{
+			Status: cardStatusThinking, Title: s.title, Summary: p.Summary, Content: content,
+			InlineActiveStatus: s.inlineActiveStatus,
+			Approvals:          append([]string(nil), s.preservedApprovals...),
+		}
+		if s.taskCards != nil {
+			if snapshot, sequence, ok := s.taskCards.updatePresentationWithSequence(s.cardID, p.Summary, content); ok {
+				opts = snapshot
+				op.taskUpdateSeq = sequence
+				s.sequence = sequence
+			}
+		}
+		if op.taskUpdateSeq == 0 {
+			op.taskUpdateSeq = s.nextSequence()
+		}
+		cardJSON, err := buildCardV2(opts)
+		if err != nil {
+			return feishuStreamUpdateOp{}, err
+		}
+		op.taskCardJSON = cardJSON
+	} else if s.taskCards != nil {
+		if snapshot, sequence, ok := s.taskCards.updatePresentationWithSequence(s.cardID, p.Summary, content); ok {
+			s.sequence = sequence
+			op.content = snapshot.Content
+			op.detailsSeq = sequence
+		} else {
+			op.detailsSeq = s.nextSequence()
+		}
+	} else {
+		op.detailsSeq = s.nextSequence()
+	}
+	s.lastSummary = p.Summary
+	s.lastContent = content
+	s.lastUpdate = now
+	return op, nil
+}
+
+func (s *feishuStream) runPresentationNow(ctx context.Context, op feishuStreamUpdateOp) error {
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return nil
+	}
+	if op.taskCardJSON != "" {
+		err := s.cardKit.UpdateCard(ctx, s.cardID, op.taskCardJSON, op.taskUpdateSeq)
+		if ignored := ignoreCardKitUpdateError(err); ignored != nil {
+			return ignored
+		}
+		if err != nil {
+			log.Printf("[feishu] ignored non-fatal structured layout update error: %v", err)
+		}
+		s.mu.Lock()
+		s.structured = true
+		s.mu.Unlock()
+		return nil
+	}
+	if op.detailsSeq == 0 {
+		return nil
+	}
+	return s.streamComponentWithRetry(ctx, cardMainContentID, op.content, op.detailsSeq)
 }
 
 func presentationVisibleContent(p platform.StreamPresentation) string {
@@ -417,6 +479,8 @@ func (s *feishuStream) prepareUpdateNowLocked(content string, now time.Time) (fe
 			if _, sequence, ok := s.taskCards.updateContentWithSequence(s.cardID, content); ok {
 				s.sequence = sequence
 				op.streamSeq = sequence
+			} else {
+				op.streamSeq = s.nextSequence()
 			}
 		} else {
 			op.streamSeq = s.nextSequence()
@@ -576,6 +640,7 @@ func (s *feishuStream) cancelPendingUpdate() {
 }
 
 func (s *feishuStream) cancelPendingPresentation() {
+	s.presentationGeneration++
 	if s.presentationTimer != nil {
 		s.presentationTimer.Stop()
 	}
@@ -714,42 +779,110 @@ func (r *Replier) PrepareDetachFromReference(reference platform.DurableStreamRef
 	return prepareFeishuDetachFromReference(reference, notice, operationID)
 }
 
-// Supersede 保留为没有 outbox 编排时的兼容路径。
+// Supersede 保留为没有 outbox 编排时的兼容路径，在卡片操作锁内原子冻结并分配单调顺序号。
 func (s *feishuStream) Supersede(ctx context.Context, notice string) error {
-	reference, err := s.DurableReference()
-	if err != nil {
-		s.mu.Lock()
-		alreadyClosed := s.closed || s.terminal != nil || s.terminalDelivered
-		s.mu.Unlock()
-		if alreadyClosed {
-			return nil
-		}
-		return err
-	}
-	checkpoint, err := prepareFeishuSupersedeFromReference(reference, notice, uuid.NewString())
-	if err != nil {
-		return err
-	}
-	return s.DeliverPreparedSupersede(ctx, checkpoint)
+	return s.freezeStream(ctx, notice, cardStatusSuperseded)
 }
 
 // Detach 冻结当前窗口的任务卡，但不把共享任务标记为终态或迁移到新卡。
 func (s *feishuStream) Detach(ctx context.Context, notice string) error {
-	reference, err := s.DurableReference()
-	if err != nil {
+	return s.freezeStream(ctx, notice, cardStatusDetached)
+}
+
+func (s *feishuStream) freezeStream(ctx context.Context, notice string, status string) error {
+	return s.withCardOperation(func() error {
+		s.ioMu.Lock()
+		defer s.ioMu.Unlock()
+
 		s.mu.Lock()
-		alreadyClosed := s.closed || s.terminal != nil || s.terminalDelivered
-		s.mu.Unlock()
-		if alreadyClosed {
+		if s.closed || s.terminal != nil || s.terminalDelivered {
+			s.mu.Unlock()
 			return nil
 		}
-		return err
-	}
-	checkpoint, err := prepareFeishuDetachFromReference(reference, notice, uuid.NewString())
-	if err != nil {
-		return err
-	}
-	return s.DeliverPreparedSupersede(ctx, checkpoint)
+		if s.cardID == "" || s.title == "" || s.sequence <= 0 {
+			s.mu.Unlock()
+			return fmt.Errorf("Feishu stream reference is incomplete")
+		}
+		summary := strings.TrimSpace(s.lastSummary)
+		details := trimTaskStreamThinkingIndicator(s.lastContent)
+		approvals := append([]string(nil), s.preservedApprovals...)
+		if s.taskCards != nil {
+			if snapshot, sequence, ok := s.taskCards.snapshotWithSequence(s.cardID); ok {
+				summary = strings.TrimSpace(snapshot.Summary)
+				details = trimTaskStreamThinkingIndicator(snapshot.Content)
+				approvals = append([]string(nil), snapshot.Approvals...)
+				if sequence > s.sequence {
+					s.sequence = sequence
+				}
+			}
+		}
+		if s.hasPending && strings.TrimSpace(s.pendingText) != "" {
+			details = trimTaskStreamThinkingIndicator(s.pendingText)
+		}
+		if s.hasPendingPresentation {
+			summary = strings.TrimSpace(s.pendingPresentation.Summary)
+			details = trimTaskStreamThinkingIndicator(presentationVisibleContent(s.pendingPresentation))
+		}
+		s.closed = true
+		s.cancelPendingUpdate()
+		s.cancelPendingPresentation()
+		disableSeq := s.nextSequence()
+		updateSeq := s.nextSequence()
+		cardID, title, taskCards := s.cardID, s.title, s.taskCards
+		s.mu.Unlock()
+
+		notice = strings.TrimSpace(notice)
+		if notice == "" {
+			if status == cardStatusDetached {
+				notice = "已解除当前窗口的会话绑定；本地 Codex 任务继续运行。"
+			} else {
+				notice = defaultSupersededTaskCardNotice
+			}
+		}
+		summary, details = normalizeFeishuReferencePresentation(summary, details, details, "")
+		registryOpts := cardOptions{
+			Status: status, Title: title,
+			Summary: summary, Content: details, Approvals: approvals,
+			taskCardID: cardID,
+		}
+		cardDetails := details
+		if !strings.Contains(cardDetails, notice) {
+			if cardDetails == "" {
+				cardDetails = notice
+			} else {
+				cardDetails += "\n\n---\n\n" + notice
+			}
+		}
+		cardOpts := cardOptions{
+			Status: status, Title: title,
+			Summary: summary, Content: cardDetails, Approvals: approvals,
+			taskCardID: cardID,
+		}
+		cardJSON, err := buildCardV2(cardOpts)
+		if err != nil {
+			return err
+		}
+		op := feishuStreamTerminalOp{
+			CardID:           cardID,
+			Status:           status,
+			DisableSeq:       disableSeq,
+			DisableOperation: uuid.NewString(),
+			UpdateSeq:        updateSeq,
+			UpdateOperation:  uuid.NewString(),
+			CardJSON:         cardJSON,
+			TaskCard:         taskCardCheckpointFromOptions(registryOpts),
+		}
+		checkpointPayload, err := json.Marshal(op)
+		if err != nil {
+			return err
+		}
+		if taskCards != nil {
+			taskCards.upsertTerminalWithSequence(cardID, registryOpts, updateSeq)
+		}
+		return deliverFeishuSupersedeCheckpoint(ctx, s.cardKit, platform.SupersedeCheckpoint{
+			Kind: feishuSupersedeCheckpointKind, Payload: checkpointPayload,
+		})
+	})
 }
 
 // DeliverPreparedSupersede 先冻结旧 stream，再投递已经持久化的收敛操作。
@@ -767,16 +900,23 @@ func (s *feishuStream) DeliverPreparedSupersede(ctx context.Context, checkpoint 
 		s.cancelPendingUpdate()
 		s.cancelPendingPresentation()
 		taskCards, cardID := s.taskCards, s.cardID
+		var op feishuStreamTerminalOp
+		if json.Unmarshal(checkpoint.Payload, &op) == nil && op.UpdateSeq > s.sequence {
+			s.sequence = op.UpdateSeq
+		}
 		s.mu.Unlock()
 
 		if taskCards != nil {
-			status := cardStatusSuperseded
-			var op feishuStreamTerminalOp
-			if json.Unmarshal(checkpoint.Payload, &op) == nil && op.Status == cardStatusDetached {
-				status = cardStatusDetached
+			if op.TaskCard != nil {
+				taskCards.upsertTerminalWithSequence(cardID, op.TaskCard.cardOptions(cardID), op.UpdateSeq)
+			} else {
+				status := cardStatusSuperseded
+				if op.Status == cardStatusDetached {
+					status = cardStatusDetached
+				}
+				taskCards.updateAndSnapshot(cardID, status, "", false)
+				taskCards.setDurableReferenceChangeHandler(cardID, nil)
 			}
-			taskCards.updateAndSnapshot(cardID, status, "", false)
-			taskCards.setDurableReferenceChangeHandler(cardID, nil)
 		}
 		return deliverFeishuSupersedeCheckpoint(ctx, s.cardKit, checkpoint)
 	})

@@ -178,3 +178,42 @@ func TestCancelRestartDrainRequiresConfirmedAdmissionRecovery(t *testing.T) {
 		t.Fatal("runtime restart cancellation endpoint was not called")
 	}
 }
+
+func TestLoopbackHTTPClientsDoNotFollowRedirectsOrLeakAuth(t *testing.T) {
+	targetReached := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetReached = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	for _, tc := range []struct {
+		name   string
+		client *http.Client
+	}{
+		{name: "restartDrainHTTPClient", client: restartDrainHTTPClient},
+		{name: "codexAccountHTTPClient", client: codexAccountHTTPClient},
+	} {
+		req, err := http.NewRequest(http.MethodGet, redirector.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer secret-api-token")
+		resp, err := tc.client.Do(req)
+		if err != nil {
+			t.Fatalf("%s.Do error = %v", tc.name, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusFound {
+			t.Fatalf("%s status = %d, want 302 without following redirect", tc.name, resp.StatusCode)
+		}
+	}
+	if targetReached {
+		t.Fatal("redirect target was requested; loopback HTTP clients must not follow redirects")
+	}
+}

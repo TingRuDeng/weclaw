@@ -108,7 +108,20 @@ func (h *Handler) queueLatestIdleCodexReplay(result codexSessionAcquireResult) c
 	if outbox == nil {
 		err = ErrTerminalOutboxUnavailable
 	} else {
-		_, err = outbox.enqueue(draft)
+		h.codexFollowerDeliveryMu.RLock()
+		if !h.codexFollowerIdentityAuthorized(
+			snapshot.Target.DeliveryRoute.Platform,
+			snapshot.Target.DeliveryRoute.AccountID,
+			snapshot.Target.AuthorizedIdentity,
+		) {
+			err = errCodexFollowerAccessChanged
+		} else {
+			_, err = outbox.enqueue(draft)
+		}
+		h.codexFollowerDeliveryMu.RUnlock()
+		if err == nil {
+			outbox.signal()
+		}
 	}
 	if err != nil {
 		result.latestIdleResultClaimErr = err

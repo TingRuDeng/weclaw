@@ -1132,3 +1132,28 @@ func TestConcurrentCodexAccountSwitchCommitsOnlyOnce(t *testing.T) {
 		t.Fatalf("stop=%d start=%d", fixture.stopCalls, fixture.startCalls)
 	}
 }
+
+func TestReconcileExternallyProjectedCodexAccountSurvivesCallerCancellation(t *testing.T) {
+	fixture := newAccountSwitchFixture(t)
+	markAccountFixtureHostManaged(t, fixture)
+	if err := codexauth.WriteAuthFile(fixture.store.AuthPath(), fixture.newSnapshot); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	baseStop := fixture.agent.stopManagedHostCall
+	fixture.agent.stopManagedHostCall = func(opCtx context.Context, sock string) error {
+		cancel()
+		if opCtx.Err() != nil {
+			return opCtx.Err()
+		}
+		return baseStop(opCtx, sock)
+	}
+
+	result, err := fixture.agent.reconcileExternallyProjectedCodexAccount(ctx, 0)
+	if err != nil {
+		t.Fatalf("reconcileExternallyProjectedCodexAccount err=%v, want survival across caller cancellation", err)
+	}
+	if result.Current.ID != fixture.target.ID || fixture.startCalls != 1 {
+		t.Fatalf("result=%#v startCalls=%d", result, fixture.startCalls)
+	}
+}

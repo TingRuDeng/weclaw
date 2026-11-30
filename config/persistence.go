@@ -151,7 +151,7 @@ func loadEnv(cfg *Config) {
 		{"WECLAW_UPDATE_SOURCE", &cfg.UpdateSource},
 	}
 	for _, item := range envStrings {
-		if value := os.Getenv(item.name); value != "" {
+		if value := strings.TrimSpace(os.Getenv(item.name)); value != "" {
 			*item.target = value
 		}
 	}
@@ -267,19 +267,19 @@ func captureEnvironmentBackedValues(cfg *Config) environmentBackedValues {
 }
 
 func restoreUnchangedEnvironmentBackedValues(cfg *Config, persisted, effective environmentBackedValues) {
-	if os.Getenv("WECLAW_DEFAULT_AGENT") != "" && cfg.DefaultAgent == effective.defaultAgent {
+	if strings.TrimSpace(os.Getenv("WECLAW_DEFAULT_AGENT")) != "" && cfg.DefaultAgent == effective.defaultAgent {
 		cfg.DefaultAgent = persisted.defaultAgent
 	}
-	if os.Getenv("WECLAW_API_ADDR") != "" && cfg.APIAddr == effective.apiAddr {
+	if strings.TrimSpace(os.Getenv("WECLAW_API_ADDR")) != "" && cfg.APIAddr == effective.apiAddr {
 		cfg.APIAddr = persisted.apiAddr
 	}
-	if os.Getenv("WECLAW_API_TOKEN") != "" && cfg.APIToken == effective.apiToken {
+	if strings.TrimSpace(os.Getenv("WECLAW_API_TOKEN")) != "" && cfg.APIToken == effective.apiToken {
 		cfg.APIToken = persisted.apiToken
 	}
-	if os.Getenv("WECLAW_SAVE_DIR") != "" && cfg.SaveDir == effective.saveDir {
+	if strings.TrimSpace(os.Getenv("WECLAW_SAVE_DIR")) != "" && cfg.SaveDir == effective.saveDir {
 		cfg.SaveDir = persisted.saveDir
 	}
-	if os.Getenv("WECLAW_UPDATE_SOURCE") != "" && cfg.UpdateSource == effective.updateSource {
+	if strings.TrimSpace(os.Getenv("WECLAW_UPDATE_SOURCE")) != "" && cfg.UpdateSource == effective.updateSource {
 		cfg.UpdateSource = persisted.updateSource
 	}
 	if os.Getenv("WECLAW_PROGRESS_MODE") != "" && cfg.Progress.Mode == effective.progressMode {

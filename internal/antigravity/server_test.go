@@ -2,6 +2,7 @@ package antigravity
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -415,5 +416,55 @@ func TestServerResponseCarriesEnvelope(t *testing.T) {
 	}
 	if health.InstanceID != server.InstanceID() {
 		t.Fatalf("instance id = %q, want %q", health.InstanceID, server.InstanceID())
+	}
+}
+
+func TestClientRejectsTraversalAndReadsLargeObservePayload(t *testing.T) {
+	appData := t.TempDir()
+	conversationID := "conv-large"
+	transcript, err := TranscriptPath(appData, conversationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(transcript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	largeBody := strings.Repeat("a", maxRequestBodyBytes+256*1024)
+	line, err := json.Marshal(map[string]any{"type": "PLANNER_RESPONSE", "content": largeBody})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(transcript, append(line, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	service := &fakeService{conversations: []UpstreamConversation{
+		{ID: conversationID, Title: "Large", ProjectID: "p1", RunState: "RUN_STATE_IDLE"},
+	}}
+	_, client, cancel, done := startTestServer(t, ServerOptions{
+		AppDataDir: appData, ConversationService: service,
+	})
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	for _, badID := range []string{"../health", ".", "-flag"} {
+		if _, _, err := client.GetConversation(context.Background(), badID); err == nil {
+			t.Fatalf("GetConversation(%q) must fail", badID)
+		}
+		if err := client.SendMessage(context.Background(), badID, "hi"); err == nil {
+			t.Fatalf("SendMessage(%q) must fail", badID)
+		}
+		if _, err := client.Observe(context.Background(), badID, "", 0); err == nil {
+			t.Fatalf("Observe(%q) must fail", badID)
+		}
+	}
+
+	observed, err := client.Observe(context.Background(), conversationID, "", 0)
+	if err != nil {
+		t.Fatalf("Observe(>1MiB) error = %v", err)
+	}
+	if len(observed.Events) != 1 || len(observed.Events[0].Text) != len(largeBody) {
+		t.Fatalf("observed events = %d, text len = %d", len(observed.Events), len(observed.Events[0].Text))
 	}
 }

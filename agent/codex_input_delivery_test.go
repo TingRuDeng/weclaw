@@ -294,3 +294,75 @@ func TestSteerCodexInputRecordsRejectedWhenSteerDefinitelyFails(t *testing.T) {
 		t.Fatalf("statuses=%v", statuses)
 	}
 }
+
+func TestRunCodexTurnReleasesPermitBeforeRecursiveStateRaceRetry(t *testing.T) {
+	a := NewACPAgent(ACPAgentConfig{
+		Command: "codex", Args: []string{"app-server"},
+		StateFile: filepath.Join(t.TempDir(), "state.json"),
+	})
+	a.mu.Lock()
+	a.started = true
+	a.mu.Unlock()
+	a.setCodexRuntimeMode(CodexRuntimeWeClaw)
+	request := remoteCodexRuntimeRequest("thread-1", "route-1", 1)
+	a.threads[request.Ref.ConversationID] = request.Ref.ThreadID
+	if _, err := a.codexOwners.activateRuntime(request, CodexRuntimeWeClaw, CodexThreadState{
+		ThreadID: "thread-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 制造 attempt 1 失败（already has an active turn），重读后发现 active 并转为 steer 完成。
+	var mu sync.Mutex
+	active := false
+	activeTurnsDuringSteer := -1
+	gate := a.ensureCodexAppServerGate()
+	a.rpcCall = func(_ context.Context, method string, _ interface{}) (json.RawMessage, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch method {
+		case "thread/read":
+			if !active {
+				return json.RawMessage(`{"thread":{"id":"thread-1","status":{"type":"idle"}}}`), nil
+			}
+			return json.RawMessage(`{"thread":{"id":"thread-1","status":{"type":"active","activeFlags":[]}}}`), nil
+		case "thread/resume":
+			return json.RawMessage(`{"thread":{"id":"thread-1","status":{"type":"idle"}}}`), nil
+		case "thread/turns/list":
+			if !active {
+				return json.RawMessage(`{"data":[],"nextCursor":null}`), nil
+			}
+			return json.RawMessage(`{"data":[{"id":"turn-live","status":"inProgress","items":[]}],"nextCursor":null}`), nil
+		case "thread/items/list":
+			return json.RawMessage(`{"data":[],"nextCursor":null}`), nil
+		case "turn/start":
+			active = true
+			return nil, errors.New("already has an active turn")
+		case "turn/steer":
+			// 外层 runCodexTurn 的 permit 必须在递归进入 redispatchCodexTurn 前释放，不能占着 gate 进入 steer/watch。
+			gate.mu.Lock()
+			activeTurnsDuringSteer = gate.activeTurns
+			gate.mu.Unlock()
+			dispatchCodexRuntimeTestCompletion(a, "thread-1", "turn-live", "steered ok")
+			return json.RawMessage(`{"turn":{"id":"turn-live"}}`), nil
+		default:
+			return json.RawMessage(`{}`), nil
+		}
+	}
+
+	reply, err := a.RunCodexTurn(context.Background(), CodexTurnRequest{
+		Runtime: request, Message: "重试消息", AttemptID: "attempt-race-permit",
+	})
+	if err != nil || reply != "steered ok" {
+		t.Fatalf("reply=%q err=%v", reply, err)
+	}
+	if activeTurnsDuringSteer != 0 {
+		t.Fatalf("activeTurnsDuringSteer=%d, want 0 (permit leaked across state-race retry)", activeTurnsDuringSteer)
+	}
+	gate.mu.Lock()
+	activeTurns := gate.activeTurns
+	gate.mu.Unlock()
+	if activeTurns != 0 {
+		t.Fatalf("leaked appServerGate activeTurns=%d", activeTurns)
+	}
+}

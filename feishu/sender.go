@@ -3,6 +3,7 @@ package feishu
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -10,6 +11,11 @@ import (
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
+)
+
+const (
+	maxFeishuImageUploadBytes int64 = 10 * 1024 * 1024
+	maxFeishuFileUploadBytes  int64 = 30 * 1024 * 1024
 )
 
 // messageSender 抽象飞书消息发送能力，便于测试 Replier 行为。
@@ -83,6 +89,9 @@ func (s *sdkMessageSender) imageMessageContent(ctx context.Context, guideTarget 
 		return "", err
 	}
 	defer file.Close()
+	if err := validateFeishuUploadFile(file, maxFeishuImageUploadBytes); err != nil {
+		return "", err
+	}
 	imageResp, err := s.createImage(ctx, file)
 	if err != nil {
 		return "", err
@@ -125,6 +134,9 @@ func (s *sdkMessageSender) fileMessageContent(ctx context.Context, guideTarget s
 		return "", err
 	}
 	defer file.Close()
+	if err := validateFeishuUploadFile(file, maxFeishuFileUploadBytes); err != nil {
+		return "", err
+	}
 	fileReq := larkim.NewCreateFileReqBuilder().
 		Body(larkim.NewCreateFileReqBodyBuilder().
 			FileType("stream").
@@ -307,4 +319,21 @@ func buildTextMessageContent(text string) (string, error) {
 		return "", err
 	}
 	return string(content), nil
+}
+
+func validateFeishuUploadFile(file *os.File, maxBytes int64) error {
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("feishu upload path is not a regular file")
+	}
+	if info.Size() <= 0 {
+		return fmt.Errorf("feishu upload file is empty")
+	}
+	if maxBytes > 0 && info.Size() > maxBytes {
+		return fmt.Errorf("feishu upload file size %d exceeds %d MiB limit", info.Size(), maxBytes/(1024*1024))
+	}
+	return nil
 }

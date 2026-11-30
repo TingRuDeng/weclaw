@@ -238,21 +238,23 @@ func TestAcquireCodexSessionCannotRestoreFollowerAfterConcurrentRevocation(t *te
 	}()
 	select {
 	case <-revoked:
-		t.Fatal("revocation returned before follower acquire reached its commit boundary")
-	case <-time.After(30 * time.Millisecond):
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("revocation stalled on bind RPC instead of clearing committed follower promptly")
 	}
 	close(release)
 	got := <-acquired
 	if got.err != nil || got.result.runtimeErr != nil {
 		t.Fatalf("acquire result=%#v err=%v", got.result, got.err)
 	}
-	select {
-	case <-revoked:
-	case <-time.After(time.Second):
-		t.Fatal("revocation did not finish after acquire released its delivery lease")
+	if !errors.Is(got.result.syncErr, errCodexFollowerAccessChanged) {
+		t.Fatalf("syncErr=%v, want %v after concurrent revocation", got.result.syncErr, errCodexFollowerAccessChanged)
 	}
 	if snapshot, ok := f.h.ensureCodexSessions().followerSnapshot(f.bindingKey); ok {
 		t.Fatalf("revoked follower was restored after command return: %#v", snapshot)
+	}
+	if _, active := f.h.activeTask(req.route.conversationID); active {
+		t.Fatal("revoked follower activated observer task after concurrent revocation")
 	}
 }
 

@@ -12,6 +12,12 @@ type queuedWeixinMessage struct {
 	done    chan struct{}
 }
 
+type monitorMessageQueue struct {
+	ch             chan queuedWeixinMessage
+	pendingSenders int
+	closed         bool
+}
+
 // processUpdateResponse 等待本批消息完成分发后再提交 cursor，避免进程退出时丢失已确认消息。
 func (m *Monitor) processUpdateResponse(ctx context.Context, resp *GetUpdatesResponse) bool {
 	sortMessagesForDispatch(resp.Msgs)
@@ -62,39 +68,47 @@ func (m *Monitor) enqueueMessageWithAck(ctx context.Context, msg WeixinMessage) 
 func (m *Monitor) enqueueQueuedMessage(ctx context.Context, msg WeixinMessage, done chan struct{}) (<-chan struct{}, bool) {
 	key := firstNonEmptyString(msg.FromUserID, msg.ToUserID)
 	m.queuesMu.Lock()
-	queue := m.queues[key]
-	if queue == nil {
-		queue = make(chan queuedWeixinMessage, 64)
-		m.queues[key] = queue
-		go m.runMessageQueue(ctx, key, queue)
+	if m.queues == nil {
+		m.queues = make(map[string]*monitorMessageQueue)
+	}
+	entry := m.queues[key]
+	if entry == nil || entry.closed {
+		entry = &monitorMessageQueue{ch: make(chan queuedWeixinMessage, 64)}
+		m.queues[key] = entry
+		go m.runMessageQueue(ctx, key, entry)
 	}
 	queued := queuedWeixinMessage{message: msg, done: done}
-	// 快路径在持锁时入队，保持与 idle queue 删除互斥；队列满时先释放
-	// 全局 map 锁再等待容量，避免一个用户阻塞其他用户的队列创建与发送。
+	// 快路径在持锁时入队，保持与 idle queue 删除互斥；队列满时先增加等待计数
+	// 再释放全局 map 锁，避免阻塞其他用户队列的同时防止当前队列被空闲淘汰。
 	select {
-	case queue <- queued:
+	case entry.ch <- queued:
 		m.queuesMu.Unlock()
 		return done, true
 	default:
+		entry.pendingSenders++
 		m.queuesMu.Unlock()
 	}
+	var enqueued bool
 	select {
-	case queue <- queued:
-		return done, true
+	case entry.ch <- queued:
+		enqueued = true
 	case <-ctx.Done():
-		return done, false
 	}
+	m.queuesMu.Lock()
+	entry.pendingSenders--
+	m.queuesMu.Unlock()
+	return done, enqueued
 }
 
-func (m *Monitor) runMessageQueue(ctx context.Context, key string, queue chan queuedWeixinMessage) {
+func (m *Monitor) runMessageQueue(ctx context.Context, key string, entry *monitorMessageQueue) {
 	for {
 		select {
 		case <-ctx.Done():
-			m.removeMessageQueue(key, queue)
+			m.removeMessageQueue(key, entry)
 			return
-		case queued := <-queue:
-			m.dispatchQueuedMessage(ctx, queue, queued)
-			if m.removeIdleMessageQueue(key, queue) {
+		case queued := <-entry.ch:
+			m.dispatchQueuedMessage(ctx, entry.ch, queued)
+			if m.removeIdleMessageQueue(key, entry) {
 				return
 			}
 		}
@@ -170,19 +184,21 @@ func completeQueuedMessages(batch []queuedWeixinMessage) {
 	}
 }
 
-func (m *Monitor) removeIdleMessageQueue(key string, queue chan queuedWeixinMessage) bool {
+func (m *Monitor) removeIdleMessageQueue(key string, entry *monitorMessageQueue) bool {
 	m.queuesMu.Lock()
 	defer m.queuesMu.Unlock()
-	if len(queue) != 0 || m.queues[key] != queue {
+	if entry == nil || len(entry.ch) != 0 || entry.pendingSenders > 0 || m.queues[key] != entry {
 		return false
 	}
+	entry.closed = true
 	delete(m.queues, key)
 	return true
 }
 
-func (m *Monitor) removeMessageQueue(key string, queue chan queuedWeixinMessage) {
+func (m *Monitor) removeMessageQueue(key string, entry *monitorMessageQueue) {
 	m.queuesMu.Lock()
-	if m.queues[key] == queue {
+	if entry != nil && m.queues[key] == entry {
+		entry.closed = true
 		delete(m.queues, key)
 	}
 	m.queuesMu.Unlock()

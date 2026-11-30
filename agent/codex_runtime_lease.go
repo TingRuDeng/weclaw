@@ -445,6 +445,9 @@ func (r *codexRuntimeOwnerRegistry) reconcileUncertainSharedHostLeaseLocked(
 		lastTurnID != lease.baselineLastTurnID
 	if terminalMatch || authoritativeHistoryAdvanced {
 		delete(r.leases, req.Ref.ThreadID)
+		lease.resolvedOnce.Do(func() {
+			close(lease.resolvedCh)
+		})
 		if r.archivedThreads[req.Ref.ThreadID] {
 			delete(r.threads, req.Ref.ThreadID)
 			return CodexThreadBinding{}, false, nil

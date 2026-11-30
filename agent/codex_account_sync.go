@@ -480,7 +480,9 @@ func (a *ACPAgent) reconcileExternallyProjectedCodexAccount(
 			return flushErr
 		}
 		available = false
-		if stopErr := a.stopManagedHost(ctx, store.SocketPath()); stopErr != nil {
+		switchCtx, cancelSwitch := codexAccountSwitchContext(ctx)
+		defer cancelSwitch()
+		if stopErr := a.stopManagedHost(switchCtx, store.SocketPath()); stopErr != nil {
 			return codexauth.NewError(
 				codexauth.CodeRuntimeUnavailable,
 				"无法确认 Codex Host 已安全停止；当前已禁止继续写入",
@@ -489,7 +491,7 @@ func (a *ACPAgent) reconcileExternallyProjectedCodexAccount(
 		}
 
 		rollback := func(syncErr error) error {
-			reportCodexAccountSwitchProgress(ctx, CodexAccountSwitchRollback)
+			reportCodexAccountSwitchProgress(switchCtx, CodexAccountSwitchRollback)
 			if rollbackProfile == nil || rollbackSnapshot == nil {
 				// auth.json was changed outside WeClaw, so there is no
 				// authoritative old credential snapshot to restore. This is not
@@ -498,7 +500,7 @@ func (a *ACPAgent) reconcileExternallyProjectedCodexAccount(
 				// Only an inability to stop a partially started target or to
 				// persist this recoverable terminal state is fail-closed.
 				if a.isRuntimeStarted() {
-					if stopErr := a.stopManagedHost(ctx, store.SocketPath()); stopErr != nil {
+					if stopErr := a.stopManagedHost(switchCtx, store.SocketPath()); stopErr != nil {
 						tx.SetLastSwitch(codexauth.SwitchRecord{
 							ProfileID: target.ID, Status: "rollback_failed",
 							Message: "外部账号同步失败且目标 Host 未能安全停止", At: time.Now(),
@@ -530,7 +532,7 @@ func (a *ACPAgent) reconcileExternallyProjectedCodexAccount(
 					syncErr,
 				)
 			}
-			rollbackErr := a.rollbackCodexAccountSwitch(ctx, store, rollbackSnapshot, rollbackProfile)
+			rollbackErr := a.rollbackCodexAccountSwitch(switchCtx, store, rollbackSnapshot, rollbackProfile)
 			if rollbackErr != nil {
 				tx.SetLastSwitch(codexauth.SwitchRecord{
 					ProfileID: rollbackProfile.ID, Status: "rollback_failed",
@@ -561,11 +563,11 @@ func (a *ACPAgent) reconcileExternallyProjectedCodexAccount(
 			return syncErr
 		}
 
-		if startErr := a.startManagedHost(ctx, store.SocketPath()); startErr != nil {
+		if startErr := a.startManagedHost(switchCtx, store.SocketPath()); startErr != nil {
 			return rollback(codexauth.NewError(codexauth.CodeRuntimeUnavailable, "目标账号的 Codex Host 启动失败", startErr))
 		}
-		reportCodexAccountSwitchProgress(ctx, CodexAccountSwitchVerifying)
-		verified, verifyErr := a.readCodexAccount(ctx, false)
+		reportCodexAccountSwitchProgress(switchCtx, CodexAccountSwitchVerifying)
+		verified, verifyErr := a.readCodexAccount(switchCtx, false)
 		if verifyErr != nil {
 			return rollback(verifyErr)
 		}
@@ -578,7 +580,7 @@ func (a *ACPAgent) reconcileExternallyProjectedCodexAccount(
 			!finalAuth.MatchesEmail(verified.Email) {
 			return rollback(codexauth.NewError(codexauth.CodeTargetMismatch, "重启后的 Codex Host 不是本地目标账号", nil))
 		}
-		quota, quotaErr := a.ReadCodexQuota(ctx)
+		quota, quotaErr := a.ReadCodexQuota(switchCtx)
 		if quotaErr != nil {
 			return rollback(codexauth.NewError(codexauth.CodeRuntimeUnavailable, "目标账号额度验证失败", quotaErr))
 		}

@@ -3,7 +3,11 @@ package feishu
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -485,6 +489,62 @@ func TestToIncomingFromMessageParsesPostContentObjectFallback(t *testing.T) {
 	}
 	if incoming.Text != "非标准富文本" {
 		t.Fatalf("post text=%q, want fallback extracted text", incoming.Text)
+	}
+}
+
+func TestIsMentionedBotRejectsOtherBotWhenSelfBotOpenIDKnown(t *testing.T) {
+	mentions := []*larkim.MentionEvent{newTypedMention("ou_bot_b", "app")}
+	if isMentionedBotFromParts(feishuMentionCheck{
+		NormalizedMentioned: true,
+		Mentions:            mentions,
+		Content:             "@_user_1 hello",
+		AppID:               "cli_a",
+		BotOpenID:           "ou_bot_a",
+	}) {
+		t.Fatal("other bot mention must not match when self bot open_id is known")
+	}
+	if !isMentionedBotFromParts(feishuMentionCheck{
+		Mentions:  []*larkim.MentionEvent{newTypedMention("ou_bot_a", "app")},
+		Content:   "@_user_1 hello",
+		AppID:     "cli_a",
+		BotOpenID: "ou_bot_a",
+	}) {
+		t.Fatal("self bot open_id mention should match")
+	}
+}
+
+func TestBoundedFeishuHTTPClientRejectsOversizedResourceBeforeReadAll(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "chunked") {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			flusher, _ := w.(http.Flusher)
+			_, _ = w.Write(bytes.Repeat([]byte("a"), 256))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			_, _ = w.Write(bytes.Repeat([]byte("b"), 256))
+			return
+		}
+		data := bytes.Repeat([]byte("x"), 512)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	}))
+	defer server.Close()
+
+	client := &boundedFeishuHTTPClient{client: server.Client(), maxBytes: 128}
+	req1, _ := http.NewRequest(http.MethodGet, server.URL+"/open-apis/im/v1/messages/om_1/resources/fk_1", nil)
+	if _, err := client.Do(req1); !errors.Is(err, errFeishuResourceTooLarge) {
+		t.Fatalf("Content-Length overshoot err=%v, want errFeishuResourceTooLarge", err)
+	}
+
+	req2, _ := http.NewRequest(http.MethodGet, server.URL+"/open-apis/im/v1/messages/om_1/resources/chunked", nil)
+	resp, err := client.Do(req2)
+	if err != nil {
+		t.Fatalf("unexpected Do error for chunked stream: %v", err)
+	}
+	defer resp.Body.Close()
+	if _, readErr := io.ReadAll(resp.Body); !errors.Is(readErr, errFeishuResourceTooLarge) {
+		t.Fatalf("stream read err=%v, want errFeishuResourceTooLarge", readErr)
 	}
 }
 

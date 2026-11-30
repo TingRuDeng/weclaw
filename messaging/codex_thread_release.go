@@ -17,6 +17,11 @@ func (h *Handler) handleCodexReleaseCommand(runtime codexSessionCommandRuntime) 
 	if threadID == "" && !pending {
 		return "当前窗口没有已绑定的 Codex 会话。"
 	}
+	var watcherDone <-chan struct{}
+	// LIFO defer: waitCodexWatcherDone registered BEFORE unlock so unlock runs first on every return path.
+	defer func() {
+		waitCodexWatcherDone(watcherDone)
+	}()
 	if threadID != "" {
 		unlock, err := h.lockCodexSessionThread(runtime.ctx, threadID, "release")
 		if err != nil {
@@ -64,6 +69,7 @@ func (h *Handler) handleCodexReleaseCommand(runtime codexSessionCommandRuntime) 
 		}
 	}
 	h.codexFollowerDeliveryMu.Unlock()
+	watcherDone = detached.watcherDone
 	if !release.changed {
 		return "当前窗口没有已绑定的 Codex 会话。"
 	}

@@ -715,3 +715,115 @@ func TestHandleDaemonPIDWriteFailureStopsStartedProcess(t *testing.T) {
 		t.Fatal("pid 写入失败时不应 release 失控进程")
 	}
 }
+
+func TestWaitDaemonReadyPipeResults(t *testing.T) {
+	t.Run("ok", func(t *testing.T) {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		go func() {
+			_, _ = w.Write([]byte("ok\n"))
+			_ = w.Close()
+		}()
+		if err := waitDaemonReadyPipe(r, 1234, time.Second); err != nil {
+			t.Fatalf("waitDaemonReadyPipe error = %v, want nil", err)
+		}
+	})
+
+	t.Run("error message", func(t *testing.T) {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		go func() {
+			_, _ = w.Write([]byte("err:listen tcp 127.0.0.1:18011: address in use\n"))
+			_ = w.Close()
+		}()
+		err = waitDaemonReadyPipe(r, 1234, time.Second)
+		if err == nil || !strings.Contains(err.Error(), "address in use") {
+			t.Fatalf("error = %v, want piped error detail", err)
+		}
+	})
+
+	t.Run("premature EOF", func(t *testing.T) {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		_ = w.Close()
+		err = waitDaemonReadyPipe(r, 1234, time.Second)
+		if err == nil || !strings.Contains(err.Error(), "已退出") {
+			t.Fatalf("error = %v, want exit hint", err)
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		defer w.Close()
+		err = waitDaemonReadyPipe(r, 1234, 40*time.Millisecond)
+		if err == nil || !strings.Contains(err.Error(), "未在超时内完成启动") {
+			t.Fatalf("error = %v, want timeout error", err)
+		}
+	})
+}
+
+func TestRemoveRuntimeStateIfPIDChecksOwnership(t *testing.T) {
+	t.Setenv("WECLAW_HOME", t.TempDir())
+	if err := writeRuntimeState(runtimeState{PID: 4321, Exe: "/tmp/weclaw"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeRuntimeStateIfPID(9999); err != nil {
+		t.Fatalf("removeRuntimeStateIfPID(non-matching) = %v", err)
+	}
+	pid, err := readPid()
+	if err != nil || pid != 4321 {
+		t.Fatalf("pid=%d err=%v after non-matching cleanup, want 4321", pid, err)
+	}
+	if err := removeRuntimeStateIfPID(4321); err != nil {
+		t.Fatalf("removeRuntimeStateIfPID(matching) = %v", err)
+	}
+	if _, err := readPid(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("readPid after matching cleanup err = %v, want IsNotExist", err)
+	}
+}
+
+func TestDaemonReadyNotifierFromEnv(t *testing.T) {
+	t.Setenv(daemonReadyFDEnv, "")
+	if notifier := newDaemonReadyNotifierFromEnv(); notifier != nil {
+		t.Fatalf("notifier=%v, want nil when env unset", notifier)
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	t.Cleanup(func() { _ = w.Close() })
+	notifier := &daemonReadyNotifier{file: w}
+	notifier.NotifyReady()
+	if err := waitDaemonReadyPipe(r, 123, time.Second); err != nil {
+		t.Fatalf("waitDaemonReadyPipe after NotifyReady error = %v", err)
+	}
+
+	rErr, wErr, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rErr.Close()
+	t.Cleanup(func() { _ = wErr.Close() })
+	errNotifier := &daemonReadyNotifier{file: wErr}
+	retErr := errors.New("bind failed\non line 2")
+	errNotifier.NotifyError(&retErr)
+	waitErr := waitDaemonReadyPipe(rErr, 456, time.Second)
+	if waitErr == nil || !strings.Contains(waitErr.Error(), "bind failed on line 2") {
+		t.Fatalf("waitErr = %v, want single-line piped error", waitErr)
+	}
+}

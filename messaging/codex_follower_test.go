@@ -1774,3 +1774,53 @@ func newCodexFollowerTestRegistry(route platform.DeliveryRoute, reply platform.R
 		Access:   platform.NewAccessControl([]string{"user"}),
 	}})
 }
+
+func TestCodexAcquireDoesNotHoldDeliveryBarrierAcrossBindRPC(t *testing.T) {
+	t.Setenv("CODEX_HOME", t.TempDir())
+	f := newCodexSessionBindingFixture(t)
+	route := platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: "cli_a", ChatID: "chat-a"}
+	reply := newOutboxTestReplier(route)
+	registry := platform.NewRegistry([]platform.RegistryEntry{{
+		Platform: &codexFollowerTestPlatform{name: route.Platform, account: route.AccountID, reply: reply},
+		Access:   platform.NewAccessControl([]string{f.routeUser}),
+	}})
+	f.h.SetPlatformRegistry(registry)
+
+	handoffEntered := make(chan struct{})
+	handoffRelease := make(chan struct{})
+	f.ag.handoffEntered = handoffEntered
+	f.ag.handoffRelease = handoffRelease
+
+	req := f.request("thread-a")
+	req.platform, req.accountID, req.reply = platform.PlatformFeishu, "cli_a", reply
+	acquireDone := make(chan error, 1)
+	go func() {
+		_, err := f.h.acquireCodexSessionWithBindingLocked(req)
+		acquireDone <- err
+	}()
+
+	select {
+	case <-handoffEntered:
+	case <-time.After(time.Second):
+		close(handoffRelease)
+		t.Fatal("acquire did not enter HandoffCodexRuntime")
+	}
+
+	barrierAcquired := make(chan struct{})
+	go func() {
+		f.h.codexFollowerDeliveryMu.RLock()
+		close(barrierAcquired)
+		f.h.codexFollowerDeliveryMu.RUnlock()
+	}()
+	select {
+	case <-barrierAcquired:
+	case <-time.After(500 * time.Millisecond):
+		close(handoffRelease)
+		t.Fatal("acquire held codexFollowerDeliveryMu write lock across bind RPC")
+	}
+
+	close(handoffRelease)
+	if err := <-acquireDone; err != nil {
+		t.Fatalf("acquire error: %v", err)
+	}
+}

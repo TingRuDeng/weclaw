@@ -131,6 +131,30 @@ func TestHandleRuntimeStatusRequiresTokenWhenConfigured(t *testing.T) {
 	}
 }
 
+func TestHandleRuntimeStatusThrottlesRepeatedInvalidTokens(t *testing.T) {
+	server := NewServer("127.0.0.1:18011", WithToken("secret-token"))
+
+	for i := 0; i < 10; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/runtime", nil)
+		req.RemoteAddr = "203.0.113.10:12345"
+		req.Header.Set("Authorization", "Bearer wrong-token")
+		rec := httptest.NewRecorder()
+		server.handleRuntimeStatus(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d status = %d, want 401", i+1, rec.Code)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/runtime", nil)
+	req.RemoteAddr = "203.0.113.10:12345"
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec := httptest.NewRecorder()
+	server.handleRuntimeStatus(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429 after repeated invalid token attempts", rec.Code)
+	}
+}
+
 func TestHandleCodexCLIPrepareUsesLocalController(t *testing.T) {
 	control := &staticCodexCLIControl{host: agent.CodexCLIHost{SocketPath: "/tmp/shared.sock"}}
 	server := NewServer("127.0.0.1:18011", WithCodexCLIHostController(control))
@@ -710,5 +734,29 @@ func TestValidateAllowsNonLoopbackListenWithToken(t *testing.T) {
 
 	if err := server.Validate(); err != nil {
 		t.Fatalf("Validate() error = %v, want nil", err)
+	}
+}
+
+func TestServerListenReportsAddressInUseSynchronously(t *testing.T) {
+	first := NewServer("127.0.0.1:0")
+	ln, err := first.Listen()
+	if err != nil {
+		t.Fatalf("first.Listen() error = %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- first.Serve(ctx, ln)
+	}()
+
+	second := NewServer(ln.Addr().String())
+	if _, err := second.Listen(); err == nil {
+		t.Fatal("second.Listen() error = nil, want address in use error")
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("first.Serve() error = %v, want nil after cancel", err)
 	}
 }

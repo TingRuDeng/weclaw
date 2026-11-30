@@ -21,21 +21,29 @@ func (h *Handler) refreshFeishuAccountAccess(accountID string, allowedUsers []st
 	}
 	h.codexFollowerDeliveryMu.Lock()
 	update(platform.PlatformFeishu, accountID, append([]string(nil), allowedUsers...))
-	h.detachUnauthorizedCodexFollowersLocked(registry, platform.PlatformFeishu, accountID)
+	watcherDones := h.detachUnauthorizedCodexFollowersLocked(registry, platform.PlatformFeishu, accountID)
 	h.codexFollowerDeliveryMu.Unlock()
+	for _, done := range watcherDones {
+		waitCodexWatcherDone(done)
+	}
+	h.detachUnauthorizedAntigravityBindings(registry, platform.PlatformFeishu, accountID)
 	h.wakeCodexFollowerReconciler()
 }
 
 func (h *Handler) detachUnauthorizedCodexFollowers(registry *platform.Registry, platformName platform.PlatformName, accountID string) {
 	h.codexFollowerDeliveryMu.Lock()
-	defer h.codexFollowerDeliveryMu.Unlock()
-	h.detachUnauthorizedCodexFollowersLocked(registry, platformName, accountID)
+	watcherDones := h.detachUnauthorizedCodexFollowersLocked(registry, platformName, accountID)
+	h.codexFollowerDeliveryMu.Unlock()
+	for _, done := range watcherDones {
+		waitCodexWatcherDone(done)
+	}
 }
 
-func (h *Handler) detachUnauthorizedCodexFollowersLocked(registry *platform.Registry, platformName platform.PlatformName, accountID string) {
+func (h *Handler) detachUnauthorizedCodexFollowersLocked(registry *platform.Registry, platformName platform.PlatformName, accountID string) []<-chan struct{} {
 	if registry == nil {
-		return
+		return nil
 	}
+	var watcherDones []<-chan struct{}
 	for _, snapshot := range h.ensureCodexSessions().followerSnapshots() {
 		if snapshot.Target.DeliveryRoute.Platform != platformName ||
 			strings.TrimSpace(snapshot.Target.DeliveryRoute.AccountID) != strings.TrimSpace(accountID) ||
@@ -50,6 +58,9 @@ func (h *Handler) detachUnauthorizedCodexFollowersLocked(registry *platform.Regi
 		detached := h.detachCodexFrontendTaskForAuthorizationRevocation(
 			snapshot.ConversationID, snapshot.RouteUserID, snapshot.Target.ThreadID,
 		)
+		if detached.watcherDone != nil {
+			watcherDones = append(watcherDones, detached.watcherDone)
+		}
 		if detached.progress != nil {
 			detached.progress.discardDetachedWithoutTerminal()
 		}
@@ -58,6 +69,7 @@ func (h *Handler) detachUnauthorizedCodexFollowersLocked(registry *platform.Regi
 				snapshot.BindingKey, snapshot.Target.ThreadID)
 		}
 	}
+	return watcherDones
 }
 
 func (h *Handler) codexFollowerIdentityAuthorized(platformName platform.PlatformName, accountID string, identity string) bool {
@@ -82,5 +94,6 @@ func (h *Handler) ReconcilePlatformAccess(platformName platform.PlatformName, ac
 	registry := h.platformRegistry
 	h.mu.RUnlock()
 	h.detachUnauthorizedCodexFollowers(registry, platformName, accountID)
+	h.detachUnauthorizedAntigravityBindings(registry, platformName, accountID)
 	h.wakeCodexFollowerReconciler()
 }

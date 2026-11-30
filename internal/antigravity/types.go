@@ -13,9 +13,11 @@ const ProtocolVersion = 1
 
 // Default request deadlines keep every sidecar call bounded.
 const (
-	defaultRequestTimeout = 10 * time.Second
-	maxRequestBodyBytes   = 1 << 20
-	maxTranscriptChunk    = 4 << 20
+	defaultRequestTimeout    = 10 * time.Second
+	maxRequestBodyBytes      = 1 << 20
+	maxClientResponseBytes   = 16 << 20
+	maxObserveEventTextBytes = 1 << 20
+	maxTranscriptChunk       = 4 << 20
 )
 
 // ErrAlreadyRunning reports that another live sidecar owns the socket.

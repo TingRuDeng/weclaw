@@ -1475,3 +1475,91 @@ func TestFeishuTerminalCheckpointRejectsNonIdempotentClient(t *testing.T) {
 		t.Fatalf("non-idempotent CardKit client must not be called: streaming=%#v updates=%#v", base.streamingSeqs, base.updateSeqs)
 	}
 }
+
+func TestFeishuTaskCardRegistryPreservesActiveAndApprovalMetadataAcrossTerminalReplay(t *testing.T) {
+	now := time.Unix(1000, 0)
+	reg := newTaskCardRegistry()
+	reg.now = func() time.Time { return now }
+	reg.recordWithSequence("card-active", cardOptions{
+		Status: cardStatusThinking, Title: "Codex", Content: "running",
+	}, 2)
+	reg.mu.Lock()
+	state := reg.cards["card-active"]
+	state.approvalSuccessor = "card-next"
+	state.approvalPanelID = "panel-1"
+	state.resolvedApprovals = map[string]bool{"req-1": true}
+	reg.mu.Unlock()
+
+	// Exceed TTL; active thinking card must NOT be purged.
+	now = now.Add(taskCardRecordTTL + time.Minute)
+	reg.recordWithSequence("card-other", cardOptions{Status: cardStatusDone, Title: "Other"}, 1)
+	if _, ok := reg.snapshot("card-active"); !ok {
+		t.Fatal("active thinking card was purged after TTL")
+	}
+
+	// Upsert terminal state on DeliverTerminal must preserve approval metadata and monotonic sequence.
+	kit := &fakeIdempotentCardKitClient{fakeCardKitClient: fakeCardKitClient{cardID: "card-active"}}
+	stream := &feishuStream{
+		cardKit: kit, taskCards: reg, cardID: "card-active", title: "Codex", sequence: 2,
+		throttle: cardkitThrottle, now: func() time.Time { return now },
+	}
+	checkpoint, err := stream.PrepareTerminal("done", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replier := newReplierWithTaskCards(&fakeMessageSender{}, "oc_chat", kit, reg)
+	if err := replier.DeliverTerminal(context.Background(), checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	updated := reg.cards["card-active"]
+	if updated == nil || updated.approvalSuccessor != "card-next" || updated.approvalPanelID != "panel-1" || !updated.resolvedApprovals["req-1"] {
+		t.Fatalf("terminal replay wiped approval metadata: %#v", updated)
+	}
+}
+
+func TestFeishuStreamStructuredFallbackAndAtomicSupersedeSequences(t *testing.T) {
+	kit := &fakeIdempotentCardKitClient{fakeCardKitClient: fakeCardKitClient{cardID: "card-seq"}}
+	// Structured stream without taskCards registry must still advance sequence and not drop updates.
+	stream := &feishuStream{
+		cardKit: kit, cardID: "card-seq", title: "Codex", sequence: 1,
+		structured: true, throttle: cardkitThrottle, now: time.Now,
+	}
+	if err := stream.UpdatePresentation(context.Background(), platform.StreamPresentation{
+		Summary: "Step 1", Details: "details-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(kit.streamSeqs) != 1 || kit.streamSeqs[0] != 2 {
+		t.Fatalf("streamSeqs=%#v, want [2] fallback sequence without registry", kit.streamSeqs)
+	}
+	if err := stream.Supersede(context.Background(), "switched elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	if len(kit.streamingSeqs) != 1 || kit.streamingSeqs[0] != 3 || len(kit.updateSeqs) != 1 || kit.updateSeqs[0] != 4 {
+		t.Fatalf("supersede seqs disable=%v update=%v, want [3]/[4]", kit.streamingSeqs, kit.updateSeqs)
+	}
+}
+
+func TestFeishuStreamPresentationGenerationCancelsStaleFlush(t *testing.T) {
+	now := time.Unix(1000, 0)
+	kit := &fakeIdempotentCardKitClient{fakeCardKitClient: fakeCardKitClient{cardID: "card-gen"}}
+	stream := &feishuStream{
+		cardKit: kit, cardID: "card-gen", title: "Codex", sequence: 1,
+		structured: true, throttle: time.Second, now: func() time.Time { return now },
+		lastUpdate: now,
+	}
+	if err := stream.UpdatePresentation(context.Background(), platform.StreamPresentation{Summary: "stale", Details: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Second)
+	if err := stream.UpdatePresentation(context.Background(), platform.StreamPresentation{Summary: "fresh", Details: "fresh"}); err != nil {
+		t.Fatal(err)
+	}
+	// Stale generation=1 timer firing late must be ignored.
+	stream.flushPresentationForGeneration(1)
+	if len(kit.streamTexts) != 1 || kit.streamTexts[0] != "fresh" {
+		t.Fatalf("streamTexts=%#v, want [fresh] only", kit.streamTexts)
+	}
+}

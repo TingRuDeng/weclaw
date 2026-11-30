@@ -130,7 +130,10 @@ func finishUpdate(
 		}
 		return completeUpdate(ctx, true, force, completion)
 	}
-	if stableUpdateReleaseTagPattern.MatchString(current) && stableUpdateReleaseTagPattern.MatchString(latest) {
+	if !stableUpdateReleaseTagPattern.MatchString(latest) {
+		return fmt.Errorf("拒绝无效的目标版本 %q，必须是 vX.Y.Z 格式", latest)
+	}
+	if stableUpdateReleaseTagPattern.MatchString(current) {
 		comparison, err := compareStableReleaseTags(current, latest)
 		if err != nil {
 			return fmt.Errorf("比较更新版本失败: %w", err)

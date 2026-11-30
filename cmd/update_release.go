@@ -225,12 +225,19 @@ func updateReleaseTagOverride() (string, bool, error) {
 // downloadReleaseAsset 让普通更新走公开下载地址，让 draft 烟测通过 GitHub API
 // 下载受保护资产；两条路径最终仍复用相同的大小限制、checksum 和原子替换。
 func downloadReleaseAsset(version string, filename string) (string, error) {
+	if !stableUpdateReleaseTagPattern.MatchString(version) {
+		return "", fmt.Errorf("release version %q 必须是 vX.Y.Z 格式", version)
+	}
 	tag, overridden, err := updateReleaseTagOverride()
 	if err != nil {
 		return "", err
 	}
 	if !overridden || tag != version {
-		return downloadFile(fmt.Sprintf("https://github.com/%s/releases/download/%s/%s", githubRepo, version, filename))
+		assetURL, err := releaseAssetURLForSource(releaseSourceGitHub, version, filename)
+		if err != nil {
+			return "", err
+		}
+		return downloadFile(assetURL)
 	}
 	assetURL, err := githubReleaseAssetAPIURL(version, filename)
 	if err != nil {
@@ -305,18 +312,17 @@ func findGitHubReleaseAssetAPIURL(release githubRelease, version string, filenam
 }
 
 func releaseTagFromLatestRedirect(location string) (string, error) {
-	location = strings.TrimSpace(location)
-	const marker = "/releases/tag/"
-	idx := strings.LastIndex(location, marker)
-	if idx < 0 {
-		return "", fmt.Errorf("missing release tag in redirect %q", location)
+	parsed, err := url.Parse(strings.TrimSpace(location))
+	if err != nil || parsed.Scheme != "https" || !strings.EqualFold(parsed.Host, "github.com") || parsed.User != nil {
+		return "", fmt.Errorf("invalid GitHub release redirect %q", location)
 	}
-	tag := strings.TrimSpace(location[idx+len(marker):])
-	if cut := strings.IndexAny(tag, "?#"); cut >= 0 {
-		tag = tag[:cut]
+	expectedPrefix := "/" + githubRepo + "/releases/tag/"
+	if !strings.HasPrefix(parsed.Path, expectedPrefix) {
+		return "", fmt.Errorf("unexpected release redirect path %q", parsed.Path)
 	}
-	if tag == "" {
-		return "", fmt.Errorf("empty release tag in redirect %q", location)
+	tag := strings.TrimSpace(strings.TrimPrefix(parsed.Path, expectedPrefix))
+	if !stableUpdateReleaseTagPattern.MatchString(tag) {
+		return "", fmt.Errorf("invalid release tag %q in redirect %q", tag, location)
 	}
 	return tag, nil
 }

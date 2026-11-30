@@ -173,3 +173,32 @@ func TestValidateCredentialsPermissionErrorUsesUnifiedClassifier(t *testing.T) {
 		t.Fatalf("ValidateCredentials error=%v, want unified permission error", err)
 	}
 }
+
+func TestFetchBotOpenIDParsesBotInfo(t *testing.T) {
+	oldTokenURL, oldInfoURL := tenantTokenURL, feishuBotInfoURL
+	defer func() {
+		tenantTokenURL = oldTokenURL
+		feishuBotInfoURL = oldInfoURL
+	}()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			_, _ = w.Write([]byte(`{"code":0,"msg":"ok","tenant_access_token":"t-secret"}`))
+		case "/bot":
+			if got := r.Header.Get("Authorization"); got != "Bearer t-secret" {
+				t.Fatalf("auth=%q", got)
+			}
+			_, _ = w.Write([]byte(`{"code":0,"msg":"ok","bot":{"open_id":"ou_bot_self"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	tenantTokenURL = server.URL + "/token"
+	feishuBotInfoURL = server.URL + "/bot"
+
+	openID, err := FetchBotOpenID(context.Background(), Credentials{AppID: "cli_a", AppSecret: "secret"})
+	if err != nil || openID != "ou_bot_self" {
+		t.Fatalf("openID=%q err=%v, want ou_bot_self", openID, err)
+	}
+}

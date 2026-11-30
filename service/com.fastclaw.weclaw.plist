@@ -14,9 +14,16 @@
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>UMask</key>
+    <integer>63</integer>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+    </dict>
     <key>StandardOutPath</key>
-    <string>/tmp/weclaw.log</string>
+    <string>/path/to/home/Library/Logs/weclaw.log</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/weclaw.log</string>
+    <string>/path/to/home/Library/Logs/weclaw.log</string>
 </dict>
 </plist>

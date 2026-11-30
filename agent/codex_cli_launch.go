@@ -4,8 +4,9 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
+
+	"github.com/fastclaw-ai/weclaw/codexauth"
 )
 
 // CodexCLILaunchOptions describes one interactive CLI frontend attached to the
@@ -140,6 +141,10 @@ func (a *ACPAgent) PrepareCodexCLILaunch(ctx context.Context, opts CodexCLILaunc
 		return CodexCLILaunch{}, err
 	}
 	if officialDaemon {
+		codexHome, err := codexauth.ResolveCodexHome(a.env, a.runAs.User)
+		if err != nil {
+			return CodexCLILaunch{}, fmt.Errorf("resolve CODEX_HOME for official daemon: %w", err)
+		}
 		action := "version"
 		if !exists {
 			action = "start"
@@ -151,12 +156,12 @@ func (a *ACPAgent) PrepareCodexCLILaunch(ctx context.Context, opts CodexCLILaunc
 		if err != nil {
 			return CodexCLILaunch{}, err
 		}
-		if filepath.Clean(output.ManagedCodexPath) != filepath.Clean(command) {
+		if !codexDaemonManagedBinaryPathMatches(codexHome, output.ManagedCodexPath) {
 			return CodexCLILaunch{}, fmt.Errorf(
-				"%w: managed Codex path=%s, expected=%s",
+				"%w: managed Codex path=%s, expected under %s",
 				errCodexDaemonUnmanaged,
 				output.ManagedCodexPath,
-				command,
+				codexHome,
 			)
 		}
 		if err := a.preflightCodexHostConflicts(ctx, output.PID); err != nil {

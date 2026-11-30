@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 )
@@ -23,18 +24,23 @@ type toolRequestUserInputResult struct {
 	Answers map[string]toolRequestUserInputAnswer `json:"answers"`
 }
 
-func (a *ACPAgent) handleToolUserInputRequest(msg rpcResponse) error {
+func (a *ACPAgent) prepareToolUserInputRequest(msg rpcResponse) (func(), error) {
 	if msg.ID == nil {
-		return fmt.Errorf("user input server request has no id")
+		return nil, fmt.Errorf("user input server request has no id")
 	}
+	requestID := *msg.ID
 	var params toolRequestUserInputParams
 	if err := json.Unmarshal(msg.Params, &params); err != nil {
-		return a.writeRPCServerError(*msg.ID, rpcInvalidParams, "Invalid requestUserInput params")
+		return func() {
+			if err := a.writeRPCServerError(requestID, rpcInvalidParams, "Invalid requestUserInput params"); err != nil {
+				log.Printf("[acp] failed to respond to user input request: %v", err)
+			}
+		}, nil
 	}
 	threadID := strings.TrimSpace(params.ThreadID)
 	turnID := strings.TrimSpace(params.TurnID)
 	itemID := strings.TrimSpace(params.ItemID)
-	request := UserInputRequest{RequestID: strconv.FormatInt(*msg.ID, 10)}
+	request := UserInputRequest{RequestID: strconv.FormatInt(requestID, 10)}
 	for _, wire := range params.Questions {
 		request.Questions = append(request.Questions, UserInputQuestion{
 			ID: strings.TrimSpace(wire.ID), Header: strings.TrimSpace(wire.Header),
@@ -42,10 +48,18 @@ func (a *ACPAgent) handleToolUserInputRequest(msg rpcResponse) error {
 		})
 	}
 	if threadID == "" || turnID == "" || itemID == "" {
-		return a.writeRPCServerError(*msg.ID, rpcInvalidParams, "Invalid requestUserInput route")
+		return func() {
+			if err := a.writeRPCServerError(requestID, rpcInvalidParams, "Invalid requestUserInput route"); err != nil {
+				log.Printf("[acp] failed to respond to user input request: %v", err)
+			}
+		}, nil
 	}
 	if err := validateCodexDesktopQuestions(request); err != nil {
-		return a.writeRPCServerError(*msg.ID, rpcInvalidParams, "Invalid requestUserInput questions")
+		return func() {
+			if err := a.writeRPCServerError(requestID, rpcInvalidParams, "Invalid requestUserInput questions"); err != nil {
+				log.Printf("[acp] failed to respond to user input request: %v", err)
+			}
+		}, nil
 	}
 
 	event := &codexTurnEvent{
@@ -61,7 +75,7 @@ func (a *ACPAgent) handleToolUserInputRequest(msg rpcResponse) error {
 			result.Answers[questionID] = toolRequestUserInputAnswer{Answers: append([]string(nil), values...)}
 		}
 		err := a.writeRPCServerResponse(rpcServerResponse{
-			JSONRPC: "2.0", ID: *msg.ID, Result: result,
+			JSONRPC: "2.0", ID: requestID, Result: result,
 		})
 		if err == nil {
 			a.forgetPendingCodexInteraction(threadID, event)
@@ -69,5 +83,5 @@ func (a *ACPAgent) handleToolUserInputRequest(msg rpcResponse) error {
 		return err
 	}
 	a.dispatchToTurnCh(threadID, event)
-	return nil
+	return nil, nil
 }

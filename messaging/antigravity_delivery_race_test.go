@@ -192,3 +192,139 @@ func TestAntigravityRevocationBarrierStopsInFlightResult(t *testing.T) {
 		t.Fatalf("old observer delivered after revocation: %+v", results)
 	}
 }
+
+func TestAntigravityInFlightDeliveryDoesNotBlockOtherUsersClear(t *testing.T) {
+	routeA := "feishu:bot:tenant:dm:chat-a:user-a"
+	routeB := "feishu:bot:tenant:dm:chat-b:user-b"
+	msgA := antigravityTestMessage(routeA)
+	msgA.UserID = "user-a"
+	msgA.ChatID = "chat-a"
+	msgB := antigravityTestMessage(routeB)
+	msgB.UserID = "user-b"
+	msgB.ChatID = "chat-b"
+
+	baseA := newAntigravityFakeReplier(platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: "bot", ChatID: "chat-a"})
+	replyA := &blockingOpenReplier{antigravityFakeReplier: baseA, started: make(chan struct{}), finished: make(chan struct{})}
+	replyB := newAntigravityFakeReplier(platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: "bot", ChatID: "chat-b"})
+
+	client := &antigravityFakeClient{conversations: []antigravity.Conversation{
+		{ID: "conv-a", Title: "Alpha"},
+		{ID: "conv-b", Title: "Beta"},
+	}}
+	client.observeFn = func(conversationID, fileID string, offset int64) (antigravity.ObserveResult, error) {
+		if conversationID == "conv-a" {
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_RUNNING"},
+				Events:       []antigravity.Event{{Kind: antigravity.EventProgress, Text: "progress"}},
+				NextFileID:   "f1", NextOffset: offset + 1,
+			}, nil
+		}
+		return antigravity.ObserveResult{
+			Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+			NextFileID:   "f1", NextOffset: offset,
+		}, nil
+	}
+	h := newAntigravityTestHandler(client)
+	defer h.StopAntigravityObservers()
+	h.installAntigravityBinding(msgA, routeA, replyA, client.conversations[0], antigravity.Baseline{})
+	select {
+	case <-replyA.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("User A OpenStream was not reached")
+	}
+
+	h.installAntigravityBinding(msgB, routeB, replyB, client.conversations[1], antigravity.Baseline{})
+	doneB := make(chan struct{})
+	go func() {
+		h.clearAntigravityBinding("bot", routeB)
+		close(doneB)
+	}()
+	select {
+	case <-doneB:
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("User B clearAntigravityBinding blocked behind User A's Feishu HTTP I/O")
+	}
+}
+
+func TestAntigravityAccessRevocationAndReloadDetachObserver(t *testing.T) {
+	for _, viaReload := range []bool{false, true} {
+		name := "refreshFeishuAccountAccess"
+		if viaReload {
+			name = "ReconcilePlatformAccess"
+		}
+		t.Run(name, func(t *testing.T) {
+			route := "feishu:bot:tenant:dm:chat:user"
+			msg := antigravityTestMessage(route)
+			msg.UserAliases = []string{"union_1"}
+			base := newAntigravityFakeReplier(platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: msg.AccountID, ChatID: msg.ChatID})
+			reply := &blockingResultReplier{antigravityFakeReplier: base, started: make(chan struct{}), finished: make(chan struct{})}
+			fakePlatform := &antigravityFakePlatform{
+				name: platform.PlatformFeishu, account: msg.AccountID, reply: reply,
+				access: platform.NewAccessControl([]string{"union_1"}),
+			}
+			registry := platform.NewRegistry([]platform.RegistryEntry{{
+				Platform: fakePlatform, Access: platform.NewAccessControl([]string{"union_1"}),
+			}})
+			authorized, ok := registry.AuthorizeIncomingMessage(msg)
+			if !ok {
+				t.Fatal("message must authorize")
+			}
+			h := newAntigravityTestHandler(&antigravityFakeClient{})
+			h.SetPlatformRegistry(registry)
+			observer := h.installAntigravityBinding(authorized, route, reply, antigravity.Conversation{ID: "conv-a", Title: "Alpha"}, antigravity.Baseline{})
+			go observer.deliverTurn("in-flight answer", 0)
+			select {
+			case <-reply.started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("SendResultIdempotent was not reached")
+			}
+			if viaReload {
+				registry.UpdateAccessForAccount(platform.PlatformFeishu, msg.AccountID, []string{"someone-else"})
+				h.ReconcilePlatformAccess(platform.PlatformFeishu, msg.AccountID)
+			} else {
+				h.refreshFeishuAccountAccess(msg.AccountID, []string{"someone-else"})
+			}
+			select {
+			case <-reply.finished:
+			case <-time.After(time.Second):
+				t.Fatal("revocation did not cancel in-flight Antigravity delivery")
+			}
+			select {
+			case <-observer.done:
+			case <-time.After(time.Second):
+				t.Fatal("revoked Antigravity observer goroutine did not exit")
+			}
+			if h.hasAntigravityBinding(msg.AccountID, route) {
+				t.Fatal("revocation must remove Antigravity binding")
+			}
+		})
+	}
+}
+
+type wrappedCardReplier struct {
+	platform.Replier
+	inner platform.Replier
+}
+
+func (w *wrappedCardReplier) ProgressReplier() platform.Replier {
+	return w.inner
+}
+
+func TestAntigravityBindingUnwrapsProgressReplierProvider(t *testing.T) {
+	route := "feishu:bot:tenant:dm:oc_dm:user"
+	msg := antigravityTestMessage(route)
+	msg.ChatID = "" // Simulate Feishu card callback omitting Context.OpenChatID.
+	expectedRoute := platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: "bot", ChatID: "oc_dm"}
+	base := newAntigravityFakeReplier(expectedRoute)
+	wrapped := &wrappedCardReplier{Replier: newAntigravityFakeReplier(platform.DeliveryRoute{}), inner: base}
+	h := newAntigravityTestHandler(&antigravityFakeClient{})
+	defer h.StopAntigravityObservers()
+
+	observer := h.installAntigravityBinding(msg, route, wrapped, antigravity.Conversation{ID: "conv-a", Title: "Alpha"}, antigravity.Baseline{})
+	if observer.deliveryRoute != expectedRoute {
+		t.Fatalf("deliveryRoute=%+v, want unwrapped %+v", observer.deliveryRoute, expectedRoute)
+	}
+	if observer.fallbackReply != base {
+		t.Fatal("fallbackReply must store unwrapped base replier")
+	}
+}

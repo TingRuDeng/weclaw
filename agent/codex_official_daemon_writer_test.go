@@ -84,3 +84,39 @@ func TestOfficialDaemonReconcileRejectsDifferentTurnDuringActiveWriter(t *testin
 		t.Fatal("mismatched observer must not bind a second conversation")
 	}
 }
+
+func TestOfficialDaemonReconcileAllowsTurnRolloverAndRejectsStaleTerminalWithoutConflict(t *testing.T) {
+	probe := &codexDesktopOwnerProbeFake{socketExists: true, processExists: true}
+	a := newACPAgent(ACPAgentConfig{
+		Command: "codex", Args: []string{"app-server"},
+		CodexHostMode: "daemon", CodexDesktopBridge: true,
+		StateFile: filepath.Join(t.TempDir(), "state.json"),
+	}, acpAgentOptions{desktopProbe: probe})
+	a.setCodexRuntimeMode(CodexRuntimeWeClaw)
+
+	first := remoteCodexRuntimeRequest("thread-1", "route-1", 1)
+	if _, err := a.codexOwners.activateRuntime(first, CodexRuntimeWeClaw, CodexThreadState{
+		ThreadID: "thread-1", Active: true, ActiveTurnID: "turn-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 没有本地 writer lease 时，其他前端发起的 turn-2 应平滑推进而不是进入 conflict。
+	binding, err := a.ReconcileCodexObservedTurn(context.Background(), first, CodexThreadState{
+		ThreadID: "thread-1", Active: true, ActiveTurnID: "turn-2",
+	})
+	if err != nil || binding.Runtime != CodexRuntimeWeClaw || !binding.State.Active || binding.State.ActiveTurnID != "turn-2" {
+		t.Fatalf("binding=%#v err=%v, want smooth active rollover to turn-2", binding, err)
+	}
+
+	// turn-1 的迟到 terminal 观察不能覆盖 turn-2，也不能污染为 CodexRuntimeConflict。
+	_, staleErr := a.ReconcileCodexObservedTurn(context.Background(), first, CodexThreadState{
+		ThreadID: "thread-1", Active: false, LastTurnID: "turn-1", LastTurnStatus: "completed",
+	})
+	if !errors.Is(staleErr, ErrCodexControlChanged) || errors.Is(staleErr, ErrCodexRuntimeConflict) {
+		t.Fatalf("staleErr=%v, want ErrCodexControlChanged without conflict", staleErr)
+	}
+	if current, ok := a.codexOwners.threadBinding("thread-1"); !ok || current.Runtime != CodexRuntimeWeClaw || current.State.ActiveTurnID != "turn-2" {
+		t.Fatalf("after stale terminal binding=%#v", current)
+	}
+}

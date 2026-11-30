@@ -23,6 +23,7 @@ type daemonLogWriter struct {
 	rebind  func(*os.File) error
 	file    *os.File
 	size    int64
+	closed  bool
 }
 
 func newDaemonLogWriter(path string, max int64, backups int, rebind func(*os.File) error) (*daemonLogWriter, error) {
@@ -36,10 +37,21 @@ func newDaemonLogWriter(path string, max int64, backups int, rebind func(*os.Fil
 func (w *daemonLogWriter) Write(data []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.closed {
+		return 0, os.ErrClosed
+	}
+	if w.file == nil {
+		if err := w.openLocked(); err != nil {
+			return 0, err
+		}
+	}
 	if w.max > 0 && w.size+int64(len(data)) > w.max {
 		if err := w.rotateLocked(); err != nil {
 			return 0, err
 		}
+	}
+	if w.file == nil {
+		return 0, os.ErrClosed
 	}
 	n, err := w.file.Write(data)
 	w.size += int64(n)
@@ -49,6 +61,7 @@ func (w *daemonLogWriter) Write(data []byte) (int, error) {
 func (w *daemonLogWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.closed = true
 	if w.file == nil {
 		return nil
 	}

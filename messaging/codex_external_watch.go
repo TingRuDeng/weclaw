@@ -53,6 +53,11 @@ func (h *Handler) superviseExternalCodexWatch(
 	if readyErr, _ := runtime.control.readyResult(); readyErr != nil {
 		return result
 	}
+	if runtime.ctx.Err() != nil || runtime.task.shouldPreserveRecoveryOnDrain() {
+		result.Err = firstNonNilError(result.Err, runtime.ctx.Err())
+		result.Terminal = false
+		return result
+	}
 	runtime.task.markCodexDisconnected()
 	return h.watchCodexAfterRuntimeDisconnect(runtime.ctx, externalCodexWatchRequest{
 		agent: runtime.opts.agent, routeUserID: runtime.opts.routeUserID,
@@ -67,6 +72,9 @@ func (h *Handler) watchCodexAfterRuntimeDisconnect(ctx context.Context, req exte
 	ticker := time.NewTicker(codexRolloutPollInterval)
 	defer ticker.Stop()
 	for {
+		if ctx.Err() != nil {
+			return codexExternalWatchResult{Err: ctx.Err(), Source: "supervisor"}
+		}
 		state, found, err := h.bootstrapCodexRolloutAfterDisconnect(req.threadID, req.turnID)
 		if err != nil {
 			return classifyCodexWatchResult("", err, "rollout")
@@ -128,7 +136,9 @@ func (h *Handler) watchRolloutOrReconnect(ctx context.Context, req externalCodex
 				return result, result.Terminal
 			}
 		case <-ctx.Done():
-			return codexExternalWatchResult{Err: ctx.Err(), Source: "supervisor"}, false
+			cancel()
+			<-resultCh
+			return codexExternalWatchResult{Err: ctx.Err(), Source: "supervisor"}, true
 		}
 	}
 }

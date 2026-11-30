@@ -274,11 +274,19 @@ func (s *Server) handleListConversations(writer http.ResponseWriter, request *ht
 
 func (s *Server) handleGetConversation(writer http.ResponseWriter, request *http.Request) {
 	conversationID := request.PathValue("id")
+	if err := validateConversationID(conversationID); err != nil {
+		s.writeError(writer, http.StatusBadRequest, err)
+		return
+	}
 	ctx, cancel := context.WithTimeout(request.Context(), defaultRequestTimeout)
 	defer cancel()
 	upstream, err := s.service.GetConversation(ctx, conversationID)
 	if err != nil {
 		s.writeError(writer, http.StatusBadGateway, err)
+		return
+	}
+	if strings.TrimSpace(upstream.ID) == "" {
+		s.writeError(writer, http.StatusBadGateway, fmt.Errorf("upstream returned empty conversation id"))
 		return
 	}
 	baseline, err := s.baselineFor(conversationID)
@@ -312,6 +320,10 @@ func (s *Server) handleCreateConversation(writer http.ResponseWriter, request *h
 		s.writeError(writer, http.StatusBadGateway, err)
 		return
 	}
+	if strings.TrimSpace(upstream.ID) == "" {
+		s.writeError(writer, http.StatusBadGateway, fmt.Errorf("upstream returned empty conversation id"))
+		return
+	}
 	writeJSON(writer, http.StatusOK, conversationResponse{
 		protocolEnvelope: s.envelope(), Conversation: s.conversationView(upstream),
 		Baseline: Baseline{Offset: 0, LatestReply: ""},
@@ -320,6 +332,10 @@ func (s *Server) handleCreateConversation(writer http.ResponseWriter, request *h
 
 func (s *Server) handleSendMessage(writer http.ResponseWriter, request *http.Request) {
 	conversationID := request.PathValue("id")
+	if err := validateConversationID(conversationID); err != nil {
+		s.writeError(writer, http.StatusBadRequest, err)
+		return
+	}
 	var body struct {
 		Content string `json:"content"`
 	}
@@ -346,6 +362,10 @@ func (s *Server) handleSendMessage(writer http.ResponseWriter, request *http.Req
 
 func (s *Server) handleObserve(writer http.ResponseWriter, request *http.Request) {
 	conversationID := request.PathValue("id")
+	if err := validateConversationID(conversationID); err != nil {
+		s.writeError(writer, http.StatusBadRequest, err)
+		return
+	}
 	var body struct {
 		FileID string `json:"file_id"`
 		Offset int64  `json:"offset"`

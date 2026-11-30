@@ -22,7 +22,10 @@ const (
 
 var feishuValidationHTTPClient = &http.Client{Timeout: feishuSDKRequestTimeout}
 
-var tenantTokenURL = "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"
+var (
+	tenantTokenURL   = "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"
+	feishuBotInfoURL = "https://open.feishu.cn/open-apis/bot/v3/info"
+)
 
 // Credentials 保存飞书应用凭证，禁止写入普通 config.json。
 type Credentials struct {
@@ -96,41 +99,91 @@ func LoadCredentialsWithSourceForBot(name string) (CredentialRecord, error) {
 
 // ValidateCredentials 调用飞书 tenant token 接口校验 app_id/app_secret 是否有效。
 func ValidateCredentials(ctx context.Context, creds Credentials) error {
+	_, err := fetchTenantAccessToken(ctx, creds)
+	return err
+}
+
+func fetchTenantAccessToken(ctx context.Context, creds Credentials) (string, error) {
 	if err := validateLocalCredentials(creds); err != nil {
-		return err
+		return "", err
 	}
 	body, err := json.Marshal(map[string]string{
 		"app_id":     creds.AppID,
 		"app_secret": creds.AppSecret,
 	})
 	if err != nil {
-		return fmt.Errorf("marshal feishu validation request: %w", err)
+		return "", fmt.Errorf("marshal feishu validation request: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tenantTokenURL, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("create feishu validation request: %w", err)
+		return "", fmt.Errorf("create feishu validation request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 
 	resp, err := feishuValidationHTTPClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("validate feishu credentials: %w", err)
+		return "", fmt.Errorf("validate feishu credentials: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("validate feishu credentials: http status %d", resp.StatusCode)
+		return "", fmt.Errorf("validate feishu credentials: http status %d", resp.StatusCode)
+	}
+	var result struct {
+		Code              int    `json:"code"`
+		Msg               string `json:"msg"`
+		TenantAccessToken string `json:"tenant_access_token"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return "", fmt.Errorf("decode feishu validation response: %w", err)
+	}
+	if result.Code != 0 {
+		return "", formatFeishuAPIError(creds.AppID, result.Code, result.Msg)
+	}
+	return strings.TrimSpace(result.TenantAccessToken), nil
+}
+
+// FetchBotOpenID 获取当前飞书机器人的 open_id，用于在多机器人群聊中精确识别 @ 自己。
+func FetchBotOpenID(ctx context.Context, creds Credentials) (string, error) {
+	token, err := fetchTenantAccessToken(ctx, creds)
+	if err != nil {
+		return "", err
+	}
+	return fetchBotOpenIDWithToken(ctx, token)
+}
+
+func fetchBotOpenIDWithToken(ctx context.Context, token string) (string, error) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", fmt.Errorf("empty tenant access token")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feishuBotInfoURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("create feishu bot info request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := feishuValidationHTTPClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("fetch feishu bot info: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return "", fmt.Errorf("fetch feishu bot info: http status %d", resp.StatusCode)
 	}
 	var result struct {
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
+		Bot  struct {
+			OpenID string `json:"open_id"`
+		} `json:"bot"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return fmt.Errorf("decode feishu validation response: %w", err)
+		return "", fmt.Errorf("decode feishu bot info: %w", err)
 	}
 	if result.Code != 0 {
-		return formatFeishuAPIError(creds.AppID, result.Code, result.Msg)
+		return "", fmt.Errorf("feishu bot info error (code=%d): %s", result.Code, result.Msg)
 	}
-	return nil
+	return strings.TrimSpace(result.Bot.OpenID), nil
 }
 
 func writeCredentialsFile(path string, creds Credentials) error {

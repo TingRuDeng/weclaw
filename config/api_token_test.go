@@ -151,3 +151,22 @@ func TestEnsureAPITokenDoesNotPersistEnvironmentOverride(t *testing.T) {
 		t.Fatalf("runtime token=%q, want environment override", loaded.APIToken)
 	}
 }
+
+func TestWhitespaceWECLAWAPITokenDoesNotClearPersistedToken(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("WECLAW_HOME", home)
+
+	persistedToken, err := ensureAPITokenWithReader(strings.NewReader(strings.Repeat("d", 32)))
+	if err != nil {
+		t.Fatalf("ensureAPITokenWithReader: %v", err)
+	}
+	t.Setenv("WECLAW_API_TOKEN", "  \n\t  ")
+
+	loaded, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.APIToken != persistedToken {
+		t.Fatalf("loaded.APIToken=%q, want persisted %q", loaded.APIToken, persistedToken)
+	}
+}

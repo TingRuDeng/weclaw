@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fastclaw-ai/weclaw/agent"
 	"github.com/fastclaw-ai/weclaw/internal/antigravity"
 	"github.com/fastclaw-ai/weclaw/platform"
 )
@@ -355,6 +356,64 @@ func TestAntigravityKnownAgentCommandsClearBinding(t *testing.T) {
 				t.Fatalf("%s must clear the Antigravity binding", command)
 			}
 			h.StopAntigravityObservers()
+		})
+	}
+}
+
+func TestIsFeishuPrivateMessageRejectsMismatchedDMRouteChatOrUser(t *testing.T) {
+	route := "feishu:bot:tenant:dm:oc_dm:ou_alice"
+	if !isFeishuPrivateMessage(platform.IncomingMessage{
+		Platform: platform.PlatformFeishu, AccountID: "bot", ChatID: "oc_dm", UserID: "ou_alice",
+		Route: platform.SessionRoute{Key: route},
+	}, route) {
+		t.Fatal("matching DM route must be allowed as private")
+	}
+	if isFeishuPrivateMessage(platform.IncomingMessage{
+		Platform: platform.PlatformFeishu, AccountID: "bot", ChatID: "oc_group", UserID: "ou_alice",
+		Route:    platform.SessionRoute{Key: route},
+		Metadata: map[string]string{"feishu_chat_type": "p2p"},
+	}, route) {
+		t.Fatal("mismatched ChatID must reject private check even if route contains :dm:")
+	}
+	if isFeishuPrivateMessage(platform.IncomingMessage{
+		Platform: platform.PlatformFeishu, AccountID: "bot", ChatID: "oc_dm", UserID: "ou_bob",
+		Route: platform.SessionRoute{Key: route},
+	}, route) {
+		t.Fatal("mismatched UserID must reject private check")
+	}
+}
+
+func TestAntigravityPlainTextWithUnknownAtPrefixRoutesToAntigravity(t *testing.T) {
+	route := "feishu:bot:tenant:dm:chat:user"
+	msg := antigravityTestMessage(route)
+	for _, body := range []string{"@Test why does this fail?", "@decorator"} {
+		t.Run(body, func(t *testing.T) {
+			defaultAg := &fakeAgent{
+				reply: "default-reply",
+				info:  agent.AgentInfo{Name: "codex", Type: "test"},
+			}
+			client := &antigravityFakeClient{
+				conversations: []antigravity.Conversation{{ID: "conv-a", RunState: "RUN_STATE_IDLE"}},
+				baselines:     map[string]antigravity.Baseline{"conv-a": {HasHistory: true}},
+			}
+			h := newAntigravityTestHandler(client)
+			h.SetDefaultAgent("codex", defaultAg)
+			defer h.StopAntigravityObservers()
+			reply := newAntigravityFakeReplier(platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: msg.AccountID, ChatID: msg.ChatID})
+			h.installAntigravityBinding(msg, route, reply, client.conversations[0], antigravity.Baseline{HasHistory: true})
+
+			h.dispatchParsedAgentMessage(platformMessageRuntime{
+				ctx: context.Background(), msg: msg, reply: reply, routeUserID: route, text: body,
+			})
+			defaultAg.mu.Lock()
+			defaultCalled := defaultAg.chatCalled
+			defaultAg.mu.Unlock()
+			if defaultCalled {
+				t.Fatalf("message %q leaked to default agent instead of Antigravity", body)
+			}
+			if len(client.snapshotSent()) != 1 {
+				t.Fatalf("sent=%+v, want forwarded to Antigravity", client.snapshotSent())
+			}
 		})
 	}
 }

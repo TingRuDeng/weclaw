@@ -53,11 +53,12 @@ func runWeb(cmd *cobra.Command, args []string) error {
 	}
 
 	srv := web.NewServer(web.Options{Addr: addr, Token: token, AllowInsecureHTTP: webAllowInsecureHTTPFlag})
-	if err := srv.Validate(); err != nil {
+	ln, err := srv.Listen()
+	if err != nil {
 		return err
 	}
 
-	panelURL := webPanelURL(srv.Addr(), token)
+	panelURL := webPanelURL(ln.Addr().String(), token)
 	fmt.Printf("WeClaw 配置面板: %s\n", panelURL)
 	fmt.Println("按 Ctrl+C 停止。")
 	if !webNoOpenFlag {
@@ -66,7 +67,7 @@ func runWeb(cmd *cobra.Command, args []string) error {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	return srv.Run(ctx)
+	return srv.Serve(ctx, ln)
 }
 
 // webPanelURL 把 token 放入 fragment；fragment 不会随 HTTP 请求发送到服务端或代理日志。
@@ -95,5 +96,7 @@ func openBrowser(url string) {
 		name, args = "xdg-open", []string{url}
 	}
 	cmd := exec.Command(name, args...)
-	_ = cmd.Start()
+	if err := cmd.Start(); err == nil {
+		go func() { _ = cmd.Wait() }()
+	}
 }
