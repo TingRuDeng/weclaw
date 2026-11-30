@@ -31,7 +31,7 @@ func resolveWeclawFile(name string) (string, error) {
 const (
 	gracefulStopChecks   = 20
 	gracefulStopInterval = 500 * time.Millisecond
-	daemonReadyTimeout   = 10 * time.Second
+	daemonReadyTimeout   = 30 * time.Second
 	daemonReadyFDEnv     = "WECLAW_DAEMON_READY_FD"
 )
 

@@ -163,6 +163,171 @@ func TestOpenclawACPConfigKeepsSecretsOutOfArgs(t *testing.T) {
 	}
 }
 
+// TestLoginShellBatchWhichCommandPassesBinariesAsArgs 验证批量探测通过位置参数传递二进制名，不拼入脚本文本。
+func TestLoginShellBatchWhichCommandPassesBinariesAsArgs(t *testing.T) {
+	binaries := []string{"missing; echo injected", "claude-agent-acp"}
+
+	cmd := loginShellBatchWhichCommand(context.Background(), "zsh", binaries)
+
+	if len(cmd.Args) != 4+len(binaries) {
+		t.Fatalf("login shell args=%#v, want script, separator, and %d binaries", cmd.Args, len(binaries))
+	}
+	script := cmd.Args[2]
+	if !strings.Contains(script, `"$@"`) {
+		t.Fatalf("script=%q, want positional parameter lookup", script)
+	}
+	for _, binary := range binaries {
+		if strings.Contains(script, binary) {
+			t.Fatalf("script=%q contains binary %q", script, binary)
+		}
+	}
+	for index, binary := range binaries {
+		if got := cmd.Args[4+index]; got != binary {
+			t.Fatalf("binary arg[%d]=%q, want %q; args=%#v", index, got, binary, cmd.Args)
+		}
+	}
+}
+
+// TestDetectConfiguredAgentsBatchesLoginShellLookups 验证多个未安装候选只触发一次登录 shell，
+// 并忽略 shell 噪声、alias 与非绝对路径。
+func TestDetectConfiguredAgentsBatchesLoginShellLookups(t *testing.T) {
+	restoreDetectLookPath := detectLookPath
+	restoreBatchCommand := loginShellBatchWhichCommand
+	restoreWhichCommand := loginShellWhichCommand
+	t.Cleanup(func() {
+		detectLookPath = restoreDetectLookPath
+		loginShellBatchWhichCommand = restoreBatchCommand
+		loginShellWhichCommand = restoreWhichCommand
+	})
+	detectLookPath = nil
+	t.Setenv("WECLAW_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("OPENCLAW_GATEWAY_URL", "")
+	t.Setenv("OPENCLAW_GATEWAY_TOKEN", "")
+	t.Setenv("OPENCLAW_GATEWAY_PASSWORD", "")
+	t.Setenv("PATH", t.TempDir())
+
+	batchCalls := 0
+	var batchBinaries []string
+	output := strings.Join([]string{
+		"Welcome to zsh",
+		"__WECLAW_BIN__\tagent\t/fake/bin/agent",
+		"__WECLAW_BIN__\tkimi\talias kimi='kimi --acp'",
+		"__WECLAW_BIN__\tqwen\trelative/bin/qwen",
+		"__WECLAW_BIN__\tclaude-agent-acp\t/fake/bin/claude-agent-acp",
+		"__WECLAW_BIN__\tclaude\t/fake/bin/claude",
+		"__WECLAW_BIN__\tunrequested\t/fake/bin/unrequested",
+	}, "\n") + "\n"
+	loginShellBatchWhichCommand = func(ctx context.Context, _ string, binaries []string) *exec.Cmd {
+		batchCalls++
+		batchBinaries = append([]string(nil), binaries...)
+		return exec.CommandContext(ctx, "/bin/sh", "-c", `printf '%s' "$1"`, "_", output)
+	}
+	loginShellCalls := 0
+	loginShellWhichCommand = func(ctx context.Context, _, _ string) *exec.Cmd {
+		loginShellCalls++
+		return exec.CommandContext(ctx, "/bin/sh", "-c", "exit 1")
+	}
+
+	cfg := DefaultConfig()
+	DetectAndConfigure(cfg)
+
+	if batchCalls != 1 {
+		t.Fatalf("batch login shell calls=%d, want 1; binaries=%#v", batchCalls, batchBinaries)
+	}
+	if loginShellCalls != 0 {
+		t.Fatalf("per-binary login shell calls=%d, want 0", loginShellCalls)
+	}
+	if len(batchBinaries) < 2 {
+		t.Fatalf("batch binaries=%#v, want all missing candidates", batchBinaries)
+	}
+	if got := cfg.Agents["cursor"].Command; got != "/fake/bin/agent" {
+		t.Fatalf("cursor command=%q, want batch-resolved absolute path", got)
+	}
+	claude := cfg.Agents["claude"]
+	if claude.Command != "/fake/bin/claude-agent-acp" || claude.LocalCommand != "/fake/bin/claude" {
+		t.Fatalf("claude config=%#v, want batch-resolved adapter and local command", claude)
+	}
+	if _, ok := cfg.Agents["kimi"]; ok {
+		t.Fatal("alias output must not register kimi")
+	}
+	if _, ok := cfg.Agents["qwen"]; ok {
+		t.Fatal("relative output must not register qwen")
+	}
+}
+
+// TestDetectedLocalCommandUsesTestLookup 验证本地回退命令委托测试注入的解析函数。
+func TestDetectedLocalCommandUsesTestLookup(t *testing.T) {
+	restore := detectLookPath
+	t.Cleanup(func() { detectLookPath = restore })
+	detectLookPath = func(binary string) (string, error) {
+		if binary == "claude" {
+			return "/fake/bin/claude", nil
+		}
+		return "", fmt.Errorf("not found: %s", binary)
+	}
+
+	if got := detectedLocalCommand("claude"); got != "/fake/bin/claude" {
+		t.Fatalf("detectedLocalCommand(claude)=%q, want injected lookup result", got)
+	}
+	if got := detectedLocalCommand("codex"); got != "" {
+		t.Fatalf("detectedLocalCommand(codex)=%q, want empty", got)
+	}
+}
+
+// TestDetectConfiguredAgentsSkipsLoginShellWhenAllBinariesInPath 验证 PATH 命中全部候选时不做登录 shell 探测。
+func TestDetectConfiguredAgentsSkipsLoginShellWhenAllBinariesInPath(t *testing.T) {
+	restoreDetectLookPath := detectLookPath
+	restoreBatchCommand := loginShellBatchWhichCommand
+	t.Cleanup(func() {
+		detectLookPath = restoreDetectLookPath
+		loginShellBatchWhichCommand = restoreBatchCommand
+	})
+	detectLookPath = nil
+	t.Setenv("WECLAW_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("OPENCLAW_GATEWAY_URL", "")
+	t.Setenv("OPENCLAW_GATEWAY_TOKEN", "")
+	t.Setenv("OPENCLAW_GATEWAY_PASSWORD", "")
+
+	binDir := t.TempDir()
+	binaries := make([]string, 0, len(agentCandidates)+1)
+	seen := make(map[string]struct{})
+	for _, candidate := range agentCandidates {
+		if _, ok := seen[candidate.Binary]; ok {
+			continue
+		}
+		seen[candidate.Binary] = struct{}{}
+		binaries = append(binaries, candidate.Binary)
+	}
+	if _, ok := seen["claude"]; !ok {
+		binaries = append(binaries, "claude")
+	}
+	for _, binary := range binaries {
+		path := filepath.Join(binDir, binary)
+		if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir)
+
+	batchCalls := 0
+	loginShellBatchWhichCommand = func(ctx context.Context, _ string, _ []string) *exec.Cmd {
+		batchCalls++
+		return exec.CommandContext(ctx, "/bin/sh", "-c", "exit 1")
+	}
+
+	cfg := DefaultConfig()
+	DetectAndConfigure(cfg)
+
+	if batchCalls != 0 {
+		t.Fatalf("batch login shell calls=%d, want 0 when PATH resolves every candidate", batchCalls)
+	}
+	if got := cfg.Agents["kimi"].Command; got != filepath.Join(binDir, "kimi") {
+		t.Fatalf("kimi command=%q, want PATH-resolved executable", got)
+	}
+}
+
 func withAgentDetection(t *testing.T, paths map[string]string, probes map[string]bool) {
 	t.Helper()
 	oldLookPath := detectLookPath

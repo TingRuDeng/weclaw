@@ -45,7 +45,9 @@ type startPreparationOps struct {
 }
 
 // runStart 加载配置后按前台或后台模式进入对应启动流程。
-func runStart(cmd *cobra.Command, args []string) error {
+func runStart(cmd *cobra.Command, args []string) (retErr error) {
+	notifier := newDaemonReadyNotifierFromEnv()
+	defer notifier.NotifyError(&retErr)
 	daemonLog, err := configureDaemonLogging()
 	if err != nil {
 		return err
@@ -55,7 +57,9 @@ func runStart(cmd *cobra.Command, args []string) error {
 	}
 	start := runBackgroundStart
 	if foregroundFlag {
-		start = runForegroundStart
+		start = func(cfg *config.Config) error {
+			return runForegroundStartWithNotifier(cfg, notifier)
+		}
 	}
 	prepared, err := prepareConfiguredStart(cmd.Context(), start)
 	if err != nil {

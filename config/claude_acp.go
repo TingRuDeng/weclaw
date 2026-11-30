@@ -57,10 +57,15 @@ func (c *Config) PreflightClaudeACPAgents(opts ClaudeACPPreflightOptions) error 
 
 // detectedLocalCommand 返回 Claude 账号额度查询可选的本地回退命令，缺失不影响远程能力。
 func detectedLocalCommand(agentName string) string {
-	if agentName != "claude" {
+	return detectedLocalCommandWithLookup(agentName, defaultDetectLookPath)
+}
+
+// detectedLocalCommandWithLookup 使用给定解析函数返回 Claude 本地回退命令。
+func detectedLocalCommandWithLookup(agentName string, lookup func(string) (string, error)) string {
+	if agentName != "claude" || lookup == nil {
 		return ""
 	}
-	path, err := detectLookPath("claude")
+	path, err := lookup("claude")
 	if err != nil {
 		return ""
 	}

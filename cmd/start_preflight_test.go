@@ -1,11 +1,14 @@
 package cmd
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -308,6 +311,147 @@ func TestStartRejectsConcurrentUnprobedClaudeConfigChange(t *testing.T) {
 	if err := detectStartAgents(preflighted); err == nil {
 		t.Fatal("concurrently changed Claude config bypassed capability preflight")
 	}
+}
+
+// TestDaemonChildDetectStartAgentsSkipsAutoDetection 验证后台子进程不再触发全量自动探测。
+func TestDaemonChildDetectStartAgentsSkipsAutoDetection(t *testing.T) {
+	t.Setenv("WECLAW_HOME", t.TempDir())
+	t.Setenv(daemonChildEnv, "1")
+	binDir := t.TempDir()
+	adapter := filepath.Join(binDir, "claude-agent-acp")
+	for _, path := range []string{adapter, filepath.Join(binDir, "kimi")} {
+		if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir)
+
+	cfg := config.DefaultConfig()
+	cfg.Agents["claude"] = config.AgentConfig{Type: "acp", Command: adapter, Model: "sonnet"}
+	if err := config.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	preflighted, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := detectStartAgents(preflighted); err != nil {
+		t.Fatalf("detectStartAgents error=%v, want success without auto detection", err)
+	}
+	if _, ok := preflighted.Agents["kimi"]; ok {
+		t.Fatal("daemon child registered kimi through automatic detection")
+	}
+	loaded, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loaded.Agents["kimi"]; ok {
+		t.Fatal("daemon child persisted an automatically detected agent")
+	}
+}
+
+// TestDaemonChildDetectStartAgentsRejectsClaudeTamper 验证跳过自动探测后仍拒绝并发篡改的 Claude 配置。
+func TestDaemonChildDetectStartAgentsRejectsClaudeTamper(t *testing.T) {
+	t.Setenv("WECLAW_HOME", t.TempDir())
+	t.Setenv(daemonChildEnv, "1")
+	binDir := t.TempDir()
+	adapter := filepath.Join(binDir, "claude-agent-acp")
+	if err := os.WriteFile(adapter, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+
+	cfg := config.DefaultConfig()
+	cfg.Agents["claude"] = config.AgentConfig{Type: "acp", Command: adapter, Model: "sonnet"}
+	if err := config.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	preflighted, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Update(func(latest *config.Config) error {
+		changed := latest.Agents["claude"]
+		changed.Model = "opus"
+		latest.Agents["claude"] = changed
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := detectStartAgents(preflighted); err == nil {
+		t.Fatal("daemon child accepted Claude config changed after parent preflight")
+	}
+}
+
+// TestRunStartNotifiesDaemonReadyPipeOnEarlyFailure 验证入口阶段失败通过就绪管道返回具体原因。
+func TestRunStartNotifiesDaemonReadyPipeOnEarlyFailure(t *testing.T) {
+	t.Run("missing claude preflight fingerprint", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("WECLAW_HOME", home)
+		t.Setenv(daemonChildEnv, "1")
+		t.Setenv(daemonClaudePreflightEnv, "")
+		t.Setenv("PATH", t.TempDir())
+		if err := config.Save(config.DefaultConfig()); err != nil {
+			t.Fatal(err)
+		}
+		line := runStartCaptureDaemonPipe(t)
+		if !strings.HasPrefix(line, "err:") || !strings.Contains(line, "预检指纹") {
+			t.Fatalf("readiness line=%q, want piped preflight fingerprint error", line)
+		}
+	})
+
+	t.Run("config load failure", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("WECLAW_HOME", home)
+		t.Setenv(daemonChildEnv, "1")
+		t.Setenv(daemonClaudePreflightEnv, "sha256:test")
+		t.Setenv("PATH", t.TempDir())
+		path, err := config.ConfigPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("{invalid"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		line := runStartCaptureDaemonPipe(t)
+		if !strings.HasPrefix(line, "err:") || !strings.Contains(line, "加载配置失败") {
+			t.Fatalf("readiness line=%q, want piped config load failure", line)
+		}
+	})
+}
+
+// runStartCaptureDaemonPipe 在隔离前台模式下运行 runStart，并返回就绪管道写入的单行状态。
+func runStartCaptureDaemonPipe(t *testing.T) string {
+	t.Helper()
+	previousForeground := foregroundFlag
+	previousLogOutput := log.Writer()
+	foregroundFlag = true
+	t.Cleanup(func() {
+		foregroundFlag = previousForeground
+		log.SetOutput(previousLogOutput)
+	})
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	t.Setenv(daemonReadyFDEnv, strconv.Itoa(int(w.Fd())))
+	if err := runStart(startCmd, nil); err == nil {
+		_ = w.Close()
+		t.Fatal("runStart error=nil, want early startup failure")
+	}
+	_ = w.Close()
+	line, err := bufio.NewReader(r).ReadString('\n')
+	if err != nil && line == "" {
+		t.Fatalf("read readiness pipe: %v", err)
+	}
+	return strings.TrimSpace(line)
 }
 
 func completeStartPreflightAgentConfig(claudeCommand string) *config.Config {

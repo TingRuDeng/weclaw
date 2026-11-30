@@ -52,9 +52,17 @@ var defaultOrder = []string{
 }
 
 var (
-	detectLookPath     = lookPath
+	detectLookPath     func(string) (string, error)
 	detectCommandProbe = commandProbe
 )
+
+// defaultDetectLookPath 优先使用测试钩子，否则走生产路径的二进制解析。
+func defaultDetectLookPath(binary string) (string, error) {
+	if detectLookPath != nil {
+		return detectLookPath(binary)
+	}
+	return lookPath(binary)
+}
 
 // DetectAndConfigure 自动检测本地 Agent，并统一执行特殊迁移与默认项选择。
 func DetectAndConfigure(cfg *Config) bool {
@@ -68,11 +76,12 @@ func DetectAndConfigure(cfg *Config) bool {
 // detectConfiguredAgents 按候选优先级填充尚未配置的 Agent。
 func detectConfiguredAgents(cfg *Config) bool {
 	modified := false
+	lookup := detectedBinaryLookup(cfg)
 	for _, candidate := range agentCandidates {
 		if _, exists := cfg.Agents[candidate.Name]; exists {
 			continue
 		}
-		path, err := detectLookPath(candidate.Binary)
+		path, err := lookup(candidate.Binary)
 		if err != nil {
 			continue
 		}
@@ -84,13 +93,59 @@ func detectConfiguredAgents(cfg *Config) bool {
 		cfg.Agents[candidate.Name] = AgentConfig{
 			Type:         candidate.Type,
 			Command:      path,
-			LocalCommand: detectedLocalCommand(candidate.Name),
+			LocalCommand: detectedLocalCommandWithLookup(candidate.Name, lookup),
 			Args:         candidate.Args,
 			Model:        candidate.Model,
 		}
 		modified = true
 	}
 	return modified
+}
+
+// detectedBinaryLookup 为候选注册返回二进制解析函数。
+// 测试钩子存在时逐个调用它；否则先查 PATH，再对未命中的二进制做一次登录 shell 批量探测。
+func detectedBinaryLookup(cfg *Config) func(string) (string, error) {
+	if detectLookPath != nil {
+		return detectLookPath
+	}
+	wanted := make(map[string]struct{})
+	binaries := make([]string, 0, len(agentCandidates)+1)
+	add := func(binary string) {
+		if _, exists := wanted[binary]; exists {
+			return
+		}
+		wanted[binary] = struct{}{}
+		binaries = append(binaries, binary)
+	}
+	for _, candidate := range agentCandidates {
+		if _, exists := cfg.Agents[candidate.Name]; exists {
+			continue
+		}
+		add(candidate.Binary)
+	}
+	if _, exists := cfg.Agents["claude"]; !exists {
+		add("claude")
+	}
+	found := make(map[string]string, len(binaries))
+	missing := make([]string, 0, len(binaries))
+	for _, binary := range binaries {
+		if path, err := exec.LookPath(binary); err == nil {
+			found[binary] = path
+			continue
+		}
+		missing = append(missing, binary)
+	}
+	if len(missing) > 0 {
+		for binary, path := range lookPathBatchViaLoginShell(missing) {
+			found[binary] = path
+		}
+	}
+	return func(binary string) (string, error) {
+		if path, exists := found[binary]; exists {
+			return path, nil
+		}
+		return "", fmt.Errorf("not found: %s", binary)
+	}
 }
 
 // normalizeDetectedOpenclaw 将自动检测到的 OpenClaw 优先配置为 HTTP，并保留显式 ACP 入口。
@@ -286,6 +341,57 @@ var loginShellLookupTimeout = 8 * time.Second
 // loginShellWhichCommand 构造登录 shell 的 which 探测命令，测试中可替换为卡住的命令。
 var loginShellWhichCommand = func(ctx context.Context, shell, binary string) *exec.Cmd {
 	return exec.CommandContext(ctx, shell, "-lic", `command -v -- "$1"`, "_", binary)
+}
+
+const loginShellBatchMarker = "__WECLAW_BIN__"
+
+// loginShellBatchWhichCommand 构造一次登录 shell 批量探测；二进制名只经位置参数传入。
+var loginShellBatchWhichCommand = func(ctx context.Context, shell string, binaries []string) *exec.Cmd {
+	script := `for b in "$@"; do p=$(command -v -- "$b" 2>/dev/null) && [ -n "$p" ] && printf '__WECLAW_BIN__\t%s\t%s\n' "$b" "$p"; done; true`
+	args := append([]string{"-lic", script, "_"}, binaries...)
+	return exec.CommandContext(ctx, shell, args...)
+}
+
+// lookPathBatchViaLoginShell 在一次登录 shell 调用中解析多个二进制名。
+// 它只收录请求列表内、绝对路径且不含 "not found" 的命中项，并忽略 shell 启动噪声。
+func lookPathBatchViaLoginShell(binaries []string) map[string]string {
+	found := make(map[string]string)
+	if len(binaries) == 0 {
+		return found
+	}
+	shell := "zsh"
+	if runtime.GOOS != "darwin" {
+		shell = "bash"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), loginShellLookupTimeout)
+	defer cancel()
+	out, err := loginShellBatchWhichCommand(ctx, shell, binaries).Output()
+	if err != nil {
+		return found
+	}
+	wanted := make(map[string]struct{}, len(binaries))
+	for _, binary := range binaries {
+		wanted[binary] = struct{}{}
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if !strings.HasPrefix(line, loginShellBatchMarker+"\t") {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		binary := parts[1]
+		path := strings.TrimSpace(parts[2])
+		if _, exists := wanted[binary]; !exists {
+			continue
+		}
+		if path == "" || strings.Contains(path, "not found") || !filepath.IsAbs(path) {
+			continue
+		}
+		found[binary] = path
+	}
+	return found
 }
 
 // LookPath 导出二进制解析能力，供 doctor 等命令复用（含 login shell 回退）。

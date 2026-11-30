@@ -1,12 +1,16 @@
 package cmd
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"log"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -793,6 +797,145 @@ func TestRemoveRuntimeStateIfPIDChecksOwnership(t *testing.T) {
 	if _, err := readPid(); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("readPid after matching cleanup err = %v, want IsNotExist", err)
 	}
+}
+
+// TestRunForegroundStartNotifiesDaemonReadyPipeOnLockFailure 验证薄包装入口在早期锁失败时写出管道错误。
+func TestRunForegroundStartNotifiesDaemonReadyPipeOnLockFailure(t *testing.T) {
+	t.Setenv("WECLAW_HOME", t.TempDir())
+	lock, err := acquireRuntimeLock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	t.Setenv(daemonReadyFDEnv, strconv.Itoa(int(w.Fd())))
+	if err := runForegroundStart(config.DefaultConfig()); err == nil {
+		_ = w.Close()
+		t.Fatal("runForegroundStart error=nil, want runtime lock failure")
+	}
+	_ = w.Close()
+	line, readErr := bufio.NewReader(r).ReadString('\n')
+	if readErr != nil && line == "" {
+		t.Fatalf("read readiness pipe: %v", readErr)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(line), "err:") {
+		t.Fatalf("readiness line=%q, want piped error", line)
+	}
+}
+
+const startSubprocessHelperEnv = "WECLAW_TEST_START_SUBPROCESS_HELPER"
+
+// TestStartSubprocessReportsPortConflictBeforeReadyTimeout 验证前台子进程在端口冲突时
+// 通过就绪管道立即返回 bind 错误，而不是等待超时。
+func TestStartSubprocessReportsPortConflictBeforeReadyTimeout(t *testing.T) {
+	if os.Getenv(startSubprocessHelperEnv) == "1" {
+		foregroundFlag = true
+		if err := runStart(startCmd, nil); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
+	home := t.TempDir()
+	t.Setenv("WECLAW_HOME", home)
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	cfg := config.DefaultConfig()
+	cfg.APIAddr = occupied.Addr().String()
+	if err := config.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	fingerprint, err := claudePreflightFingerprint(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir, err := config.DataDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(executable, "-test.run=^TestStartSubprocessReportsPortConflictBeforeReadyTimeout$")
+	cmd.Env = startSubprocessEnvironment(os.Environ(), map[string]string{
+		"WECLAW_HOME":            dataDir,
+		startSubprocessHelperEnv: "1",
+		daemonChildEnv:           "1",
+		daemonClaudePreflightEnv: fingerprint,
+		daemonReadyFDEnv:         "3",
+	})
+	cmd.ExtraFiles = []*os.File{w}
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := cmd.Start(); err != nil {
+		_ = w.Close()
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	waited := make(chan error, 1)
+	go func() { waited <- cmd.Wait() }()
+	t.Cleanup(func() {
+		select {
+		case <-waited:
+		default:
+			_ = cmd.Process.Kill()
+			<-waited
+		}
+	})
+
+	started := time.Now()
+	waitErr := waitDaemonReadyPipe(r, cmd.Process.Pid, 10*time.Second)
+	elapsed := time.Since(started)
+
+	if waitErr == nil {
+		t.Fatalf("waitDaemonReadyPipe error=nil, want bind failure; subprocess output=%q", output.String())
+	}
+	if !strings.Contains(waitErr.Error(), "address already in use") {
+		t.Fatalf("waitDaemonReadyPipe error=%v, want address already in use; subprocess output=%q", waitErr, output.String())
+	}
+	if strings.Contains(waitErr.Error(), "未在超时内完成启动") {
+		t.Fatalf("waitDaemonReadyPipe error=%v, want immediate bind failure", waitErr)
+	}
+	if elapsed >= 5*time.Second {
+		t.Fatalf("waitDaemonReadyPipe elapsed=%s, want far below the readiness timeout", elapsed)
+	}
+	if _, err := readPid(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("readPid after failed start error=%v, want no leftover pid file", err)
+	}
+}
+
+func startSubprocessEnvironment(base []string, overrides map[string]string) []string {
+	result := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		name := entry
+		if index := strings.IndexByte(entry, '='); index >= 0 {
+			name = entry[:index]
+		}
+		if strings.HasPrefix(name, "WECLAW_") {
+			continue
+		}
+		result = append(result, entry)
+	}
+	for name, value := range overrides {
+		result = append(result, name+"="+value)
+	}
+	return result
 }
 
 func TestDaemonReadyNotifierFromEnv(t *testing.T) {

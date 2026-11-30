@@ -86,10 +86,15 @@ func runBackgroundStartWithOps(cfg *config.Config, ops backgroundStartOps) error
 	return ops.runDaemon()
 }
 
-// runForegroundStart 依次准备状态、账号、Agent、平台与服务运行时。
+// runForegroundStart 创建就绪通知器后进入前台服务主流程。
 func runForegroundStart(cfg *config.Config) (retErr error) {
 	notifier := newDaemonReadyNotifierFromEnv()
 	defer notifier.NotifyError(&retErr)
+	return runForegroundStartWithNotifier(cfg, notifier)
+}
+
+// runForegroundStartWithNotifier 依次准备状态、账号、Agent、平台与服务运行时，并在服务监听后回报就绪。
+func runForegroundStartWithNotifier(cfg *config.Config, notifier *daemonReadyNotifier) error {
 	runtimeLock, err := acquireRuntimeLock()
 	if err != nil {
 		return err
@@ -239,11 +244,16 @@ func loadStartAccounts(cfg *config.Config) ([]*ilink.Credentials, error) {
 }
 
 // detectStartAgents 自动探测 Agent，并在保存后再次验证 Claude ACP 配置。
+// 后台子进程复用父进程的探测结果，跳过重复的全量自动探测。
 func detectStartAgents(cfg *config.Config) error {
+	detect := config.DetectAndConfigure
+	if os.Getenv(daemonChildEnv) == "1" {
+		detect = func(*config.Config) bool { return false }
+	}
 	changed := false
 	var committed *config.Config
 	if err := config.Update(func(latest *config.Config) error {
-		changed = config.DetectAndConfigure(latest)
+		changed = detect(latest)
 		if err := latest.ValidateClaudeACPAgents(); err != nil {
 			return err
 		}
