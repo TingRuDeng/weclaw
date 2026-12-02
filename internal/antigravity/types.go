@@ -38,13 +38,28 @@ type Conversation struct {
 	RunState             string `json:"run_state,omitempty"`
 }
 
+// Background task kinds reported by the transcript parser.
+const (
+	BackgroundTaskKindTask     = "task"
+	BackgroundTaskKindSubagent = "subagent"
+)
+
+// BackgroundTask describes one unfinished background command, timer, workflow,
+// or subagent observed in a conversation transcript.
+type BackgroundTask struct {
+	ID     string `json:"id"`
+	Kind   string `json:"kind"`
+	Daemon bool   `json:"daemon,omitempty"`
+}
+
 // Baseline is the visible log frontier at the time a caller binds or creates a
 // conversation.
 type Baseline struct {
-	FileID      string `json:"file_id"`
-	Offset      int64  `json:"offset"`
-	HasHistory  bool   `json:"has_history"`
-	LatestReply string `json:"latest_reply,omitempty"`
+	FileID      string           `json:"file_id"`
+	Offset      int64            `json:"offset"`
+	HasHistory  bool             `json:"has_history"`
+	LatestReply string           `json:"latest_reply,omitempty"`
+	ActiveTasks []BackgroundTask `json:"active_tasks,omitempty"`
 }
 
 // Event is one user-visible transcript fact. Tool arguments, command output,
@@ -71,11 +86,12 @@ const (
 
 // ObserveResult is the response to one incremental transcript read.
 type ObserveResult struct {
-	Conversation  Conversation `json:"conversation"`
-	Events        []Event      `json:"events"`
-	NextFileID    string       `json:"next_file_id"`
-	NextOffset    int64        `json:"next_offset"`
-	Discontinuous bool         `json:"discontinuous"`
+	Conversation  Conversation     `json:"conversation"`
+	Events        []Event          `json:"events"`
+	NextFileID    string           `json:"next_file_id"`
+	NextOffset    int64            `json:"next_offset"`
+	Discontinuous bool             `json:"discontinuous"`
+	ActiveTasks   []BackgroundTask `json:"active_tasks,omitempty"`
 }
 
 // CreateConversationRequest describes a new desktop conversation seeded with

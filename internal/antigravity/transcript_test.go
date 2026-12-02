@@ -223,3 +223,479 @@ func TestReadTranscriptAndBaselineSkipOversizedLineWithoutLivelock(t *testing.T)
 		t.Fatalf("second.Events = %+v, want after-oversized", second.Events)
 	}
 }
+
+func transcriptJSONLine(t *testing.T, value any) string {
+	t.Helper()
+	payload, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(payload) + "\n"
+}
+
+func appendTranscript(t *testing.T, path string, lines ...string) {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(strings.Join(lines, "")); err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReadTranscriptTracksBackgroundTaskAndDowngradesIntermediateReply(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeTranscript(t, path,
+		transcriptJSONLine(t, map[string]any{"type": "USER_INPUT", "content": "运行开发服务器"}),
+		transcriptJSONLine(t, map[string]any{
+			"type": "PLANNER_RESPONSE", "step_index": 1, "content": "启动后台任务",
+			"tool_calls": []any{
+				map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "npm run dev", "IsDaemon": false}},
+			},
+		}),
+		transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "step_index": 2, "status": "RUNNING",
+			"content": "Tool is running as a background task with task id: task-a\nTask Description: npm run dev",
+		}),
+		transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "> ⏳ 正在执行..."}),
+	)
+	result, state, err := readTranscriptWithState(path, "", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.ActiveTasks) != 1 || result.ActiveTasks[0].ID != "task-a" ||
+		result.ActiveTasks[0].Kind != BackgroundTaskKindTask || result.ActiveTasks[0].Daemon {
+		t.Fatalf("active tasks = %+v", result.ActiveTasks)
+	}
+	for _, event := range result.Events {
+		if event.Kind == EventReply {
+			t.Fatalf("intermediate announcement became a reply: %+v", event)
+		}
+	}
+	if len(result.Events) != 4 || result.Events[3].Kind != EventProgress {
+		t.Fatalf("events = %+v", result.Events)
+	}
+
+	appendTranscript(t, path, transcriptJSONLine(t, map[string]any{
+		"type": "SYSTEM_MESSAGE", "content": "Background command is still running after 30s.\n[Message] sender=task-a",
+	}))
+	waiting, waitingState, err := readTranscriptWithState(path, result.NextFileID, result.NextOffset, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(waiting.ActiveTasks) != 1 || waiting.ActiveTasks[0].ID != "task-a" {
+		t.Fatalf("running timeout must not delete the task: %+v", waiting.ActiveTasks)
+	}
+
+	appendTranscript(t, path, transcriptJSONLine(t, map[string]any{
+		"type": "SYSTEM_MESSAGE", "content": "Task id \"task-a\" finished with result: ok\n[Message] sender=task-a",
+	}))
+	finished, finishedState, err := readTranscriptWithState(path, waiting.NextFileID, waiting.NextOffset, waitingState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(finished.ActiveTasks) != 0 {
+		t.Fatalf("finished task still active: %+v", finished.ActiveTasks)
+	}
+
+	appendTranscript(t, path, transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "最终结果"}))
+	final, _, err := readTranscriptWithState(path, finished.NextFileID, finished.NextOffset, finishedState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(final.Events) != 1 || final.Events[0].Kind != EventReply || final.Events[0].Text != "最终结果" {
+		t.Fatalf("final events = %+v", final.Events)
+	}
+}
+
+func TestReadTranscriptMatchesDaemonFlagByStepIndexAndValueForms(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeTranscript(t, path,
+		transcriptJSONLine(t, map[string]any{
+			"type": "PLANNER_RESPONSE", "step_index": 10, "content": "启动守护任务",
+			"tool_calls": []any{
+				map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "npm run dev", "IsDaemon": true}},
+				map[string]any{"name": "schedule", "args": map[string]any{"Prompt": "1h", "is_daemon": "true"}},
+			},
+		}),
+		transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "step_index": 12, "status": "RUNNING",
+			"content": "Tool is running as a background task with task id: task-b\nTask Description: 1h",
+		}),
+		transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "step_index": 11, "status": "RUNNING",
+			"content": "Tool is running as a background task with task id: task-a\nTask Description: npm run dev",
+		}),
+		transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "两个守护任务已启动"}),
+	)
+	result, err := ReadTranscript(path, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.ActiveTasks) != 2 || result.ActiveTasks[0].ID != "task-a" || result.ActiveTasks[1].ID != "task-b" {
+		t.Fatalf("active tasks = %+v", result.ActiveTasks)
+	}
+	for _, task := range result.ActiveTasks {
+		if !task.Daemon {
+			t.Fatalf("daemon task flagged as blocking: %+v", task)
+		}
+	}
+	if len(result.Events) == 0 || result.Events[len(result.Events)-1].Kind != EventReply {
+		t.Fatalf("daemon tasks must not block replies: %+v", result.Events)
+	}
+}
+
+func TestReadTranscriptDaemonFallbackWithoutStepIndex(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeTranscript(t, path,
+		transcriptJSONLine(t, map[string]any{
+			"type": "PLANNER_RESPONSE", "content": "启动任务",
+			"tool_calls": []any{
+				map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "npm run dev", "IsDaemon": false}},
+				map[string]any{"name": "schedule", "args": map[string]any{"Prompt": "in 1h", "is_daemon": true}},
+			},
+		}),
+		transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "RUNNING",
+			"content": "Tool is running as a background task with task id: task-a\nTask Description: npm run dev",
+		}),
+		transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "RUNNING",
+			"content": "Tool is running as a background task with task id: task-b\nTask Description: in 1h",
+		}),
+	)
+	result, err := ReadTranscript(path, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.ActiveTasks) != 2 {
+		t.Fatalf("active tasks = %+v", result.ActiveTasks)
+	}
+	if result.ActiveTasks[0].ID != "task-a" || result.ActiveTasks[0].Daemon {
+		t.Fatalf("run_command daemon mismatch: %+v", result.ActiveTasks)
+	}
+	if result.ActiveTasks[1].ID != "task-b" || !result.ActiveTasks[1].Daemon {
+		t.Fatalf("schedule daemon mismatch: %+v", result.ActiveTasks)
+	}
+}
+
+func TestReadTranscriptTracksSubagentCompletionAndManageSubagents(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeTranscript(t, path,
+		transcriptJSONLine(t, map[string]any{
+			"type": "PLANNER_RESPONSE", "step_index": 1, "content": "委派子代理",
+			"tool_calls": []any{map[string]any{"name": "invoke_subagent", "args": map[string]any{}}},
+		}),
+		transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "RUNNING",
+			"content": "Created the following subagent:\n{\"conversationId\":\"sub-1\",\"title\":\"Researcher\"}",
+		}),
+		transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "RUNNING",
+			"content": "Created the following subagent:\n{\"conversationId\":\"sub-2\",\"title\":\"Writer\"}",
+		}),
+	)
+	first, state, err := readTranscriptWithState(path, "", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.ActiveTasks) != 2 || first.ActiveTasks[0].Kind != BackgroundTaskKindSubagent {
+		t.Fatalf("subagent tasks = %+v", first.ActiveTasks)
+	}
+
+	appendTranscript(t, path, transcriptJSONLine(t, map[string]any{
+		"type": "PLANNER_RESPONSE", "step_index": 2, "content": "停止一个子代理",
+		"tool_calls": []any{
+			map[string]any{"name": "manage_subagents", "args": map[string]any{
+				"Action": "kill", "ConversationIds": "[\"sub-1\"]",
+			}},
+		},
+	}))
+	killed, killedState, err := readTranscriptWithState(path, first.NextFileID, first.NextOffset, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(killed.ActiveTasks) != 1 || killed.ActiveTasks[0].ID != "sub-2" {
+		t.Fatalf("kill result = %+v", killed.ActiveTasks)
+	}
+
+	appendTranscript(t, path, transcriptJSONLine(t, map[string]any{
+		"type": "PLANNER_RESPONSE", "step_index": 3, "content": "全部停止",
+		"tool_calls": []any{
+			map[string]any{"name": "manage_subagents", "args": map[string]any{"Action": "KILL_ALL"}},
+		},
+	}))
+	allKilled, allKilledState, err := readTranscriptWithState(path, killed.NextFileID, killed.NextOffset, killedState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(allKilled.ActiveTasks) != 0 {
+		t.Fatalf("kill_all result = %+v", allKilled.ActiveTasks)
+	}
+
+	appendTranscript(t, path, transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "子代理已收敛"}))
+	final, _, err := readTranscriptWithState(path, allKilled.NextFileID, allKilled.NextOffset, allKilledState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(final.Events) != 1 || final.Events[0].Kind != EventReply {
+		t.Fatalf("final events = %+v", final.Events)
+	}
+}
+
+func TestReadTranscriptSubagentCompletionArrivesAsSystemMessageSender(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeTranscript(t, path,
+		transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "RUNNING",
+			"content": "Created the following subagent:\n{\"conversationId\":\"sub-1\"}",
+		}),
+	)
+	first, state, err := readTranscriptWithState(path, "", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.ActiveTasks) != 1 {
+		t.Fatalf("active tasks = %+v", first.ActiveTasks)
+	}
+	appendTranscript(t, path, transcriptJSONLine(t, map[string]any{
+		"type": "SYSTEM_MESSAGE", "content": "<SYSTEM_MESSAGE>\n[Message] sender=sub-1\n## 调查结果\n- 已完成",
+	}))
+	done, doneState, err := readTranscriptWithState(path, first.NextFileID, first.NextOffset, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(done.ActiveTasks) != 0 || len(done.Events) != 0 {
+		t.Fatalf("subagent completion = tasks %+v events %+v", done.ActiveTasks, done.Events)
+	}
+	appendTranscript(t, path, transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "汇总完成"}))
+	final, _, err := readTranscriptWithState(path, done.NextFileID, done.NextOffset, doneState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(final.Events) != 1 || final.Events[0].Kind != EventReply {
+		t.Fatalf("final events = %+v", final.Events)
+	}
+}
+
+func TestReadTranscriptTaskCancellationPaths(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeTranscript(t, path,
+		transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "RUNNING",
+			"content": "Tool is running as a background task with task id: task-a",
+		}),
+	)
+	first, state, err := readTranscriptWithState(path, "", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.ActiveTasks) != 1 {
+		t.Fatalf("active tasks = %+v", first.ActiveTasks)
+	}
+	appendTranscript(t, path, transcriptJSONLine(t, map[string]any{
+		"type": "GENERIC", "status": "DONE", "content": "Task \"task-a\" cancelled.",
+	}))
+	cancelled, _, err := readTranscriptWithState(path, first.NextFileID, first.NextOffset, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cancelled.ActiveTasks) != 0 {
+		t.Fatalf("generated cancellation kept task: %+v", cancelled.ActiveTasks)
+	}
+
+	path = filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeTranscript(t, path,
+		transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "RUNNING",
+			"content": "Tool is running as a background task with task id: task-b",
+		}),
+	)
+	first, state, err = readTranscriptWithState(path, "", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendTranscript(t, path, transcriptJSONLine(t, map[string]any{
+		"type": "SYSTEM_MESSAGE", "content": "Task id \"task-b\" was cancelled with result: stopped\n[Message] sender=task-b",
+	}))
+	cancelled, _, err = readTranscriptWithState(path, first.NextFileID, first.NextOffset, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cancelled.ActiveTasks) != 0 {
+		t.Fatalf("system cancellation kept task: %+v", cancelled.ActiveTasks)
+	}
+}
+
+func TestTranscriptServerRestartNoticeOnlyClearsFromSystemMessages(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeTranscript(t, path,
+		transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "RUNNING",
+			"content": "Tool is running as a background task with task id: task-a",
+		}),
+	)
+	first, state, err := readTranscriptWithState(path, "", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendTranscript(t, path,
+		transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "DONE",
+			"content": "read_file output: All your subagents and background tasks have been stopped due to server restart.",
+		}),
+	)
+	fromGeneric, genericState, err := readTranscriptWithState(path, first.NextFileID, first.NextOffset, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fromGeneric.ActiveTasks) != 1 {
+		t.Fatalf("generic log text must not clear tasks: %+v", fromGeneric.ActiveTasks)
+	}
+	appendTranscript(t, path, transcriptJSONLine(t, map[string]any{
+		"type":    "SYSTEM_MESSAGE",
+		"content": "All your subagents and background tasks have been stopped due to server restart.\n[Message] sender=server",
+	}))
+	restarted, restartedState, err := readTranscriptWithState(path, fromGeneric.NextFileID, fromGeneric.NextOffset, genericState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(restarted.ActiveTasks) != 0 {
+		t.Fatalf("server restart must clear tasks: %+v", restarted.ActiveTasks)
+	}
+	appendTranscript(t, path, transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "重启后恢复"}))
+	final, _, err := readTranscriptWithState(path, restarted.NextFileID, restarted.NextOffset, restartedState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(final.Events) != 1 || final.Events[0].Kind != EventReply {
+		t.Fatalf("final events = %+v", final.Events)
+	}
+}
+
+func TestReadBaselineReportsActiveTasksWithoutOverwritingLatestReply(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeTranscript(t, path,
+		transcriptJSONLine(t, map[string]any{"type": "USER_INPUT", "content": "问题"}),
+		transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "旧回答"}),
+		transcriptJSONLine(t, map[string]any{
+			"type": "PLANNER_RESPONSE", "step_index": 1, "content": "启动后台任务",
+			"tool_calls": []any{
+				map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "npm run dev", "IsDaemon": false}},
+			},
+		}),
+		transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "step_index": 2, "status": "RUNNING",
+			"content": "Tool is running as a background task with task id: task-a\nTask Description: npm run dev",
+		}),
+		transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "> ⏳ 等待后台任务"}),
+	)
+	baseline, err := ReadBaseline(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if baseline.LatestReply != "旧回答" {
+		t.Fatalf("latest reply = %q, want the pre-background reply", baseline.LatestReply)
+	}
+	if len(baseline.ActiveTasks) != 1 || baseline.ActiveTasks[0].ID != "task-a" {
+		t.Fatalf("baseline active tasks = %+v", baseline.ActiveTasks)
+	}
+	if !baseline.HasHistory || baseline.Offset == 0 || baseline.FileID == "" {
+		t.Fatalf("baseline = %+v", baseline)
+	}
+}
+
+func TestReadTranscriptWithStateRebuildsPrefixSkipsOversizedAndResetsOnRotation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "transcript.jsonl")
+	oversized := transcriptJSONLine(t, map[string]any{
+		"type": "TOOL_RESULT", "content": strings.Repeat("x", maxTranscriptChunk+1024),
+	})
+	writeTranscript(t, path,
+		oversized,
+		transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "RUNNING",
+			"content": "Tool is running as a background task with task id: task-a",
+		}),
+		transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "等待中"}),
+	)
+	skipped, _, err := readTranscriptWithState(path, "", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skipped.NextOffset != int64(len(oversized)) {
+		t.Fatalf("oversized line cursor = %d, want %d", skipped.NextOffset, len(oversized))
+	}
+	first, state, err := readTranscriptWithState(path, skipped.NextFileID, skipped.NextOffset, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.ActiveTasks) != 1 || first.ActiveTasks[0].ID != "task-a" {
+		t.Fatalf("active tasks = %+v", first.ActiveTasks)
+	}
+	if len(first.Events) != 1 || first.Events[0].Kind != EventProgress {
+		t.Fatalf("events = %+v", first.Events)
+	}
+
+	rebuilt, rebuiltState, err := readTranscriptWithState(path, first.NextFileID, first.NextOffset, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rebuilt.Discontinuous || len(rebuilt.Events) != 0 || len(rebuilt.ActiveTasks) != 1 || rebuiltState == nil {
+		t.Fatalf("rebuilt = %+v", rebuilt)
+	}
+
+	cached, cachedState, err := readTranscriptWithState(path, first.NextFileID, first.NextOffset, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cached.Events) != 0 || len(cached.ActiveTasks) != 1 {
+		t.Fatalf("cached = %+v", cached)
+	}
+
+	appendTranscript(t, path, transcriptJSONLine(t, map[string]any{
+		"type": "SYSTEM_MESSAGE", "content": "Task id \"task-a\" finished with result: ok",
+	}))
+	finished, finishedState, err := readTranscriptWithState(path, cached.NextFileID, cached.NextOffset, cachedState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(finished.ActiveTasks) != 0 {
+		t.Fatalf("finished tasks = %+v", finished.ActiveTasks)
+	}
+
+	replacement := filepath.Join(dir, "replacement.jsonl")
+	writeTranscript(t, replacement,
+		transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "RUNNING",
+			"content": "Tool is running as a background task with task id: task-b",
+		}),
+	)
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	rotated, rotatedState, err := readTranscriptWithState(path, finished.NextFileID, finished.NextOffset, finishedState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rotated.Discontinuous || len(rotated.ActiveTasks) != 1 || rotated.ActiveTasks[0].ID != "task-b" {
+		t.Fatalf("rotated = %+v", rotated)
+	}
+
+	writeTranscript(t, path, transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "短文件"}))
+	truncated, _, err := readTranscriptWithState(path, rotated.NextFileID, rotated.NextOffset, rotatedState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !truncated.Discontinuous || len(truncated.Events) != 1 || truncated.Events[0].Text != "短文件" {
+		t.Fatalf("truncated = %+v", truncated)
+	}
+	if len(truncated.ActiveTasks) != 0 {
+		t.Fatalf("truncated tasks = %+v", truncated.ActiveTasks)
+	}
+}

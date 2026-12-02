@@ -90,15 +90,17 @@ func (o *antigravityObserver) hasOpenStream() bool {
 	return o.stream != nil
 }
 
-func (o *antigravityObserver) run(fileID string, offset int64) {
+func (o *antigravityObserver) run(baseline antigravity.Baseline) {
 	defer close(o.done)
 	defer o.detachStream()
 	client, ok := o.h.antigravityClientSnapshot()
 	if !ok || client == nil {
 		return
 	}
-	cursorFileID, cursorOffset := fileID, offset
-	turnFileID, turnStart := fileID, offset
+	cursorFileID, cursorOffset := baseline.FileID, baseline.Offset
+	turnFileID, turnStart := baseline.FileID, baseline.Offset
+	hadBlockingTasks := hasBlockingAntigravityTasks(baseline.ActiveTasks)
+	awaitingWakeup := false
 	var progress []string
 	replyText := ""
 	activity := false
@@ -122,6 +124,7 @@ func (o *antigravityObserver) run(fileID string, offset int64) {
 				replyText = ""
 				activity = false
 				cancelling = false
+				awaitingWakeup = false
 			case antigravity.EventProgress:
 				if !activity && turnFileID == "" {
 					turnFileID = eventFileID
@@ -165,6 +168,23 @@ func (o *antigravityObserver) run(fileID string, offset int64) {
 			}
 		}
 	}
+	// syncActiveTasks folds one observe result into the blocking-task state and
+	// reports whether idle is still explained by an unfinished background task.
+	syncActiveTasks := func(result antigravity.ObserveResult) bool {
+		blockingNow := hasBlockingAntigravityTasks(result.ActiveTasks)
+		if blockingNow {
+			hadBlockingTasks = true
+			awaitingWakeup = false
+			return true
+		}
+		if hadBlockingTasks {
+			hadBlockingTasks = false
+			if activity && strings.TrimSpace(replyText) == "" && !cancelling {
+				awaitingWakeup = true
+			}
+		}
+		return false
+	}
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -194,8 +214,11 @@ func (o *antigravityObserver) run(fileID string, offset int64) {
 			replyText = ""
 			activity = false
 			cancelling = false
+			hadBlockingTasks = false
+			awaitingWakeup = false
 			if len(result.Events) == 0 {
 				turnStart = cursorOffset
+				syncActiveTasks(result)
 				timer.Reset(antigravityObserveIdle)
 				continue
 			}
@@ -205,6 +228,7 @@ func (o *antigravityObserver) run(fileID string, offset int64) {
 			o.updateStream(antigravityProgressText(progress))
 		}
 		cursorFileID, cursorOffset = result.NextFileID, result.NextOffset
+		blockingNow := syncActiveTasks(result)
 		switch strings.TrimSpace(result.Conversation.RunState) {
 		case "RUN_STATE_CANCELLING":
 			cancelling = true
@@ -213,6 +237,18 @@ func (o *antigravityObserver) run(fileID string, offset int64) {
 		case "RUN_STATE_RUNNING":
 			timer.Reset(antigravityObserveRunning)
 		default:
+			if blockingNow {
+				// An idle conversation with an unfinished background task must
+				// keep the turn open and fold any stray reply into progress.
+				if strings.TrimSpace(replyText) != "" {
+					progress = appendAntigravityProgress(progress, replyText)
+					replyText = ""
+					activity = true
+					o.updateStream(antigravityProgressText(progress))
+				}
+				timer.Reset(antigravityObserveRunning)
+				continue
+			}
 			if activity {
 				// One tail read confirms the final reply belongs to this turn.
 				callCtx, tailCancel := context.WithTimeout(o.ctx, 3*time.Second)
@@ -227,6 +263,8 @@ func (o *antigravityObserver) run(fileID string, offset int64) {
 						replyText = ""
 						activity = false
 						cancelling = false
+						hadBlockingTasks = false
+						awaitingWakeup = false
 						if len(extra.Events) > 0 {
 							applyEvents(extra.Events, extra.NextFileID)
 						}
@@ -234,15 +272,28 @@ func (o *antigravityObserver) run(fileID string, offset int64) {
 						applyEvents(extra.Events, extra.NextFileID)
 						cursorFileID, cursorOffset = extra.NextFileID, extra.NextOffset
 					}
+					blockingNow = syncActiveTasks(extra)
 					extraState := strings.TrimSpace(extra.Conversation.RunState)
 					if extraState == "RUN_STATE_CANCELLING" {
+						awaitingWakeup = false
 						cancelling = true
 						o.updateStream("桌面端正在取消本轮…")
 						timer.Reset(antigravityObserveRunning)
 						continue
 					}
 					if extraState == "RUN_STATE_RUNNING" {
+						awaitingWakeup = false
 						if activity {
+							o.updateStream(antigravityProgressText(progress))
+						}
+						timer.Reset(antigravityObserveRunning)
+						continue
+					}
+					if blockingNow {
+						if strings.TrimSpace(replyText) != "" {
+							progress = appendAntigravityProgress(progress, replyText)
+							replyText = ""
+							activity = true
 							o.updateStream(antigravityProgressText(progress))
 						}
 						timer.Reset(antigravityObserveRunning)
@@ -252,6 +303,12 @@ func (o *antigravityObserver) run(fileID string, offset int64) {
 				if activity {
 					if strings.TrimSpace(replyText) != "" && !cancelling {
 						o.deliverTurnWithFile(replyText, turnFileID, turnStart)
+					} else if !cancelling && awaitingWakeup {
+						// Give Antigravity one short passive-wakeup window
+						// before settling the turn as unconfirmed.
+						awaitingWakeup = false
+						timer.Reset(1500 * time.Millisecond)
+						continue
 					} else {
 						o.finishUnconfirmed("会话已空闲，本轮结果未确认。")
 					}
@@ -259,6 +316,7 @@ func (o *antigravityObserver) run(fileID string, offset int64) {
 					replyText = ""
 					activity = false
 					cancelling = false
+					awaitingWakeup = false
 				}
 				turnFileID = cursorFileID
 				turnStart = cursorOffset

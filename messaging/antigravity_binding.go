@@ -219,8 +219,19 @@ func (h *Handler) installAntigravityBinding(
 	if old != nil {
 		stopAndDetachAntigravityObserver(old.observer)
 	}
-	go observer.run(baseline.FileID, baseline.Offset)
+	go observer.run(baseline)
 	return observer
+}
+
+// hasBlockingAntigravityTasks reports whether any observed task is not a daemon
+// and therefore still requires a passive wakeup before the turn can settle.
+func hasBlockingAntigravityTasks(tasks []antigravity.BackgroundTask) bool {
+	for _, task := range tasks {
+		if !task.Daemon {
+			return true
+		}
+	}
+	return false
 }
 
 // antigravityDelivery revalidates generation and, when a registry is present,

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fastclaw-ai/weclaw/internal/securefile"
@@ -44,7 +45,13 @@ type Server struct {
 	createdSocket bool
 	socketInfo    os.FileInfo
 	socketLock    *socketLock
+
+	transcriptMu     sync.Mutex
+	transcriptStates map[string]*transcriptTaskState
 }
+
+// maxTranscriptStateCacheEntries bounds the per-conversation task cache.
+const maxTranscriptStateCacheEntries = 128
 
 // NewServer builds a sidecar from explicit options and environment defaults.
 func NewServer(opts ServerOptions) (*Server, error) {
@@ -233,11 +240,12 @@ type messageResponse struct {
 
 type observeResponse struct {
 	protocolEnvelope
-	Conversation  Conversation `json:"conversation"`
-	Events        []Event      `json:"events"`
-	NextFileID    string       `json:"next_file_id"`
-	NextOffset    int64        `json:"next_offset"`
-	Discontinuous bool         `json:"discontinuous"`
+	Conversation  Conversation     `json:"conversation"`
+	Events        []Event          `json:"events"`
+	NextFileID    string           `json:"next_file_id"`
+	NextOffset    int64            `json:"next_offset"`
+	Discontinuous bool             `json:"discontinuous"`
+	ActiveTasks   []BackgroundTask `json:"active_tasks,omitempty"`
 }
 
 func (s *Server) envelope() protocolEnvelope {
@@ -386,15 +394,16 @@ func (s *Server) handleObserve(writer http.ResponseWriter, request *http.Request
 		s.writeError(writer, http.StatusBadRequest, err)
 		return
 	}
-	observed, err := ReadTranscript(path, body.FileID, body.Offset)
+	observed, state, err := readTranscriptWithState(path, body.FileID, body.Offset, s.transcriptStateFor(conversationID))
 	if err != nil {
 		s.writeError(writer, http.StatusInternalServerError, err)
 		return
 	}
+	s.storeTranscriptState(conversationID, state)
 	writeJSON(writer, http.StatusOK, observeResponse{
 		protocolEnvelope: s.envelope(), Conversation: s.conversationView(upstream),
 		Events: observed.Events, NextFileID: observed.NextFileID, NextOffset: observed.NextOffset,
-		Discontinuous: observed.Discontinuous,
+		Discontinuous: observed.Discontinuous, ActiveTasks: observed.ActiveTasks,
 	})
 }
 
@@ -415,7 +424,36 @@ func (s *Server) baselineFor(conversationID string) (Baseline, error) {
 	if err != nil {
 		return Baseline{}, err
 	}
-	return ReadBaseline(path)
+	baseline, state, err := readBaselineWithState(path)
+	if err != nil {
+		return Baseline{}, err
+	}
+	s.storeTranscriptState(conversationID, state)
+	return baseline, nil
+}
+
+// transcriptStateFor returns the cached pointer without holding the lock across
+// file I/O. Cached states are immutable and cloned by the reader on a hit.
+func (s *Server) transcriptStateFor(conversationID string) *transcriptTaskState {
+	s.transcriptMu.Lock()
+	defer s.transcriptMu.Unlock()
+	return s.transcriptStates[conversationID]
+}
+
+func (s *Server) storeTranscriptState(conversationID string, state *transcriptTaskState) {
+	s.transcriptMu.Lock()
+	defer s.transcriptMu.Unlock()
+	if state == nil {
+		delete(s.transcriptStates, conversationID)
+		return
+	}
+	if s.transcriptStates == nil {
+		s.transcriptStates = make(map[string]*transcriptTaskState)
+	}
+	if _, exists := s.transcriptStates[conversationID]; !exists && len(s.transcriptStates) >= maxTranscriptStateCacheEntries {
+		s.transcriptStates = make(map[string]*transcriptTaskState)
+	}
+	s.transcriptStates[conversationID] = state
 }
 
 func (s *Server) writeError(writer http.ResponseWriter, status int, err error) {

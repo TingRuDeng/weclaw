@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -466,5 +468,274 @@ func TestClientRejectsTraversalAndReadsLargeObservePayload(t *testing.T) {
 	}
 	if len(observed.Events) != 1 || len(observed.Events[0].Text) != len(largeBody) {
 		t.Fatalf("observed events = %d, text len = %d", len(observed.Events), len(observed.Events[0].Text))
+	}
+}
+
+func TestSidecarReturnsActiveTasksAndCachesIncrementalReads(t *testing.T) {
+	appData := t.TempDir()
+	conversationID := "conv-tasks"
+	transcript, err := TranscriptPath(appData, conversationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTranscript(t, transcript,
+		transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "RUNNING",
+			"content": "Tool is running as a background task with task id: task-a",
+		}),
+	)
+	service := &fakeService{conversations: []UpstreamConversation{
+		{ID: conversationID, Title: "Tasks", RunState: "RUN_STATE_IDLE"},
+	}}
+	_, client, cancel, done := startTestServer(t, ServerOptions{
+		AppDataDir: appData, ConversationService: service,
+	})
+	defer func() {
+		cancel()
+		<-done
+	}()
+	ctx := context.Background()
+
+	_, baseline, err := client.GetConversation(ctx, conversationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(baseline.ActiveTasks) != 1 || baseline.ActiveTasks[0].ID != "task-a" {
+		t.Fatalf("baseline active tasks = %+v", baseline.ActiveTasks)
+	}
+	first, err := client.Observe(ctx, conversationID, baseline.FileID, baseline.Offset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Discontinuous || len(first.Events) != 0 ||
+		len(first.ActiveTasks) != 1 || first.ActiveTasks[0].ID != "task-a" {
+		t.Fatalf("first observe = %+v", first)
+	}
+
+	appendTranscript(t, transcript, transcriptJSONLine(t, map[string]any{
+		"type": "PLANNER_RESPONSE", "content": "> ⏳ 正在执行...",
+	}))
+	second, err := client.Observe(ctx, conversationID, first.NextFileID, first.NextOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Discontinuous || len(second.Events) != 1 || second.Events[0].Kind != EventProgress {
+		t.Fatalf("incremental events = %+v", second.Events)
+	}
+	if len(second.ActiveTasks) != 1 {
+		t.Fatalf("incremental active tasks = %+v", second.ActiveTasks)
+	}
+
+	appendTranscript(t, transcript, transcriptJSONLine(t, map[string]any{
+		"type": "SYSTEM_MESSAGE", "content": "Task id \"task-a\" finished with result: ok",
+	}))
+	third, err := client.Observe(ctx, conversationID, second.NextFileID, second.NextOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(third.Events) != 0 || len(third.ActiveTasks) != 0 {
+		t.Fatalf("finished observe = %+v", third)
+	}
+
+	appendTranscript(t, transcript, transcriptJSONLine(t, map[string]any{
+		"type": "PLANNER_RESPONSE", "content": "后台任务完成",
+	}))
+	fourth, err := client.Observe(ctx, conversationID, third.NextFileID, third.NextOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fourth.Events) != 1 || fourth.Events[0].Kind != EventReply {
+		t.Fatalf("final events = %+v", fourth.Events)
+	}
+	if len(fourth.ActiveTasks) != 0 {
+		t.Fatalf("final active tasks = %+v", fourth.ActiveTasks)
+	}
+
+	replacement := filepath.Join(t.TempDir(), "replacement.jsonl")
+	writeTranscript(t, replacement, transcriptJSONLine(t, map[string]any{
+		"type": "GENERIC", "status": "RUNNING",
+		"content": "Tool is running as a background task with task id: task-b",
+	}))
+	if err := os.Rename(replacement, transcript); err != nil {
+		t.Fatal(err)
+	}
+	rotated, err := client.Observe(ctx, conversationID, fourth.NextFileID, fourth.NextOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rotated.Discontinuous || len(rotated.ActiveTasks) != 1 || rotated.ActiveTasks[0].ID != "task-b" {
+		t.Fatalf("rotated observe = %+v", rotated)
+	}
+
+	writeTranscript(t, transcript, transcriptJSONLine(t, map[string]any{
+		"type": "PLANNER_RESPONSE", "content": "短文件",
+	}))
+	truncated, err := client.Observe(ctx, conversationID, rotated.NextFileID, rotated.NextOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !truncated.Discontinuous || len(truncated.ActiveTasks) != 0 ||
+		len(truncated.Events) != 1 || truncated.Events[0].Text != "短文件" {
+		t.Fatalf("truncated observe = %+v", truncated)
+	}
+}
+
+func TestClientDecodesLegacyResponsesWithoutActiveTasks(t *testing.T) {
+	if ProtocolVersion != 1 {
+		t.Fatalf("protocol version = %d, want 1", ProtocolVersion)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/conversations/legacy-conv", func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(writer, `{"protocol_version":1,"instance_id":"legacy",`+
+			`"conversation":{"id":"legacy-conv","run_state":"RUN_STATE_IDLE"},`+
+			`"baseline":{"file_id":"f1","offset":10,"has_history":true}}`)
+	})
+	mux.HandleFunc("POST /v1/conversations/legacy-conv/observe", func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(writer, `{"protocol_version":1,"instance_id":"legacy",`+
+			`"conversation":{"id":"legacy-conv","run_state":"RUN_STATE_IDLE"},`+
+			`"events":[],"next_file_id":"f1","next_offset":10,"discontinuous":false}`)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	client := &Client{httpClient: server.Client(), baseURL: server.URL}
+	ctx := context.Background()
+
+	conversation, baseline, err := client.GetConversation(ctx, "legacy-conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conversation.ID != "legacy-conv" || baseline.FileID != "f1" || baseline.Offset != 10 {
+		t.Fatalf("legacy get = %+v baseline = %+v", conversation, baseline)
+	}
+	if len(baseline.ActiveTasks) != 0 {
+		t.Fatalf("legacy baseline active tasks = %+v", baseline.ActiveTasks)
+	}
+	observed, err := client.Observe(ctx, "legacy-conv", "f1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(observed.ActiveTasks) != 0 || observed.NextOffset != 10 {
+		t.Fatalf("legacy observe = %+v", observed)
+	}
+}
+
+func padTranscriptLine(line string, width int) string {
+	line = strings.TrimSuffix(line, "\n")
+	if len(line) < width {
+		line += strings.Repeat(" ", width-len(line))
+	}
+	return line + "\n"
+}
+
+func TestSidecarInvalidatesCacheOnSameSizeInPlaceOverwrite(t *testing.T) {
+	appData := t.TempDir()
+	conversationID := "conv-overwrite"
+	transcript, err := TranscriptPath(appData, conversationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeLine := transcriptJSONLine(t, map[string]any{
+		"type": "GENERIC", "status": "RUNNING",
+		"content": "Tool is running as a background task with task id: task-a",
+	})
+	finishedLine := transcriptJSONLine(t, map[string]any{
+		"type": "SYSTEM_MESSAGE", "content": "Task id \"task-a\" finished with result: ok",
+	})
+	width := len(strings.TrimSuffix(activeLine, "\n"))
+	if finishedWidth := len(strings.TrimSuffix(finishedLine, "\n")); finishedWidth > width {
+		width = finishedWidth
+	}
+	activeLine = padTranscriptLine(activeLine, width)
+	finishedLine = padTranscriptLine(finishedLine, width)
+	writeTranscript(t, transcript, activeLine)
+
+	service := &fakeService{conversations: []UpstreamConversation{
+		{ID: conversationID, Title: "Overwrite", RunState: "RUN_STATE_IDLE"},
+	}}
+	_, client, cancel, done := startTestServer(t, ServerOptions{
+		AppDataDir: appData, ConversationService: service,
+	})
+	defer func() {
+		cancel()
+		<-done
+	}()
+	ctx := context.Background()
+
+	_, baseline, err := client.GetConversation(ctx, conversationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached, err := client.Observe(ctx, conversationID, baseline.FileID, baseline.Offset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cached.ActiveTasks) != 1 || cached.ActiveTasks[0].ID != "task-a" {
+		t.Fatalf("cached active tasks = %+v", cached.ActiveTasks)
+	}
+	before, err := os.Stat(transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	file, err := os.OpenFile(transcript, os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(finishedLine); err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) {
+		t.Fatal("test rewrite must keep the same inode")
+	}
+	if after.Size() != before.Size() || len(finishedLine) != len(activeLine) {
+		t.Fatalf("test rewrite must keep the same size: before=%d after=%d", before.Size(), after.Size())
+	}
+	if err := os.Chtimes(transcript, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	restamped, err := os.Stat(transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !restamped.ModTime().Equal(before.ModTime()) {
+		t.Fatalf("test rewrite must keep the same mtime: before=%v after=%v", before.ModTime(), restamped.ModTime())
+	}
+
+	cleared, err := client.Observe(ctx, conversationID, cached.NextFileID, cached.NextOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cleared.Discontinuous {
+		t.Fatal("same-inode same-size rewrite must not report discontinuity")
+	}
+	if len(cleared.ActiveTasks) != 0 {
+		t.Fatalf("stale task cache survived in-place rewrite: %+v", cleared.ActiveTasks)
+	}
+	if len(cleared.Events) != 0 {
+		t.Fatalf("overwrite observe events = %+v", cleared.Events)
+	}
+
+	appendTranscript(t, transcript, transcriptJSONLine(t, map[string]any{
+		"type": "PLANNER_RESPONSE", "content": "覆写后继续追加",
+	}))
+	final, err := client.Observe(ctx, conversationID, cleared.NextFileID, cleared.NextOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.Discontinuous || len(final.Events) != 1 || final.Events[0].Kind != EventReply {
+		t.Fatalf("append after rewrite = %+v", final)
+	}
+	if final.Events[0].Text != "覆写后继续追加" || len(final.ActiveTasks) != 0 {
+		t.Fatalf("append after rewrite = %+v", final)
 	}
 }

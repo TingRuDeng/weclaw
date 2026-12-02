@@ -7,27 +7,41 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
+
+// transcriptCacheSampleBytes is the head and tail prefix sample used to detect
+// an in-place rewrite that keeps the same inode, size, and modtime.
+const transcriptCacheSampleBytes = 64
 
 // ReadTranscript reads complete JSON lines from offset and reports whether the
 // cursor is still continuous with the current file identity.
 func ReadTranscript(path, requestedFileID string, requestedOffset int64) (ObserveResult, error) {
+	result, _, err := readTranscriptWithState(path, requestedFileID, requestedOffset, nil)
+	return result, err
+}
+
+// readTranscriptWithState reads incrementally and returns the task state at the
+// new cursor. cached is immutable: a hit is cloned before new lines advance it.
+func readTranscriptWithState(path, requestedFileID string, requestedOffset int64, cached *transcriptTaskState) (ObserveResult, *transcriptTaskState, error) {
 	if requestedOffset < 0 {
-		return ObserveResult{}, fmt.Errorf("transcript offset must be non-negative")
+		return ObserveResult{}, nil, fmt.Errorf("transcript offset must be non-negative")
 	}
 	file, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return ObserveResult{NextFileID: requestedFileID, NextOffset: requestedOffset}, nil
+			return ObserveResult{NextFileID: requestedFileID, NextOffset: requestedOffset}, nil, nil
 		}
-		return ObserveResult{}, fmt.Errorf("open antigravity transcript: %w", err)
+		return ObserveResult{}, nil, fmt.Errorf("open antigravity transcript: %w", err)
 	}
 	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil {
-		return ObserveResult{}, fmt.Errorf("stat antigravity transcript: %w", err)
+		return ObserveResult{}, nil, fmt.Errorf("stat antigravity transcript: %w", err)
 	}
 	fileID := transcriptFileID(info)
 	size := info.Size()
@@ -44,75 +58,73 @@ func ReadTranscript(path, requestedFileID string, requestedOffset int64) (Observ
 	if result.NextOffset > size {
 		result.NextOffset = 0
 	}
-	if result.NextOffset == size {
-		return result, nil
-	}
-	readSize := size - result.NextOffset
-	if readSize > maxTranscriptChunk {
-		readSize = maxTranscriptChunk
-	}
-	chunk := make([]byte, readSize)
-	n, readErr := file.ReadAt(chunk, result.NextOffset)
-	if readErr != nil && readErr != io.EOF {
-		return ObserveResult{}, fmt.Errorf("read antigravity transcript: %w", readErr)
-	}
-	data := chunk[:n]
-	complete := bytes.LastIndexByte(data, '\n')
-	if complete < 0 {
-		if int64(n) >= maxTranscriptChunk {
-			nextOffset, found, skipErr := skipOversizedTranscriptLine(file, result.NextOffset+int64(n), size)
-			if skipErr != nil {
-				return ObserveResult{}, skipErr
+	startOffset := result.NextOffset
+
+	if !result.Discontinuous && transcriptCacheValid(file, info, startOffset, cached) {
+		state := cached.clone()
+		if startOffset == size {
+			if stampErr := stampTranscriptState(file, info, state); stampErr != nil {
+				return ObserveResult{}, nil, stampErr
 			}
-			if found {
-				result.NextOffset = nextOffset
-			}
+			result.ActiveTasks = state.snapshot()
+			return result, state, nil
 		}
-		return result, nil
+		events, next, scanErr := scanTranscript(file, startOffset, size, state, true)
+		if scanErr != nil {
+			return ObserveResult{}, nil, scanErr
+		}
+		result.Events = events
+		result.NextOffset = next
+		state.offset = next
+		if stampErr := stampTranscriptState(file, info, state); stampErr != nil {
+			return ObserveResult{}, nil, stampErr
+		}
+		result.ActiveTasks = state.snapshot()
+		return result, state, nil
 	}
-	data = data[:complete+1]
-	cursor := result.NextOffset
-	accumulatedBytes := 0
-	for len(data) > 0 {
-		if len(result.Events) > 0 && accumulatedBytes >= maxObserveEventTextBytes {
-			break
+
+	state := &transcriptTaskState{fileID: fileID}
+	if startOffset > 0 {
+		if _, _, scanErr := scanTranscript(file, 0, startOffset, state, false); scanErr != nil {
+			return ObserveResult{}, nil, scanErr
 		}
-		lineEnd := bytes.IndexByte(data, '\n')
-		if lineEnd < 0 {
-			break
-		}
-		line := data[:lineEnd]
-		if events, ok := parseTranscriptLine(line, cursor); ok {
-			result.Events = append(result.Events, events...)
-			for _, ev := range events {
-				accumulatedBytes += len(ev.Text) + len(ev.Focus) + len(ev.Tool)
-			}
-		}
-		cursor += int64(lineEnd) + 1
-		data = data[lineEnd+1:]
 	}
-	result.NextOffset = cursor
-	return result, nil
+	events, next, scanErr := scanTranscript(file, startOffset, size, state, true)
+	if scanErr != nil {
+		return ObserveResult{}, nil, scanErr
+	}
+	result.Events = events
+	result.NextOffset = next
+	state.offset = next
+	if stampErr := stampTranscriptState(file, info, state); stampErr != nil {
+		return ObserveResult{}, nil, stampErr
+	}
+	result.ActiveTasks = state.snapshot()
+	return result, state, nil
 }
 
-// ReadBaseline returns the current complete-line frontier and latest candidate
-// reply for a bound conversation.
-func ReadBaseline(path string) (Baseline, error) {
+// readBaselineWithState scans the whole visible log once and returns the task
+// state at the baseline cursor for the sidecar cache.
+func readBaselineWithState(path string) (Baseline, *transcriptTaskState, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return Baseline{}, nil
+			return Baseline{}, nil, nil
 		}
-		return Baseline{}, fmt.Errorf("open antigravity transcript: %w", err)
+		return Baseline{}, nil, fmt.Errorf("open antigravity transcript: %w", err)
 	}
 	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil {
-		return Baseline{}, fmt.Errorf("stat antigravity transcript: %w", err)
+		return Baseline{}, nil, fmt.Errorf("stat antigravity transcript: %w", err)
 	}
-	baseline := Baseline{FileID: transcriptFileID(info)}
+	state := &transcriptTaskState{fileID: transcriptFileID(info)}
+	baseline := Baseline{FileID: state.fileID}
 	if info.Size() <= 0 {
-		return baseline, nil
+		if stampErr := stampTranscriptState(file, info, state); stampErr != nil {
+			return Baseline{}, nil, stampErr
+		}
+		return baseline, state, nil
 	}
 	bufSize := info.Size()
 	if bufSize > maxTranscriptChunk {
@@ -127,7 +139,7 @@ func ReadBaseline(path string) (Baseline, error) {
 		}
 		n, readErr := file.ReadAt(chunk[:readSize], offset)
 		if readErr != nil && readErr != io.EOF {
-			return Baseline{}, fmt.Errorf("read antigravity transcript: %w", readErr)
+			return Baseline{}, nil, fmt.Errorf("read antigravity transcript: %w", readErr)
 		}
 		data := chunk[:n]
 		complete := bytes.LastIndexByte(data, '\n')
@@ -135,7 +147,7 @@ func ReadBaseline(path string) (Baseline, error) {
 			if int64(n) >= maxTranscriptChunk {
 				nextOffset, found, skipErr := skipOversizedTranscriptLine(file, offset+int64(n), info.Size())
 				if skipErr != nil {
-					return Baseline{}, skipErr
+					return Baseline{}, nil, skipErr
 				}
 				if found {
 					offset = nextOffset
@@ -150,7 +162,7 @@ func ReadBaseline(path string) (Baseline, error) {
 			if lineEnd < 0 {
 				break
 			}
-			if events, ok := parseTranscriptLine(data[:lineEnd], offset); ok {
+			if events, ok := stepTranscriptLine(data[:lineEnd], offset, state); ok {
 				baseline.HasHistory = true
 				for _, event := range events {
 					if event.Kind == EventReply {
@@ -166,7 +178,82 @@ func ReadBaseline(path string) (Baseline, error) {
 		}
 	}
 	baseline.Offset = offset
-	return baseline, nil
+	state.offset = offset
+	if stampErr := stampTranscriptState(file, info, state); stampErr != nil {
+		return Baseline{}, nil, stampErr
+	}
+	baseline.ActiveTasks = state.snapshot()
+	return baseline, state, nil
+}
+
+// ReadBaseline returns the current complete-line frontier and latest candidate
+// reply for a bound conversation.
+func ReadBaseline(path string) (Baseline, error) {
+	baseline, _, err := readBaselineWithState(path)
+	return baseline, err
+}
+
+// scanTranscript consumes complete lines in [startOffset, size). It only emits
+// events when collect is set; prefix rebuilds still advance the task state.
+func scanTranscript(file *os.File, startOffset, size int64, state *transcriptTaskState, collect bool) ([]Event, int64, error) {
+	var events []Event
+	cursor := startOffset
+	accumulatedBytes := 0
+	for cursor < size {
+		readSize := size - cursor
+		if readSize > maxTranscriptChunk {
+			readSize = maxTranscriptChunk
+		}
+		chunk := make([]byte, readSize)
+		n, readErr := file.ReadAt(chunk, cursor)
+		if readErr != nil && readErr != io.EOF {
+			return nil, 0, fmt.Errorf("read antigravity transcript: %w", readErr)
+		}
+		data := chunk[:n]
+		complete := bytes.LastIndexByte(data, '\n')
+		if complete < 0 {
+			if int64(n) >= maxTranscriptChunk {
+				nextOffset, found, skipErr := skipOversizedTranscriptLine(file, cursor+int64(n), size)
+				if skipErr != nil {
+					return nil, 0, skipErr
+				}
+				if found {
+					cursor = nextOffset
+					if collect {
+						// Match the incremental contract: stop after skipping
+						// the oversized line so the next call reads its tail.
+						return events, cursor, nil
+					}
+					continue
+				}
+			}
+			break
+		}
+		data = data[:complete+1]
+		for len(data) > 0 {
+			lineEnd := bytes.IndexByte(data, '\n')
+			if lineEnd < 0 {
+				break
+			}
+			lineEvents, ok := stepTranscriptLine(data[:lineEnd], cursor, state)
+			cursor += int64(lineEnd) + 1
+			data = data[lineEnd+1:]
+			if !ok || !collect {
+				continue
+			}
+			events = append(events, lineEvents...)
+			for _, event := range lineEvents {
+				accumulatedBytes += len(event.Text) + len(event.Focus) + len(event.Tool)
+			}
+			if len(events) > 0 && accumulatedBytes >= maxObserveEventTextBytes {
+				return events, cursor, nil
+			}
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return events, cursor, nil
 }
 
 func skipOversizedTranscriptLine(file *os.File, start int64, size int64) (int64, bool, error) {
@@ -198,7 +285,152 @@ func skipOversizedTranscriptLine(file *os.File, start int64, size int64) (int64,
 	return pos, false, nil
 }
 
-func parseTranscriptLine(line []byte, offset int64) ([]Event, bool) {
+// transcriptTaskState tracks tasks started by one transcript cursor. A state is
+// only mutated while owned by one read; cached states are cloned first.
+type transcriptTaskState struct {
+	fileID           string
+	offset           int64
+	size             int64
+	modTime          time.Time
+	headBytes        []byte
+	tailBytes        []byte
+	tasks            map[string]BackgroundTask
+	plannerStep      int64
+	hasPlannerStep   bool
+	lastPlannerCalls []transcriptCall
+}
+
+func (s *transcriptTaskState) clone() *transcriptTaskState {
+	if s == nil {
+		return nil
+	}
+	cloned := &transcriptTaskState{
+		fileID: s.fileID, offset: s.offset, size: s.size, modTime: s.modTime,
+		plannerStep: s.plannerStep, hasPlannerStep: s.hasPlannerStep,
+	}
+	if len(s.headBytes) > 0 {
+		cloned.headBytes = append([]byte(nil), s.headBytes...)
+	}
+	if len(s.tailBytes) > 0 {
+		cloned.tailBytes = append([]byte(nil), s.tailBytes...)
+	}
+	if len(s.tasks) > 0 {
+		cloned.tasks = make(map[string]BackgroundTask, len(s.tasks))
+		for id, task := range s.tasks {
+			cloned.tasks[id] = task
+		}
+	}
+	if len(s.lastPlannerCalls) > 0 {
+		cloned.lastPlannerCalls = append([]transcriptCall(nil), s.lastPlannerCalls...)
+	}
+	return cloned
+}
+
+// stampTranscriptState records the file identity metadata used to reject a
+// cached state after an in-place rewrite of the consumed prefix.
+func stampTranscriptState(file *os.File, info os.FileInfo, state *transcriptTaskState) error {
+	if state == nil {
+		return nil
+	}
+	state.size = info.Size()
+	state.modTime = info.ModTime()
+	state.headBytes = nil
+	state.tailBytes = nil
+	if state.offset <= 0 {
+		return nil
+	}
+	head, tail, err := transcriptPrefixSample(file, state.offset)
+	if err != nil {
+		return err
+	}
+	state.headBytes = head
+	state.tailBytes = tail
+	return nil
+}
+
+// transcriptCacheValid accepts a cached state only when the cursor is unchanged
+// and the already-consumed prefix still matches the current file.
+func transcriptCacheValid(file *os.File, info os.FileInfo, startOffset int64, cached *transcriptTaskState) bool {
+	if cached == nil || cached.fileID != transcriptFileID(info) || cached.offset != startOffset {
+		return false
+	}
+	size := info.Size()
+	if startOffset < 0 || startOffset > size {
+		return false
+	}
+	if startOffset == size {
+		if cached.size != size || !cached.modTime.Equal(info.ModTime()) {
+			return false
+		}
+	}
+	if startOffset == 0 {
+		return true
+	}
+	head, tail, err := transcriptPrefixSample(file, startOffset)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(head, cached.headBytes) && bytes.Equal(tail, cached.tailBytes)
+}
+
+func transcriptPrefixSample(file *os.File, offset int64) ([]byte, []byte, error) {
+	if offset <= 0 {
+		return nil, nil, nil
+	}
+	headSize := offset
+	if headSize > transcriptCacheSampleBytes {
+		headSize = transcriptCacheSampleBytes
+	}
+	head := make([]byte, headSize)
+	headRead, readErr := file.ReadAt(head, 0)
+	if readErr != nil && readErr != io.EOF {
+		return nil, nil, fmt.Errorf("read antigravity transcript prefix: %w", readErr)
+	}
+	head = head[:headRead]
+	tailStart := offset - transcriptCacheSampleBytes
+	if tailStart < 0 {
+		tailStart = 0
+	}
+	tail := make([]byte, offset-tailStart)
+	tailRead, readErr := file.ReadAt(tail, tailStart)
+	if readErr != nil && readErr != io.EOF {
+		return nil, nil, fmt.Errorf("read antigravity transcript tail: %w", readErr)
+	}
+	tail = tail[:tailRead]
+	return head, tail, nil
+}
+
+func (s *transcriptTaskState) ensureTasks() {
+	if s.tasks == nil {
+		s.tasks = make(map[string]BackgroundTask)
+	}
+}
+
+func (s *transcriptTaskState) hasBlockingTasks() bool {
+	if s == nil {
+		return false
+	}
+	for _, task := range s.tasks {
+		if !task.Daemon {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *transcriptTaskState) snapshot() []BackgroundTask {
+	if s == nil || len(s.tasks) == 0 {
+		return nil
+	}
+	tasks := make([]BackgroundTask, 0, len(s.tasks))
+	for _, task := range s.tasks {
+		tasks = append(tasks, task)
+	}
+	sort.Slice(tasks, func(i, j int) bool { return tasks[i].ID < tasks[j].ID })
+	return tasks
+}
+
+func stepTranscriptLine(line []byte, offset int64, state *transcriptTaskState) ([]Event, bool) {
 	line = bytes.TrimSpace(line)
 	if len(line) == 0 {
 		return nil, false
@@ -228,40 +460,205 @@ func parseTranscriptLine(line []byte, offset int64) ([]Event, bool) {
 		}
 		return []Event{{Kind: EventError, Text: text, Offset: offset}}, true
 	case "PLANNER_RESPONSE":
-		toolCalls := transcriptToolCalls(raw)
-		events := make([]Event, 0, 1+len(toolCalls))
-		if text := sanitizeMultilineText(content, 0); text != "" {
-			eventKind := EventProgress
-			if len(toolCalls) == 0 {
-				eventKind = EventReply
-			}
-			events = append(events, Event{Kind: eventKind, Text: text, Offset: offset})
-		}
-		for _, call := range toolCalls {
-			name := strings.TrimSpace(call.name)
-			switch name {
-			case "update_focus":
-				focus := sanitizeTranscriptText(call.focus, 160)
-				if focus != "" {
-					events = append(events, Event{Kind: EventFocus, Focus: focus, Text: focus, Offset: offset})
-				}
-			case "ask_question":
-				events = append(events, Event{Kind: EventAwaitDesktop, Text: "等待桌面端回答", Offset: offset})
-			default:
-				if name != "" {
-					events = append(events, Event{Kind: EventTool, Tool: name, Offset: offset})
-				}
-			}
-		}
-		return events, true
+		return stepPlannerResponse(raw, content, offset, state), true
+	case "GENERIC":
+		stepGenericLine(raw, content, state)
+		return nil, true
+	case "SYSTEM_MESSAGE":
+		stepSystemMessageLine(content, state)
+		return nil, true
 	default:
 		return nil, true
 	}
 }
 
+func stepPlannerResponse(raw map[string]json.RawMessage, content string, offset int64, state *transcriptTaskState) []Event {
+	toolCalls := transcriptToolCalls(raw)
+	if state != nil && len(toolCalls) > 0 {
+		state.lastPlannerCalls = toolCalls
+		if step, ok := transcriptStepIndex(raw); ok {
+			state.plannerStep = step
+			state.hasPlannerStep = true
+		} else {
+			state.hasPlannerStep = false
+		}
+		applyManageSubagents(state, toolCalls)
+	}
+	events := make([]Event, 0, 1+len(toolCalls))
+	if text := sanitizeMultilineText(content, 0); text != "" {
+		eventKind := EventProgress
+		if len(toolCalls) == 0 && (state == nil || !state.hasBlockingTasks()) {
+			eventKind = EventReply
+		}
+		events = append(events, Event{Kind: eventKind, Text: text, Offset: offset})
+	}
+	for _, call := range toolCalls {
+		name := strings.TrimSpace(call.name)
+		switch name {
+		case "update_focus":
+			focus := sanitizeTranscriptText(call.focus, 160)
+			if focus != "" {
+				events = append(events, Event{Kind: EventFocus, Focus: focus, Text: focus, Offset: offset})
+			}
+		case "ask_question":
+			events = append(events, Event{Kind: EventAwaitDesktop, Text: "等待桌面端回答", Offset: offset})
+		default:
+			if name != "" {
+				events = append(events, Event{Kind: EventTool, Tool: name, Offset: offset})
+			}
+		}
+	}
+	return events
+}
+
+func stepGenericLine(raw map[string]json.RawMessage, content string, state *transcriptTaskState) {
+	if state == nil {
+		return
+	}
+	status := strings.ToUpper(strings.TrimSpace(firstJSONString(raw, "status", "Status")))
+	genericStep, hasGenericStep := transcriptStepIndex(raw)
+	if status == "RUNNING" {
+		for _, match := range transcriptBackgroundTaskPattern.FindAllStringSubmatch(content, -1) {
+			id := strings.TrimSpace(match[1])
+			if id == "" {
+				continue
+			}
+			state.ensureTasks()
+			state.tasks[id] = BackgroundTask{
+				ID: id, Kind: BackgroundTaskKindTask,
+				Daemon: state.backgroundTaskDaemon(genericStep, hasGenericStep, content),
+			}
+		}
+	}
+	if status == "DONE" {
+		for _, match := range transcriptTaskCancelledPattern.FindAllStringSubmatch(content, -1) {
+			delete(state.tasks, strings.TrimSpace(match[1]))
+		}
+	}
+	for _, match := range transcriptSubagentPattern.FindAllStringSubmatch(content, -1) {
+		id := unquoteTranscriptValue(match[1])
+		if id == "" {
+			continue
+		}
+		state.ensureTasks()
+		state.tasks[id] = BackgroundTask{ID: id, Kind: BackgroundTaskKindSubagent}
+	}
+}
+
+func stepSystemMessageLine(content string, state *transcriptTaskState) {
+	if state == nil {
+		return
+	}
+	if strings.Contains(content, transcriptServerRestartNotice) {
+		state.tasks = nil
+	}
+	for _, pattern := range []*regexp.Regexp{transcriptTaskFinishedPattern, transcriptTaskWasCancelledPattern} {
+		for _, match := range pattern.FindAllStringSubmatch(content, -1) {
+			delete(state.tasks, strings.TrimSpace(match[1]))
+		}
+	}
+	match := transcriptSystemSenderPattern.FindStringSubmatch(content)
+	if len(match) < 2 {
+		return
+	}
+	senderID := strings.TrimSpace(match[1])
+	if senderID == "" {
+		return
+	}
+	// Subagents report completion only as a sender-scoped system message.
+	if task, ok := state.tasks[senderID]; ok && task.Kind == BackgroundTaskKindSubagent {
+		delete(state.tasks, senderID)
+	}
+}
+
+func (s *transcriptTaskState) backgroundTaskDaemon(genericStep int64, hasGenericStep bool, content string) bool {
+	if s == nil {
+		return false
+	}
+	if hasGenericStep && s.hasPlannerStep {
+		index := genericStep - s.plannerStep - 1
+		if index >= 0 && index < int64(len(s.lastPlannerCalls)) {
+			return s.lastPlannerCalls[index].isDaemon
+		}
+	}
+	description := transcriptTaskDescription(content)
+	if description != "" {
+		for _, call := range s.lastPlannerCalls {
+			if !isBackgroundTaskTool(call.name) || call.command == "" {
+				continue
+			}
+			if strings.HasPrefix(description, call.command) || strings.HasPrefix(call.command, description) {
+				return call.isDaemon
+			}
+		}
+	}
+	count := 0
+	var only transcriptCall
+	for _, call := range s.lastPlannerCalls {
+		if isBackgroundTaskTool(call.name) {
+			count++
+			only = call
+		}
+	}
+	if count == 1 {
+		return only.isDaemon
+	}
+	return false
+}
+
+func transcriptTaskDescription(content string) string {
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "Task Description:") {
+			return strings.TrimSpace(strings.TrimPrefix(trimmed, "Task Description:"))
+		}
+	}
+	return ""
+}
+
+func applyManageSubagents(state *transcriptTaskState, calls []transcriptCall) {
+	if state == nil {
+		return
+	}
+	for _, call := range calls {
+		if call.name != "manage_subagents" {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(call.action)) {
+		case "kill_all":
+			for id, task := range state.tasks {
+				if task.Kind == BackgroundTaskKindSubagent {
+					delete(state.tasks, id)
+				}
+			}
+		case "kill":
+			for _, id := range call.conversationIDs {
+				id = strings.TrimSpace(id)
+				task, ok := state.tasks[id]
+				if ok && task.Kind == BackgroundTaskKindSubagent {
+					delete(state.tasks, id)
+				}
+			}
+		}
+	}
+}
+
+func isBackgroundTaskTool(name string) bool {
+	switch name {
+	case "run_command", "schedule", "run_workflow":
+		return true
+	default:
+		return false
+	}
+}
+
 type transcriptCall struct {
-	name  string
-	focus string
+	name            string
+	focus           string
+	isDaemon        bool
+	command         string
+	action          string
+	conversationIDs []string
 }
 
 func transcriptToolCalls(raw map[string]json.RawMessage) []transcriptCall {
@@ -284,17 +681,84 @@ func transcriptToolCalls(raw map[string]json.RawMessage) []transcriptCall {
 				}
 			}
 		}
-		focus := ""
+		parsed := transcriptCall{name: strings.ToLower(name)}
 		argsValue := firstJSONRaw(call, "args", "arguments", "input")
 		if len(argsValue) > 0 {
 			var args map[string]json.RawMessage
 			if json.Unmarshal(argsValue, &args) == nil {
-				focus = firstJSONString(args, "focus", "summary", "text", "title")
+				parsed.focus = firstJSONString(args, "focus", "summary", "text", "title")
+				parsed.isDaemon = transcriptBool(args, "IsDaemon", "is_daemon")
+				parsed.command = unquoteTranscriptValue(firstJSONString(args, "CommandLine", "command", "Prompt", "Description"))
+				parsed.action = firstJSONString(args, "Action", "action")
+				parsed.conversationIDs = transcriptStringList(args, "ConversationIds", "conversationIds", "conversation_ids")
 			}
 		}
-		result = append(result, transcriptCall{name: strings.ToLower(name), focus: focus})
+		result = append(result, parsed)
 	}
 	return result
+}
+
+func transcriptStepIndex(raw map[string]json.RawMessage) (int64, bool) {
+	value := firstJSONRaw(raw, "step_index", "stepIndex")
+	if len(value) == 0 {
+		return 0, false
+	}
+	var number int64
+	if json.Unmarshal(value, &number) == nil {
+		return number, true
+	}
+	var text string
+	if json.Unmarshal(value, &text) == nil {
+		if number, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64); err == nil {
+			return number, true
+		}
+	}
+	return 0, false
+}
+
+func transcriptBool(raw map[string]json.RawMessage, keys ...string) bool {
+	value := firstJSONRaw(raw, keys...)
+	if len(value) == 0 {
+		return false
+	}
+	var flag bool
+	if json.Unmarshal(value, &flag) == nil {
+		return flag
+	}
+	var text string
+	if json.Unmarshal(value, &text) == nil {
+		return strings.EqualFold(strings.TrimSpace(text), "true")
+	}
+	return false
+}
+
+func transcriptStringList(raw map[string]json.RawMessage, keys ...string) []string {
+	value := firstJSONRaw(raw, keys...)
+	if len(value) == 0 {
+		return nil
+	}
+	var items []string
+	if json.Unmarshal(value, &items) == nil {
+		return items
+	}
+	var encoded string
+	if json.Unmarshal(value, &encoded) == nil {
+		if json.Unmarshal([]byte(encoded), &items) == nil {
+			return items
+		}
+	}
+	return nil
+}
+
+func unquoteTranscriptValue(value string) string {
+	value = strings.TrimSpace(value)
+	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+		var unquoted string
+		if json.Unmarshal([]byte(value), &unquoted) == nil {
+			return unquoted
+		}
+	}
+	return value
 }
 
 func transcriptContent(raw map[string]json.RawMessage) string {
@@ -337,6 +801,17 @@ func firstJSONString(raw map[string]json.RawMessage, keys ...string) string {
 	}
 	return ""
 }
+
+var (
+	transcriptBackgroundTaskPattern   = regexp.MustCompile(`Tool is running as a background task with task id:\s*(\S+)`)
+	transcriptSubagentPattern         = regexp.MustCompile(`"conversationId"\s*:\s*"((?:[^"\\]|\\.)*)"`)
+	transcriptTaskCancelledPattern    = regexp.MustCompile(`Task "([^"]+)" cancell?ed\.`)
+	transcriptSystemSenderPattern     = regexp.MustCompile(`sender\s*=\s*([^\s\]]+)`)
+	transcriptTaskFinishedPattern     = regexp.MustCompile(`Task id "([^"]+)" finished with result:`)
+	transcriptTaskWasCancelledPattern = regexp.MustCompile(`Task id "([^"]+)" was cancell?ed with result:`)
+)
+
+const transcriptServerRestartNotice = "All your subagents and background tasks have been stopped due to server restart."
 
 var transcriptSecretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(token|secret|password|api[_-]?key|authorization)\s*[:=]\s*\S+`),

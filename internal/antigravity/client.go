@@ -135,13 +135,14 @@ func (c *Client) Observe(ctx context.Context, conversationID, fileID string, off
 		return ObserveResult{}, err
 	}
 	var response struct {
-		ProtocolVersion int          `json:"protocol_version"`
-		InstanceID      string       `json:"instance_id"`
-		Conversation    Conversation `json:"conversation"`
-		Events          []Event      `json:"events"`
-		NextFileID      string       `json:"next_file_id"`
-		NextOffset      int64        `json:"next_offset"`
-		Discontinuous   bool         `json:"discontinuous"`
+		ProtocolVersion int              `json:"protocol_version"`
+		InstanceID      string           `json:"instance_id"`
+		Conversation    Conversation     `json:"conversation"`
+		Events          []Event          `json:"events"`
+		NextFileID      string           `json:"next_file_id"`
+		NextOffset      int64            `json:"next_offset"`
+		Discontinuous   bool             `json:"discontinuous"`
+		ActiveTasks     []BackgroundTask `json:"active_tasks,omitempty"`
 	}
 	request := map[string]any{"file_id": fileID, "offset": offset}
 	if err := c.do(ctx, http.MethodPost, "/v1/conversations/"+url.PathEscape(conversationID)+"/observe", request, &response); err != nil {
@@ -150,7 +151,7 @@ func (c *Client) Observe(ctx context.Context, conversationID, fileID string, off
 	return ObserveResult{
 		Conversation: response.Conversation, Events: response.Events,
 		NextFileID: response.NextFileID, NextOffset: response.NextOffset,
-		Discontinuous: response.Discontinuous,
+		Discontinuous: response.Discontinuous, ActiveTasks: response.ActiveTasks,
 	}, nil
 }
 
