@@ -1,8 +1,10 @@
 package messaging
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"strings"
 	"sync"
 	"testing"
@@ -382,6 +384,54 @@ func TestCodexUnavailableHostDoesNotQueueOrWriteInput(t *testing.T) {
 	}
 	if !strings.Contains(text, "运行通道暂不可用") || !strings.Contains(text, "绑定保持不变") {
 		t.Fatalf("reply=%q, want binding-preserving unavailable notice", text)
+	}
+}
+
+func TestCodexThreadWriteRejectionKeepsBindingAndLogsOnce(t *testing.T) {
+	h, ag, opts, route := liveMessageFixture(t, false)
+	const userMessage = "这条用户需求不得进入诊断日志"
+	opts.message = userMessage
+	ag.runErr = &agent.CodexThreadNotWritableError{
+		ThreadID: "thread-1", ThreadStatus: "systemError", Phase: agent.CodexThreadRejectPhasePreflightRead,
+	}
+	var logs bytes.Buffer
+	previousOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previousOutput) })
+
+	h.startCodexAgentTask(opts)
+	waitUntil(t, func() bool { _, active := h.activeTask(route.conversationID); return !active })
+
+	threadID, pending := h.ensureCodexSessions().getThread(route.bindingKey, route.workspaceRoot)
+	if pending || threadID != "thread-1" {
+		t.Fatalf("thread=%q pending=%v, route binding must preserve the original thread", threadID, pending)
+	}
+	if _, active := h.activeTask(route.conversationID); active {
+		t.Fatal("thread write rejection must not leave an active or queued task")
+	}
+	logLines := 0
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if !strings.Contains(line, "event=codex_thread_write_rejected") {
+			continue
+		}
+		logLines++
+		for _, want := range []string{
+			"task_id=", "thread_id=thread-1", "phase=preflight_read", "thread_status=systemError",
+		} {
+			if !strings.Contains(line, want) {
+				t.Fatalf("log line=%q, want %q", line, want)
+			}
+		}
+		if strings.Contains(line, userMessage) {
+			t.Fatalf("diagnostic log leaked user input: %q", line)
+		}
+	}
+	if logLines != 1 {
+		t.Fatalf("codex_thread_write_rejected log lines=%d, want exactly 1; logs=%q", logLines, logs.String())
+	}
+	text := strings.Join(opts.reply.(*platformtest.Replier).TextsSnapshot(), "\n")
+	if !strings.Contains(text, "当前 Codex 会话处于异常状态（systemError）") {
+		t.Fatalf("reply=%q, want systemError thread notice", text)
 	}
 }
 

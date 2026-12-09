@@ -25,6 +25,24 @@ func friendlyAgentError(err error) string {
 	if errors.Is(err, agent.ErrCodexDesktopDeliveryUnknown) {
 		return "共享 Codex 通道在请求发送后中断，任务是否已开始暂时无法确认。当前窗口绑定保持不变；请先发送 /cx status 确认状态，避免重复提交。"
 	}
+	var threadErr *agent.CodexThreadNotWritableError
+	if errors.As(err, &threadErr) {
+		status := strings.TrimSpace(threadErr.ThreadStatus)
+		if status == "" {
+			status = "unknown"
+		}
+		if strings.EqualFold(status, "systemError") {
+			return "当前 Codex 会话处于异常状态（systemError），这条消息未发送。当前窗口仍绑定此会话；请发送 /cx ls 切换其他会话，或发送 /cx new 开启新会话。"
+		}
+		switch threadErr.Phase {
+		case agent.CodexThreadRejectPhasePostResumeRead:
+			return "当前 Codex 会话在写入前恢复后仍未就绪（" + status + "），这条消息未发送。当前窗口仍绑定此会话；请稍后重试，或发送 /cx ls 切换、/cx new 开启新会话。"
+		case agent.CodexThreadRejectPhaseSteerMissingTurnID:
+			return "当前 Codex 会话显示运行中，但未暴露活动 turn ID，这条消息未发送。当前窗口仍绑定此会话；请稍后重试，或发送 /cx status 查看状态。"
+		default:
+			return "当前 Codex 会话暂不可写（" + status + "），这条消息未发送。当前窗口仍绑定此会话；请发送 /cx status 查看状态，或用 /cx new 开启新会话。"
+		}
+	}
 	if errors.Is(err, agent.ErrCodexRuntimeUnavailable) ||
 		errors.Is(err, agent.ErrCodexDesktopOwnershipUnknown) ||
 		errors.Is(err, agent.ErrCodexDesktopDisconnected) {

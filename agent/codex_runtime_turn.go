@@ -277,7 +277,11 @@ func (a *ACPAgent) prepareCodexRuntimeForWrite(
 ) (CodexThreadBinding, error) {
 	if binding.Runtime != CodexRuntimeWeClaw {
 		if strings.EqualFold(binding.State.ThreadStatus, "systemError") {
-			return binding, fmt.Errorf("%w: Codex thread 处于 systemError", ErrCodexRuntimeUnavailable)
+			return binding, &CodexThreadNotWritableError{
+				ThreadID:     req.Ref.ThreadID,
+				ThreadStatus: binding.State.ThreadStatus,
+				Phase:        CodexThreadRejectPhasePreflightRead,
+			}
 		}
 		return binding, nil
 	}
@@ -285,7 +289,11 @@ func (a *ACPAgent) prepareCodexRuntimeForWrite(
 	defer a.codexSubscriptionMu.Unlock()
 	needsResume := strings.EqualFold(binding.State.ThreadStatus, "notLoaded") && !binding.State.Active
 	if strings.EqualFold(binding.State.ThreadStatus, "systemError") {
-		return binding, fmt.Errorf("%w: Codex thread 处于 systemError", ErrCodexRuntimeUnavailable)
+		return binding, &CodexThreadNotWritableError{
+			ThreadID:     req.Ref.ThreadID,
+			ThreadStatus: binding.State.ThreadStatus,
+			Phase:        CodexThreadRejectPhasePreflightRead,
+		}
 	}
 	if !needsResume {
 		return binding, nil
@@ -309,7 +317,11 @@ func (a *ACPAgent) prepareCodexRuntimeForWrite(
 		return binding, err
 	}
 	if strings.EqualFold(state.ThreadStatus, "systemError") || strings.EqualFold(state.ThreadStatus, "notLoaded") {
-		return binding, fmt.Errorf("%w: Codex thread 状态为 %s", ErrCodexRuntimeUnavailable, state.ThreadStatus)
+		return binding, &CodexThreadNotWritableError{
+			ThreadID:     req.Ref.ThreadID,
+			ThreadStatus: state.ThreadStatus,
+			Phase:        CodexThreadRejectPhasePostResumeRead,
+		}
 	}
 	binding, err = a.commitCodexThreadBindingIntent(
 		intent, false, true,
@@ -419,7 +431,11 @@ func (a *ACPAgent) submitCodexSteer(
 	turnID := strings.TrimSpace(state.ActiveTurnID)
 	if turnID == "" {
 		if raceRetries <= 0 {
-			return "", fmt.Errorf("%w: active thread did not expose a turn id", ErrCodexRuntimeUnavailable)
+			return "", &CodexThreadNotWritableError{
+				ThreadID:     req.Runtime.Ref.ThreadID,
+				ThreadStatus: firstNonEmpty(state.ThreadStatus, "active"),
+				Phase:        CodexThreadRejectPhaseSteerMissingTurnID,
+			}
 		}
 		return a.rereadAndSubmitCodexSteer(ctx, req, raceRetries-1)
 	}

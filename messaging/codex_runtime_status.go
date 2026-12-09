@@ -619,6 +619,11 @@ func compactCodexStatusAccountIdentity(status agent.CodexAccountStatus) string {
 }
 
 func compactCodexRuntimeStatusLines(resolution codexRuntimeResolution) (string, string) {
+	if strings.EqualFold(resolution.Binding.State.ThreadStatus, "systemError") &&
+		(resolution.Binding.Runtime == agent.CodexRuntimeWeClaw ||
+			resolution.Binding.Runtime == agent.CodexRuntimeDesktop) {
+		return "任务: 当前线程异常（systemError）", "运行通道: Host 可达，当前线程不可写"
+	}
 	taskLine := "任务: 空闲"
 	if resolution.Binding.State.Active || resolution.Rollout.Active {
 		taskLine = "任务: 正在执行"

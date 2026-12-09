@@ -56,6 +56,72 @@ func TestRenderFinalFailureWarnsWhenCodexDeliveryIsUnknown(t *testing.T) {
 	}
 }
 
+func TestRenderFinalFailureExplainsCodexThreadNotWritable(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want []string
+	}{
+		{
+			name: "systemError",
+			err: fmt.Errorf("写入失败: %w", &agent.CodexThreadNotWritableError{
+				ThreadID: "thread-1", ThreadStatus: "systemError", Phase: agent.CodexThreadRejectPhasePreflightRead,
+			}),
+			want: []string{
+				"当前 Codex 会话处于异常状态（systemError），这条消息未发送。",
+				"当前窗口仍绑定此会话", "/cx ls", "/cx new",
+			},
+		},
+		{
+			name: "post resume notLoaded",
+			err: &agent.CodexThreadNotWritableError{
+				ThreadID: "thread-1", ThreadStatus: "notLoaded", Phase: agent.CodexThreadRejectPhasePostResumeRead,
+			},
+			want: []string{
+				"当前 Codex 会话在写入前恢复后仍未就绪（notLoaded），这条消息未发送。",
+				"当前窗口仍绑定此会话", "/cx ls", "/cx new",
+			},
+		},
+		{
+			name: "steer missing turn id",
+			err: &agent.CodexThreadNotWritableError{
+				ThreadID: "thread-1", ThreadStatus: "active", Phase: agent.CodexThreadRejectPhaseSteerMissingTurnID,
+			},
+			want: []string{
+				"当前 Codex 会话显示运行中，但未暴露活动 turn ID，这条消息未发送。",
+				"当前窗口仍绑定此会话", "/cx status",
+			},
+		},
+		{
+			name: "fallback",
+			err: &agent.CodexThreadNotWritableError{
+				ThreadID: "thread-1", ThreadStatus: "unknown", Phase: agent.CodexThreadRejectPhaseSelectionValidate,
+			},
+			want: []string{
+				"当前 Codex 会话暂不可写（unknown），这条消息未发送。",
+				"当前窗口仍绑定此会话", "/cx status", "/cx new",
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := renderFinalFailure("", test.err)
+			for _, want := range test.want {
+				if !strings.Contains(got, want) {
+					t.Fatalf("reply=%q, want %q", got, want)
+				}
+			}
+			for _, unwanted := range []string{
+				"共享 Codex 运行通道暂不可用", "发送 /new", "你可以调整需求后重试",
+			} {
+				if strings.Contains(got, unwanted) {
+					t.Fatalf("thread write rejection must omit %q, got %q", unwanted, got)
+				}
+			}
+		})
+	}
+}
+
 func TestRenderAcceptance(t *testing.T) {
 	taskTitle := progressTaskTitle("修复 WeClaw 里 Codex 实时回复碎片化的问题，并保留 stream 兼容模式", 13)
 	got := renderAcceptance(taskTitle)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -21,6 +22,39 @@ var (
 	ErrCodexInputDeliveryUnknown         = errors.New("Codex 输入交付状态未知")
 	ErrCodexInputDeliveryUnconfirmed     = errors.New("Codex 输入是否已接收无法确认")
 )
+
+const (
+	CodexThreadRejectPhasePreflightRead      = "preflight_read"
+	CodexThreadRejectPhasePostResumeRead     = "post_resume_read"
+	CodexThreadRejectPhaseSelectionValidate  = "selection_validate"
+	CodexThreadRejectPhaseSteerMissingTurnID = "steer_missing_turn_id"
+)
+
+// CodexThreadNotWritableError 表示 Host 可达，但当前 thread 自身不可写。
+// 它刻意不包装 ErrCodexRuntimeUnavailable，避免消息层把线程状态误报为通道故障。
+type CodexThreadNotWritableError struct {
+	ThreadID     string
+	ThreadStatus string
+	Phase        string
+}
+
+func (e *CodexThreadNotWritableError) Error() string {
+	if e == nil {
+		return "Codex thread 不可写"
+	}
+	status := firstNonEmpty(e.ThreadStatus, "unknown")
+	switch e.Phase {
+	case CodexThreadRejectPhasePostResumeRead:
+		return fmt.Sprintf("Codex thread 恢复后状态为 %s", status)
+	case CodexThreadRejectPhaseSteerMissingTurnID:
+		return "Codex active thread 未暴露 turn ID"
+	default:
+		if strings.EqualFold(strings.TrimSpace(e.ThreadStatus), "systemError") {
+			return "Codex thread 处于 systemError"
+		}
+		return fmt.Sprintf("Codex thread 不可写（状态 %s）", status)
+	}
+}
 
 type CodexControlOwner string
 

@@ -41,6 +41,27 @@ func TestCodexStatusReturnsSharedHostState(t *testing.T) {
 	}
 }
 
+func TestCodexStatusShowsSystemErrorThreadAsHostReachableNotWritable(t *testing.T) {
+	h, ag, runtime := codexRuntimeStatusFixture(t)
+	ag.setBindingState(agent.CodexThreadState{ThreadID: "thread-1", ThreadStatus: "systemError"})
+
+	result := h.renderCodexStatus(runtime)
+
+	for _, want := range []string{
+		"绑定: 已绑定",
+		"Host: WeClaw 官方 daemon（共享）",
+		"任务: 当前线程异常（systemError）",
+		"运行通道: Host 可达，当前线程不可写",
+	} {
+		if !strings.Contains(result.Reply, want) {
+			t.Fatalf("reply=%q, want %q", result.Reply, want)
+		}
+	}
+	if strings.Contains(result.Reply, "任务: 空闲") || strings.Contains(result.Reply, "任务: 正在执行") {
+		t.Fatalf("systemError thread must not render as idle or running: %q", result.Reply)
+	}
+}
+
 func TestCodexStatusShowsCurrentThreadModelAndEffort(t *testing.T) {
 	h, ag, runtime := codexRuntimeStatusFixture(t)
 	configured := &codexConfiguredLiveAgent{
@@ -520,6 +541,36 @@ func TestCompactCodexRuntimeStatusLinesPreserveTaskAndRuntimeFailures(t *testing
 			resolution: codexRuntimeResolution{Binding: agent.CodexThreadBinding{Runtime: agent.CodexRuntimeUnknown}},
 			task:       "任务: 空闲",
 			runtime:    "运行通道: 不可用（未确认）",
+		},
+		{
+			name: "systemError overrides stale rollout",
+			resolution: codexRuntimeResolution{
+				Binding: agent.CodexThreadBinding{
+					Runtime: agent.CodexRuntimeWeClaw,
+					State:   agent.CodexThreadState{ThreadStatus: "systemError"},
+				},
+				Rollout: codexRolloutTaskState{Active: true},
+			},
+			task:    "任务: 当前线程异常（systemError）",
+			runtime: "运行通道: Host 可达，当前线程不可写",
+		},
+		{
+			name: "desktop systemError",
+			resolution: codexRuntimeResolution{Binding: agent.CodexThreadBinding{
+				Runtime: agent.CodexRuntimeDesktop,
+				State:   agent.CodexThreadState{ThreadStatus: "systemError"},
+			}},
+			task:    "任务: 当前线程异常（systemError）",
+			runtime: "运行通道: Host 可达，当前线程不可写",
+		},
+		{
+			name: "notLoaded remains recoverable",
+			resolution: codexRuntimeResolution{Binding: agent.CodexThreadBinding{
+				Runtime: agent.CodexRuntimeWeClaw,
+				State:   agent.CodexThreadState{ThreadStatus: "notLoaded"},
+			}},
+			task:    "任务: 空闲",
+			runtime: "运行通道: 可用",
 		},
 	}
 	for _, test := range tests {

@@ -3,6 +3,7 @@ package messaging
 import (
 	"context"
 	"errors"
+	"log"
 	"time"
 
 	"github.com/fastclaw-ai/weclaw/agent"
@@ -116,6 +117,11 @@ func (h *Handler) finishAgentTaskLifecycle(lifecycle agentTaskLifecycle, reply s
 	} else if err != nil {
 		lifecycle.opts.task.recordTerminalView(time.Now(), "failed")
 		reply = renderFinalFailure(lifecycle.opts.replyPrefix, err)
+		var threadErr *agent.CodexThreadNotWritableError
+		if errors.As(err, &threadErr) {
+			log.Printf("[codex-task] event=codex_thread_write_rejected task_id=%s thread_id=%s phase=%s thread_status=%s",
+				trace.TaskID, threadErr.ThreadID, threadErr.Phase, threadErr.ThreadStatus)
+		}
 		h.recordTraceStage(trace, "task.failed", "failed", err.Error())
 	} else {
 		lifecycle.opts.task.recordTerminalView(time.Now(), "completed")

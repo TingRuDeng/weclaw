@@ -979,11 +979,141 @@ func TestRunCodexTurnRejectsSystemErrorWithoutWriting(t *testing.T) {
 		Runtime: request, Message: "不得排队或晚到执行",
 	})
 
-	if !errors.Is(err, ErrCodexRuntimeUnavailable) {
-		t.Fatalf("RunCodexTurn error=%v, want ErrCodexRuntimeUnavailable", err)
+	var threadErr *CodexThreadNotWritableError
+	if !errors.As(err, &threadErr) {
+		t.Fatalf("RunCodexTurn error=%v, want *CodexThreadNotWritableError", err)
+	}
+	if threadErr.ThreadStatus != "systemError" || threadErr.Phase != CodexThreadRejectPhasePreflightRead {
+		t.Fatalf("thread error=%#v, want systemError preflight_read", threadErr)
+	}
+	if errors.Is(err, ErrCodexRuntimeUnavailable) {
+		t.Fatalf("thread write rejection must not be reported as runtime unavailable: %v", err)
 	}
 	if !reflect.DeepEqual(methods, []string{"thread/read"}) {
 		t.Fatalf("methods=%v, want read-only failure", methods)
+	}
+}
+
+func TestRunCodexTurnRejectsThreadStillNotWritableAfterResume(t *testing.T) {
+	tests := []struct {
+		name        string
+		reReadState string
+		wantMethods []string
+	}{
+		{
+			name:        "still notLoaded",
+			reReadState: "notLoaded",
+			wantMethods: []string{"thread/read", "thread/turns/list", "thread/resume", "thread/read", "thread/turns/list"},
+		},
+		{
+			name:        "becomes systemError",
+			reReadState: "systemError",
+			wantMethods: []string{"thread/read", "thread/turns/list", "thread/resume", "thread/read"},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			a := NewACPAgent(ACPAgentConfig{
+				Command: "codex", Args: []string{"app-server"},
+				StateFile: filepath.Join(t.TempDir(), "state.json"),
+			})
+			request := remoteCodexRuntimeRequest("thread-1", "route-1", 1)
+			a.threads[request.Ref.ConversationID] = request.Ref.ThreadID
+			resumeCalls := 0
+			var methods []string
+			a.rpcCall = func(_ context.Context, method string, _ interface{}) (json.RawMessage, error) {
+				methods = append(methods, method)
+				switch method {
+				case "thread/read":
+					status := "notLoaded"
+					if resumeCalls > 0 {
+						status = test.reReadState
+					}
+					return json.RawMessage(fmt.Sprintf(`{"thread":{"id":"thread-1","status":{"type":%q}}}`, status)), nil
+				case "thread/turns/list":
+					return json.RawMessage(`{"data":[],"nextCursor":null}`), nil
+				case "thread/resume":
+					resumeCalls++
+					return json.RawMessage(`{"thread":{"id":"thread-1"}}`), nil
+				default:
+					return nil, fmt.Errorf("unwritable thread must not be written, got %s", method)
+				}
+			}
+
+			_, err := a.RunCodexTurn(context.Background(), CodexTurnRequest{
+				Runtime: request, Message: "不得写入",
+			})
+
+			var threadErr *CodexThreadNotWritableError
+			if !errors.As(err, &threadErr) {
+				t.Fatalf("RunCodexTurn error=%v, want *CodexThreadNotWritableError", err)
+			}
+			if threadErr.Phase != CodexThreadRejectPhasePostResumeRead || threadErr.ThreadStatus != test.reReadState {
+				t.Fatalf("thread error=%#v, want post_resume_read status %q", threadErr, test.reReadState)
+			}
+			if errors.Is(err, ErrCodexRuntimeUnavailable) {
+				t.Fatalf("thread write rejection must not be reported as runtime unavailable: %v", err)
+			}
+			if resumeCalls != 1 {
+				t.Fatalf("resume calls=%d, want exactly one resume attempt", resumeCalls)
+			}
+			if !reflect.DeepEqual(methods, test.wantMethods) {
+				t.Fatalf("methods=%v, want %v", methods, test.wantMethods)
+			}
+		})
+	}
+}
+
+func TestValidateCodexThreadRejectsSystemErrorAsNotWritable(t *testing.T) {
+	a := NewACPAgent(ACPAgentConfig{
+		Command: "codex", Args: []string{"app-server"},
+		StateFile: filepath.Join(t.TempDir(), "state.json"),
+	})
+	a.rpcCall = func(_ context.Context, method string, _ interface{}) (json.RawMessage, error) {
+		if method != "thread/read" {
+			return nil, fmt.Errorf("validation must not call %s", method)
+		}
+		return json.RawMessage(`{"thread":{"id":"thread-1","status":{"type":"systemError"}}}`), nil
+	}
+
+	_, err := a.ValidateCodexThread(context.Background(), "conversation-1", "thread-1")
+
+	var threadErr *CodexThreadNotWritableError
+	if !errors.As(err, &threadErr) {
+		t.Fatalf("ValidateCodexThread error=%v, want *CodexThreadNotWritableError", err)
+	}
+	if threadErr.ThreadID != "thread-1" || threadErr.ThreadStatus != "systemError" ||
+		threadErr.Phase != CodexThreadRejectPhaseSelectionValidate {
+		t.Fatalf("thread error=%#v, want selection_validate systemError for thread-1", threadErr)
+	}
+	if errors.Is(err, ErrCodexRuntimeUnavailable) {
+		t.Fatalf("selection rejection must not be reported as runtime unavailable: %v", err)
+	}
+}
+
+func TestSubmitCodexSteerRejectsActiveThreadWithoutTurnID(t *testing.T) {
+	a := NewACPAgent(ACPAgentConfig{
+		Command: "codex", Args: []string{"app-server"},
+		StateFile: filepath.Join(t.TempDir(), "state.json"),
+	})
+	request := remoteCodexRuntimeRequest("thread-1", "route-1", 1)
+
+	_, err := a.submitCodexSteer(context.Background(), CodexTurnRequest{
+		Runtime: request, Message: "不得写入",
+	}, CodexThreadState{
+		ThreadID: "thread-1", ThreadStatus: "active", Active: true,
+	}, 0)
+
+	var threadErr *CodexThreadNotWritableError
+	if !errors.As(err, &threadErr) {
+		t.Fatalf("submitCodexSteer error=%v, want *CodexThreadNotWritableError", err)
+	}
+	if threadErr.ThreadID != "thread-1" || threadErr.ThreadStatus != "active" ||
+		threadErr.Phase != CodexThreadRejectPhaseSteerMissingTurnID {
+		t.Fatalf("thread error=%#v, want steer_missing_turn_id for active thread-1", threadErr)
+	}
+	if errors.Is(err, ErrCodexRuntimeUnavailable) {
+		t.Fatalf("missing turn ID must not be reported as runtime unavailable: %v", err)
 	}
 }
 

@@ -110,7 +110,11 @@ func validateCodexThreadSelectionState(threadID string, state CodexThreadState, 
 		return CodexThreadState{}, fmt.Errorf("Codex Host returned thread %q for target %q", got, threadID)
 	}
 	if strings.EqualFold(state.ThreadStatus, "systemError") {
-		return CodexThreadState{}, fmt.Errorf("%w: Codex thread 处于 systemError", ErrCodexRuntimeUnavailable)
+		return CodexThreadState{}, &CodexThreadNotWritableError{
+			ThreadID:     strings.TrimSpace(threadID),
+			ThreadStatus: state.ThreadStatus,
+			Phase:        CodexThreadRejectPhaseSelectionValidate,
+		}
 	}
 	return state, nil
 }
