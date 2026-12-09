@@ -678,6 +678,152 @@ func TestAntigravityObserverDiscontinuityResetsBlockingTaskState(t *testing.T) {
 	}
 }
 
+func TestAntigravityObserverProgressCardOmitsToolNames(t *testing.T) {
+	route := "feishu:bot:tenant:dm:chat:user"
+	msg := antigravityTestMessage(route)
+	reply := newAntigravityFakeReplier(platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: msg.AccountID, ChatID: msg.ChatID})
+	client := &antigravityFakeClient{}
+	calls := 0
+	client.observeFn = func(conversationID, fileID string, offset int64) (antigravity.ObserveResult, error) {
+		calls++
+		switch calls {
+		case 1:
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_RUNNING"},
+				Events: []antigravity.Event{
+					{Kind: antigravity.EventTurnInput, Text: "q", Offset: 0},
+					{Kind: antigravity.EventFocus, Focus: "梳理配置加载", Offset: 0},
+					{Kind: antigravity.EventTool, Tool: "write_file", Offset: 1},
+					{Kind: antigravity.EventTool, Tool: "run_command", Offset: 2},
+					{Kind: antigravity.EventProgress, Text: "正在更新配置", Offset: 3},
+				},
+				NextFileID: "f1", NextOffset: 10,
+			}, nil
+		case 2:
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+				Events:       []antigravity.Event{{Kind: antigravity.EventReply, Text: "最终回复", Offset: 10}},
+				NextFileID:   "f1", NextOffset: 20,
+			}, nil
+		default:
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+				NextFileID:   "f1", NextOffset: 20,
+			}, nil
+		}
+	}
+	h := newAntigravityTestHandler(client)
+	defer h.StopAntigravityObservers()
+	h.installAntigravityBinding(msg, route, reply, antigravity.Conversation{ID: "conv-a", Title: "Alpha"}, antigravity.Baseline{})
+	waitForAntigravity(t, func() bool { return len(reply.snapshotResults()) == 1 })
+	if result := reply.snapshotResults()[0]; result.text != "最终回复" {
+		t.Fatalf("result = %+v", result)
+	}
+	updates, completed, failed, _, _ := reply.stream.snapshot()
+	if completed != "本轮已完成" || failed != "" {
+		t.Fatalf("completed=%q failed=%q updates=%q", completed, failed, updates)
+	}
+	content := strings.Join(updates, "\n")
+	for _, want := range []string{"聚焦：梳理配置加载", "正在更新配置"} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("progress card missing %q: %q", want, content)
+		}
+	}
+	for _, unwanted := range []string{"工具：", "write_file", "run_command"} {
+		if strings.Contains(content, unwanted) {
+			t.Fatalf("progress card must not contain %q: %q", unwanted, content)
+		}
+	}
+}
+
+func TestAntigravityObserverToolOnlyTurnStaysActiveWithoutBlankCard(t *testing.T) {
+	route := "feishu:bot:tenant:dm:chat:user"
+	msg := antigravityTestMessage(route)
+
+	t.Run("tool-only turn delivers final reply without opening a card", func(t *testing.T) {
+		reply := newAntigravityFakeReplier(platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: msg.AccountID, ChatID: msg.ChatID})
+		client := &antigravityFakeClient{}
+		calls := 0
+		client.observeFn = func(conversationID, fileID string, offset int64) (antigravity.ObserveResult, error) {
+			calls++
+			switch calls {
+			case 1:
+				return antigravity.ObserveResult{
+					Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_RUNNING"},
+					Events:       []antigravity.Event{{Kind: antigravity.EventTool, Tool: "read_file", Offset: 0}},
+					NextFileID:   "f1", NextOffset: 5,
+				}, nil
+			case 2:
+				return antigravity.ObserveResult{
+					Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+					Events:       []antigravity.Event{{Kind: antigravity.EventReply, Text: "工具轮次回复", Offset: 5}},
+					NextFileID:   "f1", NextOffset: 10,
+				}, nil
+			default:
+				return antigravity.ObserveResult{
+					Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+					NextFileID:   "f1", NextOffset: 10,
+				}, nil
+			}
+		}
+		h := newAntigravityTestHandler(client)
+		defer h.StopAntigravityObservers()
+		h.installAntigravityBinding(msg, route, reply, antigravity.Conversation{ID: "conv-a", Title: "Alpha"}, antigravity.Baseline{})
+		waitForAntigravity(t, func() bool { return len(reply.snapshotResults()) == 1 })
+		results := reply.snapshotResults()
+		if results[0].text != "工具轮次回复" {
+			t.Fatalf("results = %+v", results)
+		}
+		select {
+		case <-reply.opened:
+			t.Fatal("tool-only turn must not open a blank progress card")
+		default:
+		}
+		if updates, _, _, _, _ := reply.stream.snapshot(); len(updates) != 0 {
+			t.Fatalf("blank progress card updates = %q", updates)
+		}
+	})
+
+	t.Run("tool-only turn going idle reports unconfirmed", func(t *testing.T) {
+		reply := newAntigravityFakeReplier(platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: msg.AccountID, ChatID: msg.ChatID})
+		client := &antigravityFakeClient{}
+		calls := 0
+		client.observeFn = func(conversationID, fileID string, offset int64) (antigravity.ObserveResult, error) {
+			calls++
+			if calls == 1 {
+				return antigravity.ObserveResult{
+					Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_RUNNING"},
+					Events:       []antigravity.Event{{Kind: antigravity.EventTool, Tool: "run_command", Offset: 0}},
+					NextFileID:   "f1", NextOffset: 5,
+				}, nil
+			}
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+				NextFileID:   "f1", NextOffset: 5,
+			}, nil
+		}
+		h := newAntigravityTestHandler(client)
+		defer h.StopAntigravityObservers()
+		h.installAntigravityBinding(msg, route, reply, antigravity.Conversation{ID: "conv-a", Title: "Alpha"}, antigravity.Baseline{})
+		waitForAntigravity(t, func() bool {
+			for _, text := range reply.snapshotTexts() {
+				if strings.Contains(text, "会话已空闲，本轮结果未确认。") {
+					return true
+				}
+			}
+			return false
+		})
+		select {
+		case <-reply.opened:
+			t.Fatal("tool-only turn must not open a blank progress card")
+		default:
+		}
+		if results := reply.snapshotResults(); len(results) != 0 {
+			t.Fatalf("unconfirmed turn must not produce a result: %+v", results)
+		}
+	})
+}
+
 func TestAntigravityObserverMidBindingBaselineDoesNotResendHistory(t *testing.T) {
 	route := "feishu:bot:tenant:dm:chat:user"
 	msg := antigravityTestMessage(route)

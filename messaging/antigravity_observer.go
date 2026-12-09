@@ -140,13 +140,12 @@ func (o *antigravityObserver) run(baseline antigravity.Baseline) {
 					progress = appendAntigravityProgress(progress, "聚焦："+event.Focus)
 				}
 			case antigravity.EventTool:
+				// 工具名属于底层实现细节，不进入飞书进度卡片；
+				// 这里只把本轮标记为活跃，保证纯工具轮次仍能投递最终回复。
 				if !activity && turnFileID == "" {
 					turnFileID = eventFileID
 				}
 				activity = true
-				if strings.TrimSpace(event.Tool) != "" {
-					progress = appendAntigravityProgress(progress, "工具："+event.Tool)
-				}
 			case antigravity.EventAwaitDesktop:
 				if !activity && turnFileID == "" {
 					turnFileID = eventFileID
