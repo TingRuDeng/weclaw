@@ -16,44 +16,56 @@ type codexTaskPreflightOptions struct {
 	taskOpts codexAgentTaskOptions
 	route    codexConversationRoute
 	cancel   context.CancelFunc
+	// noActiveTurn 控制 ErrCodexNoActiveTurn 时的等待方式：广播与既有调用保持原地等待，
+	// 单聊首次启动在锁外等待，重试路径不再等待。
+	noActiveTurn codexPreflightNoActiveTurn
 }
+
+type codexPreflightNoActiveTurn int
+
+const (
+	codexPreflightWaitInline codexPreflightNoActiveTurn = iota
+	codexPreflightWaitOutsideLocks
+	codexPreflightDoNotWait
+)
 
 // preflightCodexTaskStart only intercepts a message when this frontend already
 // has a progress lifecycle for the same thread. A new frontend task always
 // proceeds through RunCodexTurn, which performs the authoritative read and
 // start/steer dispatch itself.
-func (h *Handler) preflightCodexTaskStart(opts codexTaskPreflightOptions) bool {
+func (h *Handler) preflightCodexTaskStart(opts codexTaskPreflightOptions) (bool, <-chan struct{}) {
 	if opts.route.threadID == "" {
-		return false
+		return false, nil
 	}
 	if _, ok := opts.taskOpts.agent.(agent.CodexInputSteeringAgent); !ok {
-		return false
+		return false, nil
 	}
 	task, ok := h.activeTask(opts.route.conversationID)
 	if !ok {
-		return false
+		return false, nil
 	}
 	// 飞书需要先把可控任务的补充输入暂存，并展示“引导 / 撤回 / 停止”操作卡；
 	// 只读镜像没有可用的控制入口，继续走原有不可接收提示。
 	if opts.taskOpts.platform == platform.PlatformFeishu && !codexTaskUsesReadOnlySynchronization(task) {
-		return false
+		return false, nil
 	}
 	task.mu.Lock()
 	sameThread := strings.TrimSpace(task.codexThreadID) == strings.TrimSpace(opts.route.threadID)
 	task.mu.Unlock()
 	if !sameThread {
-		return false
+		return false, nil
 	}
 	return h.steerMessageIntoLiveTask(opts, task)
 }
 
 // steerMessageIntoLiveTask submits accepted input directly to the canonical
 // app-server turn. No WeClaw-private pending queue sits between equal frontends.
-func (h *Handler) steerMessageIntoLiveTask(opts codexTaskPreflightOptions, task *activeAgentTask) bool {
+// 返回的 done 通道非空时表示需由调用方在释放自身锁后等待旧任务结束。
+func (h *Handler) steerMessageIntoLiveTask(opts codexTaskPreflightOptions, task *activeAgentTask) (bool, <-chan struct{}) {
 	taskOpts := opts.taskOpts
 	steeringAgent, ok := taskOpts.agent.(agent.CodexInputSteeringAgent)
 	if !ok {
-		return false
+		return false, nil
 	}
 	submitCtx := opts.ctx
 	if submitCtx == nil {
@@ -67,23 +79,29 @@ func (h *Handler) steerMessageIntoLiveTask(opts codexTaskPreflightOptions, task 
 			opts.cancel()
 			sendPlatformText(taskOpts.ctx, taskOpts.reply, taskOpts.userID,
 				"当前仅能同步 Codex 任务进度，输入未发送且不会排队。请在运行通道恢复后重新发送。")
-			return true
+			return true, nil
+		}
+		switch opts.noActiveTurn {
+		case codexPreflightWaitOutsideLocks:
+			return false, task.done
+		case codexPreflightDoNotWait:
+			return false, nil
 		}
 		select {
 		case <-task.done:
-			return false
+			return false, nil
 		case <-submitCtx.Done():
 			opts.cancel()
 			sendPlatformText(taskOpts.ctx, taskOpts.reply, taskOpts.userID,
 				"Codex Host 已空闲，但本地上一任务的终态同步尚未完成；输入未发送且不会排队，请重新发送。")
-			return true
+			return true, nil
 		}
 	}
 	opts.cancel()
 	if err != nil {
 		sendPlatformText(taskOpts.ctx, taskOpts.reply, taskOpts.userID,
 			"发送到当前共享 Codex 任务失败: "+friendlyAgentError(err))
-		return true
+		return true, nil
 	}
 	delivery := codexGuideDeliveryResult{ReplyText: codexGuideAcceptedReply}
 	if task != nil {
@@ -94,7 +112,7 @@ func (h *Handler) steerMessageIntoLiveTask(opts codexTaskPreflightOptions, task 
 	if delivery.ReplyText != "" {
 		sendPlatformText(taskOpts.ctx, taskOpts.reply, taskOpts.userID, delivery.ReplyText)
 	}
-	return true
+	return true, nil
 }
 
 func codexTaskUsesReadOnlySynchronization(task *activeAgentTask) bool {

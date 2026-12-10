@@ -535,14 +535,35 @@ func stepGenericLine(raw map[string]json.RawMessage, content string, state *tran
 			delete(state.tasks, strings.TrimSpace(match[1]))
 		}
 	}
-	for _, match := range transcriptSubagentPattern.FindAllStringSubmatch(content, -1) {
-		id := unquoteTranscriptValue(match[1])
-		if id == "" {
-			continue
+	if status == "RUNNING" && strings.Contains(content, transcriptSubagentCreationMarker) &&
+		state.matchesSubagentCreationStep(genericStep, hasGenericStep) {
+		for _, match := range transcriptSubagentPattern.FindAllStringSubmatch(content, -1) {
+			id := unquoteTranscriptValue(match[1])
+			if id == "" {
+				continue
+			}
+			state.ensureTasks()
+			state.tasks[id] = BackgroundTask{ID: id, Kind: BackgroundTaskKindSubagent}
 		}
-		state.ensureTasks()
-		state.tasks[id] = BackgroundTask{ID: id, Kind: BackgroundTaskKindSubagent}
 	}
+}
+
+// matchesSubagentCreationStep keeps ordinary tool output that merely contains a
+// conversation ID from being registered as a subagent. With a planner step
+// available the corresponding tool call must be the subagent creator; older
+// transcripts without step indexes fall back to the creation marker alone.
+func (s *transcriptTaskState) matchesSubagentCreationStep(genericStep int64, hasGenericStep bool) bool {
+	if s == nil {
+		return false
+	}
+	if !hasGenericStep || !s.hasPlannerStep {
+		return true
+	}
+	index := genericStep - s.plannerStep - 1
+	if index < 0 || index >= int64(len(s.lastPlannerCalls)) {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(s.lastPlannerCalls[index].name), transcriptSubagentCreatorTool)
 }
 
 func stepSystemMessageLine(content string, state *transcriptTaskState) {
@@ -812,6 +833,11 @@ var (
 )
 
 const transcriptServerRestartNotice = "All your subagents and background tasks have been stopped due to server restart."
+
+const (
+	transcriptSubagentCreationMarker = "Created the following subagent"
+	transcriptSubagentCreatorTool    = "invoke_subagent"
+)
 
 var transcriptSecretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(token|secret|password|api[_-]?key|authorization)\s*[:=]\s*\S+`),

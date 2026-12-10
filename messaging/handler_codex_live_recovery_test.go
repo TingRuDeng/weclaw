@@ -117,15 +117,18 @@ func TestCodexDesktopLocalInteractionErrorIsNotTerminal(t *testing.T) {
 	}
 }
 
-func TestCodexDesktopDisconnectDoesNotFinishTask(t *testing.T) {
+func TestCodexDesktopDisconnectKeepsTaskUntilWatcherExits(t *testing.T) {
 	h, runtime, cancel := disconnectedExternalRuntimeFixture(t)
 	done := make(chan struct{})
 	go func() { h.runExternalCodexTaskWatcher(runtime); close(done) }()
 	waitUntil(t, func() bool { return taskPhase(runtime.task) == codexTaskDisconnected })
+	if _, active := h.activeTask(runtime.opts.conversationID); !active {
+		t.Fatal("重连窗口内必须保留任务以等待恢复")
+	}
 	cancel()
 	<-done
-	if _, active := h.activeTask(runtime.opts.conversationID); !active {
-		t.Fatal("Desktop 断线误结束了任务")
+	if _, active := h.activeTask(runtime.opts.conversationID); active {
+		t.Fatal("watcher 退出后未释放 active task")
 	}
 }
 

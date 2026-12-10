@@ -127,13 +127,14 @@ func (a *ACPAgent) startCodexAppServerTurn(runtime *codexAppServerTurnRuntime) {
 
 func (a *ACPAgent) callCodexAppServerTurnStart(runtime *codexAppServerTurnRuntime) error {
 	startedAt := time.Now()
-	result, err := a.rpc(runtime.opts.ctx, "turn/start", codexTurnStartParams{
+	result, rpcErr := a.rpc(runtime.opts.ctx, "turn/start", codexTurnStartParams{
 		ThreadID: runtime.threadID, ApprovalPolicy: a.approvalPolicyForContext(runtime.opts.ctx),
 		ApprovalsReviewer: a.approvalReviewerForCodex(),
 		Input:             buildCodexUserInputs(runtime.opts.message, runtime.opts.images),
 		SandboxPolicy:     map[string]interface{}{"type": a.sandboxPolicyTypeForCodex()},
 		Cwd:               a.cwdForConversation(runtime.opts.conversationID),
 	})
+	err := classifyCodexRejectedTurnStateRace("turn/start", rpcErr)
 	if turnID := codexTurnIDFromStartResult(result); turnID != "" {
 		if runtime.opts.onStarted != nil {
 			if acceptErr := runtime.opts.onStarted(turnID); acceptErr != nil {
@@ -278,7 +279,8 @@ func (runtime *codexAppServerTurnRuntime) clearReconcileFailure() {
 }
 
 func (a *ACPAgent) handleCodexAppServerTurnStartError(runtime *codexAppServerTurnRuntime, err error) (string, error) {
-	if errors.Is(err, ErrCodexInputDeliveryUnknown) {
+	if errors.Is(err, ErrCodexInputDeliveryUnknown) || isCodexRejectedTurnStateRace(err) {
+		// 明确未接受的写入竞态必须保留结构化分类，交给上层决定是否重读重试。
 		return "", err
 	}
 	result, _, handledErr := a.handleCodexAppServerEvent(runtime, &codexTurnEvent{Kind: "error", Text: err.Error()})

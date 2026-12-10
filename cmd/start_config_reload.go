@@ -46,18 +46,43 @@ func extractPlatformDefaultAgents(platforms map[string]config.PlatformConfig) ma
 	return defaultAgents
 }
 
-func runSoftConfigReloader(ctx context.Context, handler *messaging.Handler, registry *platform.Registry) {
+var softConfigReloadInterval = 2 * time.Second
+
+// applyStartupPlatformAccess 在 open 入站前读取磁盘最新配置并应用账号级
+// allowlist，同时返回同一次读取对应的 mtime 作为 soft reloader 的初始基线。
+func applyStartupPlatformAccess(registry *platform.Registry) (time.Time, error) {
+	var lastMod time.Time
+	err := config.WithLockedSnapshot(func(latest *config.Config) error {
+		path, err := config.ConfigPath()
+		if err != nil {
+			return err
+		}
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			if !os.IsNotExist(statErr) {
+				return statErr
+			}
+			lastMod = time.Time{}
+		} else {
+			lastMod = info.ModTime()
+		}
+		applyPlatformAccessConfig(registry, latest.Platforms)
+		return nil
+	})
+	if err != nil {
+		return time.Time{}, err
+	}
+	return lastMod, nil
+}
+
+func runSoftConfigReloader(ctx context.Context, handler *messaging.Handler, registry *platform.Registry, initialMod time.Time) {
 	path, err := config.ConfigPath()
 	if err != nil {
 		log.Printf("[config] WARNING: cannot resolve config path for hot reload: %v", err)
 		return
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return
-	}
-	lastMod := info.ModTime()
-	ticker := time.NewTicker(2 * time.Second)
+	lastMod := initialMod
+	ticker := time.NewTicker(softConfigReloadInterval)
 	defer ticker.Stop()
 	for {
 		select {

@@ -13,15 +13,20 @@ import (
 
 // startCodexAgentTask 先登记 active task 再后台执行，保证 /guide 和 /cancel 可及时进入 Handler。
 func (h *Handler) startCodexAgentTask(opts codexAgentTaskOptions) {
+	h.startCodexAgentTaskAttempt(opts, false)
+}
+
+// startCodexAgentTaskAttempt 执行一次完整启动；retried 表示旧任务退出后只重跑一次准入。
+func (h *Handler) startCodexAgentTaskAttempt(opts codexAgentTaskOptions, retried bool) {
 	opts.input = normalizeAgentInput(opts.input, opts.message)
 	if strings.TrimSpace(opts.routeUserID) == "" {
 		opts.routeUserID = opts.userID
 	}
 	bindingKey := codexBindingKey(opts.routeUserID, opts.agentName)
 	unlockRegistry := h.lockWorkspaceRegistryControl()
-	defer unlockRegistry()
+	defer func() { unlockRegistry() }()
 	unlockBinding := h.lockAgentExecution(codexBindingExecutionKey(bindingKey))
-	defer unlockBinding()
+	defer func() { unlockBinding() }()
 	// 后台任务保留消息上下文值，但不能随平台请求返回而被取消。
 	opts.ctx = context.WithoutCancel(opts.ctx)
 	agentCtx, cancelTaskTimeout := contextWithTaskTimeout(opts.ctx, opts.progressCfg)
@@ -52,11 +57,44 @@ func (h *Handler) startCodexAgentTask(opts codexAgentTaskOptions) {
 		sendPlatformText(opts.ctx, opts.reply, opts.userID, "当前 Codex 会话控制繁忙，请稍后重试。")
 		return
 	}
-	defer unlockControl()
-	if h.preflightCodexTaskStart(codexTaskPreflightOptions{
+	defer func() { unlockControl() }()
+	releaseStartLocks := func() {
+		unlockControl()
+		unlockControl = func() {}
+		unlockBinding()
+		unlockBinding = func() {}
+		unlockRegistry()
+		unlockRegistry = func() {}
+	}
+	noActiveTurn := codexPreflightWaitOutsideLocks
+	if retried {
+		noActiveTurn = codexPreflightDoNotWait
+	}
+	handled, waitForOldTask := h.preflightCodexTaskStart(codexTaskPreflightOptions{
 		ctx: controlCtx, taskOpts: opts, route: route, cancel: cancelTaskTimeout,
-	}) {
+		noActiveTurn: noActiveTurn,
+	})
+	if handled {
 		return
+	}
+	if waitForOldTask != nil {
+		// ErrCodexNoActiveTurn 只表示旧任务终态尚未落盘；必须在锁外等待，
+		// 之后重新读取最新 route/thread 再走一次准入，避免重复提交或沿用旧 thread。
+		releaseStartLocks()
+		select {
+		case <-waitForOldTask:
+			cancelControl()
+			cancelTaskTimeout()
+			retryOpts := opts
+			retryOpts.route = h.codexConversationRouteForSession(opts.userID, opts.routeUserID, opts.agentName, opts.agent)
+			h.startCodexAgentTaskAttempt(retryOpts, true)
+			return
+		case <-agentCtx.Done():
+			cancelTaskTimeout()
+			sendPlatformText(opts.ctx, opts.reply, opts.userID,
+				"Codex Host 已空闲，但本地上一任务的终态同步尚未完成；输入未发送且不会排队，请重新发送。")
+			return
+		}
 	}
 	executionKey := route.conversationID
 	runtimeOwner, ownerRevision := codexTaskOwnerSnapshot(opts.agent)

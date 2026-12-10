@@ -173,7 +173,7 @@ func (a *ACPAgent) runCodexTurn(ctx context.Context, req CodexTurnRequest, raceR
 			ctx, req.Runtime.Ref.ConversationID, req.Runtime.Ref.ThreadID, turnID, req.OnProgressEvent,
 		)
 	}
-	if runErr != nil && raceRetries > 0 && isCodexTurnStateRace(runErr) {
+	if runErr != nil && raceRetries > 0 && lease.acceptedTurnID() == "" && isCodexRejectedTurnStateRace(runErr) {
 		lease.finish()
 		releasePermit()
 		return a.redispatchCodexTurn(ctx, req, raceRetries-1)
@@ -460,7 +460,7 @@ func (a *ACPAgent) submitCodexSteer(
 			}
 			turnID = confirmedTurnID
 		} else {
-			if raceRetries > 0 && isCodexTurnStateRace(err) {
+			if raceRetries > 0 && isCodexRejectedTurnStateRace(err) {
 				return a.rereadAndSubmitCodexSteer(ctx, req, raceRetries-1)
 			}
 			recordCodexRejectedInputAttempt(req, baseline)
@@ -497,6 +497,36 @@ func (a *ACPAgent) rereadAndSubmitCodexSteer(
 		return "", ErrCodexNoActiveTurn
 	}
 	return a.submitCodexSteer(ctx, req, state, raceRetries)
+}
+
+// codexTurnRejectedStateRaceError 只由 turn/start 或 turn/steer 写入 RPC 在
+// 明确拒绝（非交付未知、非超时/断连）时包装，作为允许重读重试的唯一凭据。
+type codexTurnRejectedStateRaceError struct {
+	method string
+	err    error
+}
+
+func (e *codexTurnRejectedStateRaceError) Error() string { return e.err.Error() }
+func (e *codexTurnRejectedStateRaceError) Unwrap() error { return e.err }
+
+func isCodexRejectedTurnStateRace(err error) bool {
+	var target *codexTurnRejectedStateRaceError
+	return errors.As(err, &target)
+}
+
+// classifyCodexRejectedTurnStateRace 仅在写入调用点把明确的未接受状态竞态
+// 转为结构化错误；交付未知、超时和断连绝不进入可重发分类。
+func classifyCodexRejectedTurnStateRace(method string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if isCodexInputDeliveryUnknown(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if !isCodexTurnStateRace(err) {
+		return err
+	}
+	return &codexTurnRejectedStateRaceError{method: method, err: err}
 }
 
 func isCodexTurnStateRace(err error) bool {

@@ -25,7 +25,7 @@ func TestCodexDesktopStateRejectsPatchWithoutBaseline(t *testing.T) {
 	requested := make(chan string, 1)
 	store := newCodexDesktopStateStore(codexDesktopStateOptions{
 		now:             time.Now,
-		requestSnapshot: func(threadID string) { requested <- threadID },
+		requestSnapshot: func(threadID string, _ uint64, _ uint64, _ uint64) { requested <- threadID },
 	})
 
 	update, err := store.applyPatchSet(codexDesktopPatchSetSpec{
@@ -47,7 +47,7 @@ func TestCodexDesktopStateRejectsRevisionGap(t *testing.T) {
 	requests := 0
 	store := newCodexDesktopStateStore(codexDesktopStateOptions{
 		now: time.Now,
-		requestSnapshot: func(string) {
+		requestSnapshot: func(string, uint64, uint64, uint64) {
 			requests++
 		},
 	})

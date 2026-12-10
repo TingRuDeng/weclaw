@@ -30,6 +30,7 @@ type startRuntime struct {
 	trace           *observability.Store
 	drain           runtimeDrainer
 	shutdownTimeout time.Duration
+	configModTime   time.Time
 	runBridgeFn     func() error
 }
 
@@ -160,11 +161,16 @@ func runForegroundStartWithNotifier(cfg *config.Config, notifier *daemonReadyNot
 	if err != nil {
 		return err
 	}
+	// 开放入站前用磁盘最新权限覆盖启动预检快照，避免启动窗口内撤销的用户继续生效。
+	configModTime, err := applyStartupPlatformAccess(registry)
+	if err != nil {
+		return fmt.Errorf("应用磁盘最新平台权限失败: %w", err)
+	}
 	handler.SetPlatformRegistry(registry)
 	handler.SetPlatformAccessUpdater(latestPlatformAccessUpdater(registry))
 	runtime := startRuntime{
 		ctx: ctx, cancel: cancel, cfg: cfg, handler: handler, registry: registry, trace: traceStore,
-		drain: handler, shutdownTimeout: defaultRuntimeShutdownTimeout,
+		drain: handler, shutdownTimeout: defaultRuntimeShutdownTimeout, configModTime: configModTime,
 	}
 	if err := runtime.startServices(); err != nil {
 		return err
@@ -456,7 +462,7 @@ func (runtime startRuntime) startServices() error {
 	if err := runtime.handler.StartCodexFollowerReconciler(runtime.ctx, runtime.registry); err != nil {
 		return fmt.Errorf("start Codex follower reconciler: %w", err)
 	}
-	go runSoftConfigReloader(runtime.ctx, runtime.handler, runtime.registry)
+	go runSoftConfigReloader(runtime.ctx, runtime.handler, runtime.registry, runtime.configModTime)
 	apiServer := api.NewServer(runtime.apiAddress(),
 		api.WithToken(runtime.cfg.APIToken),
 		api.WithRegistry(runtime.registry),

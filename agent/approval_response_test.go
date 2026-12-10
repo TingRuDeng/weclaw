@@ -233,11 +233,12 @@ func TestReadLoopDispatchesCodexItemApprovalRequestToTurn(t *testing.T) {
 			a.notifyMu.Unlock()
 
 			raw := fmt.Sprintf(`{"jsonrpc":"2.0","id":11,"method":%q,"params":{"threadId":"thread-item-approval","turnId":"turn-1","itemId":"call-1","toolCall":{"cmd":"apply_patch"},"options":[{"optionId":"allow_once","name":"Allow","kind":"allow"},{"optionId":"deny_once","name":"Deny","kind":"deny"}]}}`, method)
+			scanner := bufio.NewScanner(strings.NewReader(raw + "\n"))
 			a.mu.Lock()
-			a.scanner = bufio.NewScanner(strings.NewReader(raw + "\n"))
+			a.scanner = scanner
 			a.mu.Unlock()
 
-			a.readLoop()
+			a.readLoop(scanner, nil, nil, 0)
 
 			select {
 			case evt := <-turnCh:
@@ -257,10 +258,11 @@ func TestReadLoopDispatchesCodexPermissionsApprovalRequestToTurn(t *testing.T) {
 	a.notifyMu.Unlock()
 
 	raw := `{"jsonrpc":"2.0","id":61,"method":"item/permissions/requestApproval","params":{"threadId":"thread-permissions","turnId":"turn-1","itemId":"call-1","cwd":"/workspace","reason":"Select workspace root","permissions":{"fileSystem":{"write":["/workspace"]},"network":{"enabled":true}}}}`
+	scanner := bufio.NewScanner(strings.NewReader(raw + "\n"))
 	a.mu.Lock()
-	a.scanner = bufio.NewScanner(strings.NewReader(raw + "\n"))
+	a.scanner = scanner
 	a.mu.Unlock()
-	a.readLoop()
+	a.readLoop(scanner, nil, nil, 0)
 
 	select {
 	case evt := <-turnCh:

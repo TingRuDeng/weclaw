@@ -59,9 +59,10 @@ func TestReadLoopConsumesCodexWarningWithoutUserProgress(t *testing.T) {
 	turnCh := make(chan *codexTurnEvent, 2)
 	a.turnCh["thread-1"] = turnCh
 	raw := `{"method":"warning","params":{"threadId":"thread-1","message":"Falling back from WebSockets to HTTPS transport. stream disconnected before completion"}}`
-	a.scanner = bufio.NewScanner(strings.NewReader(raw + "\n"))
+	scanner := bufio.NewScanner(strings.NewReader(raw + "\n"))
+	a.scanner = scanner
 
-	a.readLoop()
+	a.readLoop(scanner, nil, nil, 0)
 
 	event := <-turnCh
 	if event.Kind != "interrupted" || event.Text != "ACP runtime exited" {

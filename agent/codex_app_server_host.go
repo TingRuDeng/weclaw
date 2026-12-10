@@ -768,10 +768,12 @@ func (a *ACPAgent) attachCodexHostConnection(conn *websocket.Conn) error {
 		return fmt.Errorf("codex app-server client is already connected")
 	}
 	a.stdin = transport
-	a.scanner = newACPScanner(transport)
+	scanner := newACPScanner(transport)
+	a.scanner = scanner
 	a.wireEpoch++
+	epoch := a.wireEpoch
 	a.started = true
-	go a.readLoop()
+	go a.readLoop(scanner, nil, nil, epoch)
 	return nil
 }
 

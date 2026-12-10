@@ -133,12 +133,13 @@ func TestACPAgentReadLoopFailsPendingRequestsAndActiveTurnsOnEOF(t *testing.T) {
 	a.notifyMu.Lock()
 	a.turnCh["thread-1"] = turnCh
 	a.notifyMu.Unlock()
+	scanner := bufio.NewScanner(strings.NewReader(""))
 	a.mu.Lock()
-	a.scanner = bufio.NewScanner(strings.NewReader(""))
+	a.scanner = scanner
 	a.started = true
 	a.mu.Unlock()
 
-	a.readLoop()
+	a.readLoop(scanner, nil, nil, 0)
 
 	select {
 	case resp := <-pendingCh:

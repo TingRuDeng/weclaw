@@ -256,7 +256,7 @@ func (a *ACPAgent) steerCodexThreadInput(
 		"input":          inputs,
 	}
 	_, err := a.rpc(ctx, "turn/steer", params)
-	return err
+	return classifyCodexRejectedTurnStateRace("turn/steer", err)
 }
 
 // InterruptCodexThread 中断当前 active turn，用于远程 /stop 接管本地 App 任务。

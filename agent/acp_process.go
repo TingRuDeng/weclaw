@@ -154,13 +154,16 @@ func (a *ACPAgent) launchACPSubprocess(ctx context.Context) (int, error) {
 	}
 	a.cmd = cmd
 	a.stdin = stdin
-	a.scanner = newACPScanner(stdout)
-	a.acpProcessDone = make(chan error, 1)
+	scanner := newACPScanner(stdout)
+	a.scanner = scanner
+	processDone := make(chan error, 1)
+	a.acpProcessDone = processDone
 	a.wireEpoch++
+	epoch := a.wireEpoch
 	a.started = true
 	pid := cmd.Process.Pid
 	a.mu.Unlock()
-	go a.readLoop()
+	go a.readLoop(scanner, cmd, processDone, epoch)
 	log.Printf("[acp] started subprocess (command=%s, pid=%d)", a.command, pid)
 	return pid, nil
 }
@@ -195,6 +198,7 @@ func (a *ACPAgent) failACPStartup(pid int, startErr error) error {
 			_ = connection.Close()
 		}
 		stopCodexHostProcess(cmd, done)
+		a.failRuntimeWaiters("Codex app-server startup failed")
 		if stderr := a.stderrSnapshot(); stderr != nil {
 			if detail := stderr.LastError(); detail != "" {
 				return fmt.Errorf("agent startup failed (pid=%d): %w; stderr: %s", pid, startErr, detail)
@@ -216,6 +220,7 @@ func (a *ACPAgent) failACPStartup(pid int, startErr error) error {
 	a.mu.Unlock()
 	a.wireDispatchMu.Unlock()
 	stopACPProcess(stdin, cmd, processDone)
+	a.failRuntimeWaiters("ACP runtime startup failed")
 	if stderr := a.stderrSnapshot(); stderr != nil {
 		if detail := stderr.LastError(); detail != "" {
 			return fmt.Errorf("agent startup failed (pid=%d): %w; stderr: %s", pid, startErr, detail)

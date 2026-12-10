@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -27,6 +28,9 @@ type codexDesktopRuntime struct {
 	onEvents       func(string, []*codexTurnEvent)
 	refreshHistory func(context.Context, CodexThreadRef) error
 	tracked        map[string]bool
+	snapshotCtx    context.Context
+	snapshotCancel context.CancelFunc
+	snapshotEpoch  uint64
 }
 
 func (r *codexDesktopRuntime) approvalRequestState(ctx context.Context, threadID string, turnID string, requestID string) (ApprovalRequestState, error) {
@@ -93,6 +97,7 @@ func (r *codexDesktopRuntime) connect(ctx context.Context) error {
 }
 
 func (r *codexDesktopRuntime) disconnect() error {
+	r.cancelSnapshotRequests()
 	r.mu.Lock()
 	client := r.client
 	r.mu.Unlock()
@@ -100,6 +105,74 @@ func (r *codexDesktopRuntime) disconnect() error {
 		return nil
 	}
 	return client.Disconnect()
+}
+
+// snapshotRequestContext 把异步补拉绑定到当前连接 epoch；重连或断开时
+// 取消旧请求，旧 epoch 的请求不得影响新连接状态。
+func (r *codexDesktopRuntime) snapshotRequestContext(epoch uint64) context.Context {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.snapshotCancel != nil && r.snapshotEpoch == epoch {
+		return r.snapshotCtx
+	}
+	if r.snapshotCancel != nil {
+		r.snapshotCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	r.snapshotCtx, r.snapshotCancel, r.snapshotEpoch = ctx, cancel, epoch
+	return ctx
+}
+
+func (r *codexDesktopRuntime) cancelSnapshotRequests() {
+	r.mu.Lock()
+	cancel := r.snapshotCancel
+	epoch := r.snapshotEpoch
+	state := r.state
+	r.snapshotCtx, r.snapshotCancel, r.snapshotEpoch = nil, nil, 0
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if state != nil && epoch != 0 {
+		state.invalidateSnapshotRequests(epoch)
+	}
+}
+
+func (r *codexDesktopRuntime) desktopState() *codexDesktopStateStore {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.state
+}
+
+// scheduleSnapshotRequest 异步补拉完整历史，广播 worker 不等待 IPC 响应。
+func (r *codexDesktopRuntime) scheduleSnapshotRequest(
+	client *codexDesktopClient,
+	threadID string,
+	epoch uint64,
+	revision uint64,
+	token uint64,
+) {
+	if client == nil {
+		return
+	}
+	ctx := r.snapshotRequestContext(epoch)
+	go func() {
+		state := r.desktopState()
+		if client.Epoch() != epoch {
+			// 连接已换代：旧 epoch 的补拉不得借用新连接。
+			if state != nil {
+				state.completeSnapshotRequest(threadID, epoch, token, revision, true)
+			}
+			return
+		}
+		err := r.requestHistory(ctx, CodexThreadRef{ThreadID: threadID}, false)
+		if state != nil {
+			state.completeSnapshotRequest(threadID, epoch, token, revision, err != nil)
+		}
+		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("[acp] Desktop snapshot recovery failed (thread=%s): %v", threadID, err)
+		}
+	}()
 }
 
 // setEventHandler 注入 ACPAgent 的统一 turn event 分发器。
@@ -247,22 +320,25 @@ func (r *codexDesktopRuntime) ensureInitialized() *codexDesktopClient {
 		onDisconnect: r.handleDisconnect,
 	})
 	actions := newCodexDesktopActions(client, client.nextRequestID)
-	state := newCodexDesktopStateStore(codexDesktopStateOptions{
-		actions:            actions,
-		approvalStateProbe: r.approvalRequestState,
-		requestSnapshot: func(threadID string) {
-			ref := CodexThreadRef{ThreadID: threadID}
-			if err := r.requestHistory(context.Background(), ref, false); err != nil {
-				log.Printf("[acp] Desktop snapshot recovery failed (thread=%s): %v", threadID, err)
-			}
-		},
-	})
+	state := r.newDesktopState(client, actions)
 	r.client, r.actions, r.state = client, actions, state
 	return client
 }
 
+// newDesktopState 创建与 client 生命周期绑定的状态缓存与异步补拉回调。
+func (r *codexDesktopRuntime) newDesktopState(client *codexDesktopClient, actions *codexDesktopActions) *codexDesktopStateStore {
+	return newCodexDesktopStateStore(codexDesktopStateOptions{
+		actions:            actions,
+		approvalStateProbe: r.approvalRequestState,
+		requestSnapshot: func(threadID string, epoch uint64, revision uint64, token uint64) {
+			r.scheduleSnapshotRequest(client, threadID, epoch, revision, token)
+		},
+	})
+}
+
 // handleDisconnect 只降级实际运行位置；持久化远程控制方继续保持不变。
 func (r *codexDesktopRuntime) handleDisconnect(cause error) {
+	r.cancelSnapshotRequests()
 	r.mu.Lock()
 	owners, onDisconnect := r.owners, r.onDisconnect
 	r.mu.Unlock()

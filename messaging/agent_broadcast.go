@@ -197,6 +197,12 @@ func (h *Handler) beginClaudeBroadcastRuntime(req broadcastAgentsRequest, name s
 }
 
 func (h *Handler) beginCodexBroadcastRuntime(req broadcastAgentsRequest, name string, ag agent.Agent, ctx context.Context, reply platform.Replier, results chan<- broadcastAgentResult) (broadcastAgentRuntime, bool) {
+	return h.beginCodexBroadcastRuntimeAttempt(req, name, ag, ctx, reply, results, false)
+}
+
+// beginCodexBroadcastRuntimeAttempt 执行一次广播准入；retried 表示旧任务退出后
+// 仅重跑一次，第二次不再在锁内等待。
+func (h *Handler) beginCodexBroadcastRuntimeAttempt(req broadcastAgentsRequest, name string, ag agent.Agent, ctx context.Context, reply platform.Replier, results chan<- broadcastAgentResult, retried bool) (broadcastAgentRuntime, bool) {
 	interactionLease := &agentInteractionLease{}
 	ctx = h.withAgentInteractions(ctx, agentInteractionContextOptions{
 		actorUserID: req.userID, routeUserID: req.routeUserID, routeIsGroup: req.routeIsGroup,
@@ -209,7 +215,7 @@ func (h *Handler) beginCodexBroadcastRuntime(req broadcastAgentsRequest, name st
 	}
 	bindingKey := codexBindingKey(req.routeUserID, name)
 	unlockBinding := h.lockAgentExecution(codexBindingExecutionKey(bindingKey))
-	defer unlockBinding()
+	defer func() { unlockBinding() }()
 	route := h.codexConversationRouteForSession(req.userID, req.routeUserID, name, ag)
 	if _, err := h.validateCodexConversationBinding(route, ag); err != nil {
 		results <- newBroadcastAgentResult(req, name, err.Error(), false)
@@ -222,7 +228,7 @@ func (h *Handler) beginCodexBroadcastRuntime(req broadcastAgentsRequest, name st
 		results <- newBroadcastAgentResult(req, name, "Codex 会话控制繁忙，请稍后重试。", false)
 		return broadcastAgentRuntime{}, false
 	}
-	defer unlockControl()
+	defer func() { unlockControl() }()
 	taskOpts := codexAgentTaskOptions{
 		ctx: ctx, platform: req.platformName, accountID: req.accountID,
 		userID: req.userID, routeUserID: req.routeUserID, reply: reply,
@@ -231,11 +237,34 @@ func (h *Handler) beginCodexBroadcastRuntime(req broadcastAgentsRequest, name st
 		progressCfg: h.resolveProgressConfigForAccount(req.platformName, req.accountID, name), route: route,
 		trace: req.trace.WithConversation(route.conversationID).WithThreadTurn(route.threadID, ""),
 	}
-	if h.preflightCodexTaskStart(codexTaskPreflightOptions{
+	noActiveTurn := codexPreflightWaitOutsideLocks
+	if retried {
+		noActiveTurn = codexPreflightDoNotWait
+	}
+	handled, waitForOldTask := h.preflightCodexTaskStart(codexTaskPreflightOptions{
 		ctx: controlCtx, taskOpts: taskOpts, route: route, cancel: func() {},
-	}) {
+		noActiveTurn: noActiveTurn,
+	})
+	if handled {
 		results <- newBroadcastAgentResult(req, name, "", true)
 		return broadcastAgentRuntime{}, false
+	}
+	if waitForOldTask != nil {
+		// 旧任务断线收敛可能需要同一 thread-control 锁；必须在锁外等待，
+		// 旧任务结束后重读最新 route/thread 再准入一次。
+		unlockControl()
+		unlockControl = func() {}
+		unlockBinding()
+		unlockBinding = func() {}
+		select {
+		case <-waitForOldTask:
+			cancelControl()
+			return h.beginCodexBroadcastRuntimeAttempt(req, name, ag, ctx, reply, results, true)
+		case <-controlCtx.Done():
+			results <- newBroadcastAgentResult(req, name,
+				"Codex Host 已空闲，但本地上一任务的终态同步尚未完成；输入未发送且不会排队，请重新发送。", false)
+			return broadcastAgentRuntime{}, false
+		}
 	}
 	key := route.conversationID
 	retainedForPending := false
@@ -261,6 +290,12 @@ func (h *Handler) beginCodexBroadcastRuntime(req broadcastAgentsRequest, name st
 	if retainedForPending {
 		req.imageLease.release()
 	}
+	// 先按 control → binding 的顺序释放线程与绑定锁，再获取会话 execution 锁，
+	// 避免与首轮 thread 替换形成 AB-BA 死锁；defer 通过一次性包装防止二次释放。
+	unlockControl()
+	unlockControl = func() {}
+	unlockBinding()
+	unlockBinding = func() {}
 	task := admission.task
 	taskCtx := admission.taskCtx
 	unlock := h.lockAgentExecution(key)

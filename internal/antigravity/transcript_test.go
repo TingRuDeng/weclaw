@@ -483,6 +483,87 @@ func TestReadTranscriptSubagentCompletionArrivesAsSystemMessageSender(t *testing
 	}
 }
 
+func TestReadTranscriptIgnoresOrdinaryConversationIDs(t *testing.T) {
+	plannerLine := func(step int, tool string, args map[string]any) string {
+		return transcriptJSONLine(t, map[string]any{
+			"type": "PLANNER_RESPONSE", "step_index": step, "content": "执行工具",
+			"tool_calls": []any{map[string]any{"name": tool, "args": args}},
+		})
+	}
+	genericLine := func(step int, status, content string) string {
+		return transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "step_index": step, "status": status, "content": content,
+		})
+	}
+	cases := []struct {
+		name  string
+		lines []string
+	}{
+		{
+			name: "running read_file output",
+			lines: []string{
+				genericLine(2, "RUNNING", "read_file output: {\"conversationId\":\"ordinary-id\"}"),
+			},
+		},
+		{
+			name: "running grep output",
+			lines: []string{
+				genericLine(2, "RUNNING", "grep output: {\"conversationId\":\"ordinary-id\"}"),
+			},
+		},
+		{
+			name: "running run_command output",
+			lines: []string{
+				genericLine(2, "RUNNING", "run_command output: {\"conversationId\":\"ordinary-id\"}"),
+			},
+		},
+		{
+			name: "done output",
+			lines: []string{
+				genericLine(2, "DONE", "finished: {\"conversationId\":\"ordinary-id\"}"),
+			},
+		},
+		{
+			name: "step indexed creator marker with run_command planner call",
+			lines: []string{
+				plannerLine(1, "run_command", map[string]any{"CommandLine": "echo hi"}),
+				genericLine(2, "RUNNING", "Created the following subagent:\n{\"conversationId\":\"ordinary-id\"}"),
+			},
+		},
+		{
+			name: "step indexed invoke_subagent without creator marker",
+			lines: []string{
+				plannerLine(1, "invoke_subagent", map[string]any{}),
+				genericLine(2, "RUNNING", "tool output: {\"conversationId\":\"ordinary-id\"}"),
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "transcript.jsonl")
+			lines := append([]string{}, tc.lines...)
+			lines = append(lines, transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "最终结果"}))
+			writeTranscript(t, path, lines...)
+			result, err := ReadTranscript(path, "", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, task := range result.ActiveTasks {
+				if task.Kind == BackgroundTaskKindSubagent {
+					t.Fatalf("ordinary output registered as subagent: %+v", result.ActiveTasks)
+				}
+			}
+			if len(result.ActiveTasks) != 0 {
+				t.Fatalf("active tasks = %+v", result.ActiveTasks)
+			}
+			last := result.Events[len(result.Events)-1]
+			if last.Kind != EventReply || last.Text != "最终结果" {
+				t.Fatalf("final reply was blocked: %+v", result.Events)
+			}
+		})
+	}
+}
+
 func TestReadTranscriptTaskCancellationPaths(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "transcript.jsonl")
 	writeTranscript(t, path,

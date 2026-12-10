@@ -350,10 +350,12 @@ func (h *Handler) runExternalCodexTaskWatcher(runtime externalCodexTaskRuntime) 
 	if !result.Terminal {
 		h.recordTraceStage(trace, "task.observer_disconnected", "unknown", "observer ended without authoritative terminal")
 		_ = finishProgress("", false)
+		h.finishActiveTask(runtime.opts.conversationID, runtime.task)
 		return
 	}
 	if !runtime.task.shouldSendFinal() {
 		_ = finishProgress("", false)
+		h.finishActiveTask(runtime.opts.conversationID, runtime.task)
 		return
 	}
 	if result.ConfirmedTerminal {
@@ -371,6 +373,7 @@ func (h *Handler) runExternalCodexTaskWatcher(runtime externalCodexTaskRuntime) 
 	runtime.task.closeProgress()
 	if !h.claimActiveTaskTerminal(runtime.opts.conversationID, runtime.task) {
 		_ = finishProgress("", false)
+		h.finishActiveTask(runtime.opts.conversationID, runtime.task)
 		return
 	}
 	reply := renderFinalSuccess("", result.Final)

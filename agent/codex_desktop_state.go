@@ -48,7 +48,7 @@ type codexDesktopReplayBatch struct {
 
 type codexDesktopStateOptions struct {
 	now                func() time.Time
-	requestSnapshot    func(string)
+	requestSnapshot    func(string, uint64, uint64, uint64)
 	approvalStateProbe func(context.Context, string, string, string) (ApprovalRequestState, error)
 	actions            *codexDesktopActions
 }
@@ -65,6 +65,17 @@ type codexDesktopPatchSetSpec struct {
 	epoch, baseRevision uint64
 	revision            uint64
 	patches             []codexDesktopPatch
+}
+
+type codexDesktopSnapshotTarget struct {
+	epoch    uint64
+	revision uint64
+}
+
+type codexDesktopSnapshotRequest struct {
+	token    uint64
+	epoch    uint64
+	revision uint64
 }
 
 type codexDesktopQueuedPatchSet struct {
@@ -84,9 +95,11 @@ type codexDesktopStateStore struct {
 	revisionWake       map[string]chan struct{}
 	queued             map[string][]codexDesktopQueuedPatchSet
 	followUps          map[string]codexDesktopQueuedFollowUps
-	needsSnapshot      map[string]uint64
+	needsSnapshot      map[string]codexDesktopSnapshotTarget
+	snapshotRequests   map[string]codexDesktopSnapshotRequest
+	snapshotSeq        uint64
 	now                func() time.Time
-	requestSnapshot    func(string)
+	requestSnapshot    func(string, uint64, uint64, uint64)
 	approvalStateProbe func(context.Context, string, string, string) (ApprovalRequestState, error)
 	actions            *codexDesktopActions
 	actionSeen         map[string]map[string]bool
@@ -102,7 +115,8 @@ func newCodexDesktopStateStore(options codexDesktopStateOptions) *codexDesktopSt
 		revisionWake:  make(map[string]chan struct{}),
 		queued:        make(map[string][]codexDesktopQueuedPatchSet),
 		followUps:     make(map[string]codexDesktopQueuedFollowUps),
-		needsSnapshot: make(map[string]uint64), now: options.now,
+		needsSnapshot: make(map[string]codexDesktopSnapshotTarget), now: options.now,
+		snapshotRequests:   make(map[string]codexDesktopSnapshotRequest),
 		requestSnapshot:    options.requestSnapshot,
 		approvalStateProbe: options.approvalStateProbe,
 		actions:            options.actions, actionSeen: make(map[string]map[string]bool),
@@ -138,10 +152,20 @@ func (s *codexDesktopStateStore) applySnapshot(spec codexDesktopSnapshotSpec) (c
 	actionEvents, actionErr := s.projectPendingActionEventsLocked(snapshot)
 	events = append(events, actionEvents...)
 	stampCodexDesktopWatermark(events, snapshot.ConnectionEpoch, snapshot.Revision)
-	target := s.needsSnapshot[spec.threadID]
-	needsSnapshot := target > snapshot.Revision
-	if !needsSnapshot {
+	target, hasTarget := s.needsSnapshot[spec.threadID]
+	needsSnapshot := false
+	switch {
+	case !hasTarget:
+	case target.epoch < snapshot.ConnectionEpoch:
+		// 旧连接 epoch 的补拉目标已被新快照覆盖。
 		delete(s.needsSnapshot, spec.threadID)
+	case target.epoch == snapshot.ConnectionEpoch:
+		needsSnapshot = target.revision > snapshot.Revision
+		if !needsSnapshot {
+			delete(s.needsSnapshot, spec.threadID)
+		}
+	default:
+		needsSnapshot = true
 	}
 	return codexDesktopStateUpdate{
 		Snapshot: cloneCodexDesktopSnapshot(snapshot), Events: events,
@@ -166,10 +190,10 @@ func (s *codexDesktopStateStore) applyPatchSet(spec codexDesktopPatchSetSpec) (c
 		return codexDesktopStateUpdate{Snapshot: cloneCodexDesktopSnapshot(current)}, nil
 	}
 	if !exists || current.ConnectionEpoch != spec.epoch || spec.baseRevision != current.Revision {
-		update, shouldRequest := s.queuePatchSetLocked(spec)
+		update, shouldRequest, target, token := s.queuePatchSetLocked(spec)
 		s.mu.Unlock()
 		if shouldRequest && s.requestSnapshot != nil {
-			s.requestSnapshot(spec.threadID)
+			s.requestSnapshot(spec.threadID, target.epoch, target.revision, token)
 		}
 		return update, nil
 	}
@@ -367,6 +391,7 @@ func (s *codexDesktopStateStore) evictIdleLocked(currentThreadID string) {
 		delete(s.queued, candidate)
 		delete(s.followUps, candidate)
 		delete(s.needsSnapshot, candidate)
+		delete(s.snapshotRequests, candidate)
 		delete(s.actionSeen, candidate)
 	}
 }

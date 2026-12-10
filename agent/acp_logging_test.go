@@ -23,9 +23,10 @@ func TestReadLoopSuppressesKnownCodexNoiseMethods(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(oldOutput) })
 
 	a := NewACPAgent(ACPAgentConfig{Command: "codex", Args: []string{"app-server"}})
-	a.scanner = bufio.NewScanner(strings.NewReader(input))
+	scanner := bufio.NewScanner(strings.NewReader(input))
+	a.scanner = scanner
 
-	a.readLoop()
+	a.readLoop(scanner, nil, nil, 0)
 
 	got := logs.String()
 	if strings.Contains(got, "item/commandExecution/outputDelta") {

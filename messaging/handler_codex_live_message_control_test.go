@@ -289,9 +289,10 @@ func TestCodexIdleAuthorityWaitsForLocalTaskReleaseInsteadOfQueueing(t *testing.
 	})
 	result := make(chan bool, 1)
 	go func() {
-		result <- h.steerMessageIntoLiveTask(codexTaskPreflightOptions{
+		handled, _ := h.steerMessageIntoLiveTask(codexTaskPreflightOptions{
 			ctx: context.Background(), taskOpts: opts, route: route, cancel: func() {},
 		}, task)
+		result <- handled
 	}()
 	waitUntil(t, func() bool { return ag.steerInputCallCount() == 1 })
 
@@ -326,7 +327,7 @@ func TestCodexIdleAuthorityDoesNotQueueWhenLocalTaskReleaseTimesOut(t *testing.T
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	handled := h.steerMessageIntoLiveTask(codexTaskPreflightOptions{
+	handled, _ := h.steerMessageIntoLiveTask(codexTaskPreflightOptions{
 		ctx: ctx, taskOpts: opts, route: route, cancel: func() {},
 	}, task)
 

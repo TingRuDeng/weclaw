@@ -13,13 +13,9 @@ import (
 )
 
 // readLoop reads NDJSON lines from stdout and dispatches to pending requests or notification channels.
-func (a *ACPAgent) readLoop() {
-	a.mu.Lock()
-	scanner := a.scanner
-	cmd := a.cmd
-	processDone := a.acpProcessDone
-	epoch := a.wireEpoch
-	a.mu.Unlock()
+// scanner/cmd/processDone/epoch 由启动方在持锁时捕获，循环内不再回读 ACPAgent 字段，
+// 避免旧 loop 在重启后清空新连接或使用新进程资源。
+func (a *ACPAgent) readLoop(scanner *bufio.Scanner, cmd *exec.Cmd, processDone chan error, epoch uint64) {
 	if scanner == nil {
 		return
 	}
