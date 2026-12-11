@@ -1789,6 +1789,7 @@ func TestTerminalOutboxRejectsPartialFollowerGuard(t *testing.T) {
 	}
 	if _, err := outbox.enqueue(terminalOutboxDraft{
 		Route: route, AgentName: "codex", Text: "不得投递", AuthorizedIdentity: "union_user",
+		FollowerBindingKey: "binding-a",
 	}); err == nil || !strings.Contains(err.Error(), "incomplete terminal follower delivery guard") {
 		t.Fatalf("partial guard error=%v", err)
 	}
@@ -3793,4 +3794,109 @@ func TestTerminalOutboxPendingSupersedeMutationsRollbackOnPersistenceFailure(t *
 			return err
 		})
 	})
+}
+
+func TestTerminalOutboxNonCodexAuthorizedIdentityGuardsDelivery(t *testing.T) {
+	route := platform.DeliveryRoute{
+		Platform: platform.PlatformFeishu, AccountID: "cli_a", ChatID: "oc_chat",
+	}
+	path := filepath.Join(t.TempDir(), "outbox.json")
+	reply := newOutboxTestReplier(route)
+	allowedRegistry := newOutboxTestRegistry(route, reply)
+	outbox, err := newTerminalOutbox(path, allowedRegistry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := outbox.enqueue(terminalOutboxDraft{
+		Route: route, AgentName: "claude", Text: "普通终态", AuthorizedIdentity: "test-user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.AuthorizedIdentity != "test-user" || !terminalDeliveryGuardFromEntry(entry).identityOnly() {
+		t.Fatalf("identity-only guard not persisted: %#v", entry)
+	}
+	loaded, err := loadTerminalOutbox(path)
+	if err != nil || len(loaded) != 1 || loaded[0].AuthorizedIdentity != "test-user" {
+		t.Fatalf("loaded=%#v err=%v", loaded, err)
+	}
+
+	deniedRegistry := platform.NewRegistry([]platform.RegistryEntry{{
+		Platform: &outboxTestPlatform{name: route.Platform, account: route.AccountID, reply: reply},
+		Access:   platform.NewAccessControl(nil),
+	}})
+	denied := NewHandler(nil, nil)
+	if allowed, reason := denied.terminalOutboxDeliveryDecision(deniedRegistry, entry); allowed || reason != "identity_not_allowed" {
+		t.Fatalf("revoked identity decision allowed=%v reason=%q", allowed, reason)
+	}
+	deniedOutbox, err := newTerminalOutbox(path, deniedRegistry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deniedOutbox.deliveryDecision = func(candidate *terminalOutboxEntry) (bool, string) {
+		return denied.terminalOutboxDeliveryDecision(deniedRegistry, candidate)
+	}
+	revoked, err := deniedOutbox.enqueue(terminalOutboxDraft{
+		Route: route, AgentName: "claude", Text: "不得投递", AuthorizedIdentity: "test-user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := deniedOutbox.attempt(context.Background(), revoked.ID, reply); err != nil {
+		t.Fatal(err)
+	}
+	reply.mu.Lock()
+	delivered := len(reply.accepted)
+	reply.mu.Unlock()
+	if delivered != 0 {
+		t.Fatalf("revoked identity delivered %d terminal payloads", delivered)
+	}
+	if deniedOutbox.entryLocked(revoked.ID) != nil {
+		t.Fatal("revoked identity terminal entry was not discarded")
+	}
+}
+
+func TestTerminalOutboxLegacyEntryWithoutAuthorizedIdentityStillLoads(t *testing.T) {
+	route := platform.DeliveryRoute{
+		Platform: platform.PlatformFeishu, AccountID: "cli_a", ChatID: "oc_chat",
+	}
+	path := filepath.Join(t.TempDir(), "outbox.json")
+	reply := newOutboxTestReplier(route)
+	outbox, err := newTerminalOutbox(path, newOutboxTestRegistry(route, reply))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.enqueue(terminalOutboxDraft{
+		Route: route, AgentName: "claude", Text: "旧版记录", AuthorizedIdentity: "test-user",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state map[string]any
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := state["entries"].([]any)
+	if len(entries) != 1 {
+		t.Fatalf("entries=%#v", state["entries"])
+	}
+	entry, _ := entries[0].(map[string]any)
+	delete(entry, "authorized_identity")
+	legacy, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadTerminalOutbox(path)
+	if err != nil || len(loaded) != 1 || loaded[0].AuthorizedIdentity != "" {
+		t.Fatalf("legacy load=%#v err=%v", loaded, err)
+	}
+	if !NewHandler(nil, nil).terminalOutboxDeliveryAllowed(nil, loaded[0]) {
+		t.Fatal("legacy entry without identity must keep recovering under old contract")
+	}
 }

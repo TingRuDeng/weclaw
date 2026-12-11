@@ -482,6 +482,36 @@ func TestHandleSendLogDoesNotContainMessageBody(t *testing.T) {
 	}
 }
 
+func TestHandleSendExtractedImageFailureLogSanitizesSignedURL(t *testing.T) {
+	signedURL := "https://example.com/image.png?x-amz-signature=REAL_SIGNED_URL_SECRET&expires=1"
+	reply := &recordingReplier{mediaErr: fmt.Errorf("provider rejected %s", signedURL)}
+	registry := platform.NewRegistry([]platform.RegistryEntry{{
+		Platform: &outboundPlatform{name: platform.PlatformFeishu, account: "cli_a", reply: reply},
+		Access:   platform.NewAccessControl([]string{"ignored"}),
+	}})
+	server := NewServer("127.0.0.1:18011", WithRegistry(registry))
+	var logs bytes.Buffer
+	oldOutput := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(oldOutput)
+
+	body := `{"platform":"feishu","account_id":"cli_a","to":"ou_user","text":"![image](` + signedURL + `)"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/send", strings.NewReader(body))
+	req.Host = "127.0.0.1:18011"
+	rec := httptest.NewRecorder()
+	server.handleSend(rec, req)
+
+	if rec.Code != http.StatusMultiStatus {
+		t.Fatalf("status=%d, body=%q, want partial success", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(logs.String(), "REAL_SIGNED_URL_SECRET") {
+		t.Fatalf("API log leaked raw signed URL secret: %q", logs.String())
+	}
+	if !strings.Contains(logs.String(), "[REDACTED]") {
+		t.Fatalf("API log=%q, want sanitized marker", logs.String())
+	}
+}
+
 func TestHandleSendDoesNotExposeProviderError(t *testing.T) {
 	reply := &recordingReplier{mediaErr: errors.New("provider failed app_secret=synthetic-secret")}
 	registry := platform.NewRegistry([]platform.RegistryEntry{{
@@ -729,8 +759,16 @@ func TestValidateAllowsLoopbackListenWithoutToken(t *testing.T) {
 	}
 }
 
-func TestValidateAllowsNonLoopbackListenWithToken(t *testing.T) {
+func TestValidateRejectsNonLoopbackListenWithTokenWithoutInsecureOptIn(t *testing.T) {
 	server := NewServer("0.0.0.0:18011", WithToken("secret-token"))
+
+	if err := server.Validate(); err == nil || !strings.Contains(err.Error(), "api_allow_insecure_http") {
+		t.Fatalf("Validate() error = %v, want explicit insecure HTTP opt-in failure", err)
+	}
+}
+
+func TestValidateAllowsNonLoopbackListenWithTokenAndInsecureOptIn(t *testing.T) {
+	server := NewServer("0.0.0.0:18011", WithToken("secret-token"), WithAllowInsecureHTTP(true))
 
 	if err := server.Validate(); err != nil {
 		t.Fatalf("Validate() error = %v, want nil", err)

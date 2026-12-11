@@ -145,6 +145,7 @@ func (h *Handler) handleClaudeSessionCommandForRouteRequest(ctx context.Context,
 		WorkspaceRoot: workspaceRoot,
 		BindingKey:    bindingKey,
 		Admin:         req.Admin,
+		Private:       req.Private,
 		Platform:      req.Platform,
 	}
 	if renameHandled {
@@ -171,6 +172,7 @@ type claudeSessionRoute struct {
 	WorkspaceRoot string
 	BindingKey    string
 	Admin         bool
+	Private       bool
 	Platform      platform.PlatformName
 	RenameSpec    *sessionRenameCommandSpec
 }
@@ -195,6 +197,9 @@ func (h *Handler) routeClaudeSessionCommand(fields []string, route claudeSession
 	case "cli":
 		return textNavigationResult(h.handleClaudeCLI(route))
 	case "model":
+		if len(fields) >= 3 && strings.EqualFold(fields[2], "reset") && !route.Private {
+			return textNavigationResult("群聊中不能重置 Claude 全局默认模型配置，请在私聊中执行。")
+		}
 		return textNavigationResult(h.handleClaudeModelCommand(route.Context, route.Agent, fields[2:]))
 	case "quota":
 		return textNavigationResult(h.renderClaudeQuota(route.Context, route.Agent))

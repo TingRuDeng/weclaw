@@ -21,29 +21,44 @@ func (h *Handler) refreshFeishuAccountAccess(accountID string, allowedUsers []st
 	}
 	h.codexFollowerDeliveryMu.Lock()
 	update(platform.PlatformFeishu, accountID, append([]string(nil), allowedUsers...))
-	watcherDones := h.detachUnauthorizedCodexFollowersLocked(registry, platform.PlatformFeishu, accountID)
+	cleanups := h.detachUnauthorizedCodexFollowersLocked(registry, platform.PlatformFeishu, accountID)
 	h.codexFollowerDeliveryMu.Unlock()
-	for _, done := range watcherDones {
-		waitCodexWatcherDone(done)
-	}
+	finishDetachedCodexFollowerCleanups(cleanups)
 	h.detachUnauthorizedAntigravityBindings(registry, platform.PlatformFeishu, accountID)
+	h.detachUnauthorizedYoloModes(registry, platform.PlatformFeishu, accountID)
 	h.wakeCodexFollowerReconciler()
 }
 
 func (h *Handler) detachUnauthorizedCodexFollowers(registry *platform.Registry, platformName platform.PlatformName, accountID string) {
 	h.codexFollowerDeliveryMu.Lock()
-	watcherDones := h.detachUnauthorizedCodexFollowersLocked(registry, platformName, accountID)
+	cleanups := h.detachUnauthorizedCodexFollowersLocked(registry, platformName, accountID)
 	h.codexFollowerDeliveryMu.Unlock()
-	for _, done := range watcherDones {
-		waitCodexWatcherDone(done)
+	finishDetachedCodexFollowerCleanups(cleanups)
+}
+
+// detachedCodexFollowerCleanup 收集撤权后需要在全局投递锁外完成的清理动作。
+type detachedCodexFollowerCleanup struct {
+	watcherDone <-chan struct{}
+	progress    *progressSession
+}
+
+// finishDetachedCodexFollowerCleanups 先等待 watcher 退出，再执行可能触发 I/O 的进度清理。
+func finishDetachedCodexFollowerCleanups(cleanups []detachedCodexFollowerCleanup) {
+	for _, cleanup := range cleanups {
+		waitCodexWatcherDone(cleanup.watcherDone)
+		if cleanup.progress != nil {
+			cleanup.progress.discardDetachedWithoutTerminal()
+		}
 	}
 }
 
-func (h *Handler) detachUnauthorizedCodexFollowersLocked(registry *platform.Registry, platformName platform.PlatformName, accountID string) []<-chan struct{} {
+// detachUnauthorizedCodexFollowersLocked 在持有全局投递锁时只做内存清理与 detached 标记，
+// 收集 progressSession 供释放锁后再停止后台 goroutine、durable recovery 和 Outbox I/O。
+func (h *Handler) detachUnauthorizedCodexFollowersLocked(registry *platform.Registry, platformName platform.PlatformName, accountID string) []detachedCodexFollowerCleanup {
 	if registry == nil {
 		return nil
 	}
-	var watcherDones []<-chan struct{}
+	var cleanups []detachedCodexFollowerCleanup
 	for _, snapshot := range h.ensureCodexSessions().followerSnapshots() {
 		if snapshot.Target.DeliveryRoute.Platform != platformName ||
 			strings.TrimSpace(snapshot.Target.DeliveryRoute.AccountID) != strings.TrimSpace(accountID) ||
@@ -58,18 +73,18 @@ func (h *Handler) detachUnauthorizedCodexFollowersLocked(registry *platform.Regi
 		detached := h.detachCodexFrontendTaskForAuthorizationRevocation(
 			snapshot.ConversationID, snapshot.RouteUserID, snapshot.Target.ThreadID,
 		)
-		if detached.watcherDone != nil {
-			watcherDones = append(watcherDones, detached.watcherDone)
-		}
-		if detached.progress != nil {
-			detached.progress.discardDetachedWithoutTerminal()
+		if detached.watcherDone != nil || detached.progress != nil {
+			cleanups = append(cleanups, detachedCodexFollowerCleanup{
+				watcherDone: detached.watcherDone,
+				progress:    detached.progress,
+			})
 		}
 		if cleared || detached.detached {
 			log.Printf("[codex-follower] 已停止未授权端点同步 route=%q thread=%q",
 				snapshot.BindingKey, snapshot.Target.ThreadID)
 		}
 	}
-	return watcherDones
+	return cleanups
 }
 
 func (h *Handler) codexFollowerIdentityAuthorized(platformName platform.PlatformName, accountID string, identity string) bool {
@@ -95,5 +110,6 @@ func (h *Handler) ReconcilePlatformAccess(platformName platform.PlatformName, ac
 	h.mu.RUnlock()
 	h.detachUnauthorizedCodexFollowers(registry, platformName, accountID)
 	h.detachUnauthorizedAntigravityBindings(registry, platformName, accountID)
+	h.detachUnauthorizedYoloModes(registry, platformName, accountID)
 	h.wakeCodexFollowerReconciler()
 }

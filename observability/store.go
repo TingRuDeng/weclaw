@@ -73,7 +73,7 @@ type StoreOptions struct {
 
 // Store 以单进程互斥的 JSONL 记录 Trace；在线 CLI 必须通过本机 API 查询。
 type Store struct {
-	mu                     sync.Mutex
+	mu                     sync.RWMutex
 	path                   string
 	maxBytes               int64
 	backups                int
@@ -196,7 +196,8 @@ func (store *Store) Record(event Event) error {
 		store.lastErr = err
 		return err
 	}
-	if len(data) > maxTraceLineBytes {
+	// 落盘会追加换行；按整行字节数校验，避免边界行永久触发 Scanner.ErrTooLong。
+	if len(data)+1 > maxTraceLineBytes {
 		err := fmt.Errorf("trace event exceeds %d bytes", maxTraceLineBytes)
 		store.lastErr = err
 		return err
@@ -221,10 +222,9 @@ func (store *Store) Query(ctx context.Context, query Query) (Page, error) {
 	if store == nil {
 		return Page{}, nil
 	}
-	store.mu.Lock()
-	path, backups := store.path, store.backups
-	store.mu.Unlock()
-	return QueryFiles(ctx, path, backups, query)
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	return QueryFiles(ctx, store.path, store.backups, query)
 }
 
 // QueryFiles 以只读方式扫描轮转文件，供服务停止时的 CLI 使用。
@@ -322,8 +322,8 @@ func (store *Store) Status() Status {
 	if store == nil {
 		return Status{}
 	}
-	store.mu.Lock()
-	defer store.mu.Unlock()
+	store.mu.RLock()
+	defer store.mu.RUnlock()
 	status := Status{Enabled: true, Writable: store.lastErr == nil, ProtocolPayloadEnabled: store.includeProtocolPayload}
 	if store.lastErr != nil {
 		status.LastError = SanitizeText(store.lastErr.Error())

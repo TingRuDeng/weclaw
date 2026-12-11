@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/fastclaw-ai/weclaw/platform"
 )
 
 type runningTaskView struct {
@@ -17,9 +19,20 @@ type runningTaskView struct {
 }
 
 // handleListActiveTasks 列出指定用户当前运行中的后台任务，供 /ps 查看。
+// 保留该用户级入口供既有调用与测试使用；平台命令使用 handleListActiveTasksForRoute 隔离窗口。
 func (h *Handler) handleListActiveTasks(userID string) string {
 	now := time.Now()
-	tasks := h.runningTasksForOwner(strings.TrimSpace(userID), now)
+	return renderActiveTaskList(h.runningTasksForOwner(strings.TrimSpace(userID), now), now)
+}
+
+// handleListActiveTasksForRoute 只列出当前平台账号与 route 窗口下由 actor 运行的任务。
+func (h *Handler) handleListActiveTasksForRoute(platformName platform.PlatformName, accountID string, routeUserID string, actorUserID string) string {
+	now := time.Now()
+	return renderActiveTaskList(h.runningTasksForRoute(platformName, accountID, routeUserID, actorUserID, now), now)
+}
+
+// renderActiveTaskList 统一渲染 /ps 输出，避免窗口级与用户级入口产生差异。
+func renderActiveTaskList(tasks []runningTaskView, now time.Time) string {
 	if len(tasks) == 0 {
 		return "当前没有运行中的任务。"
 	}
@@ -39,16 +52,43 @@ func (h *Handler) runningTasksForOwner(owner string, now time.Time) []runningTas
 	for _, task := range h.tasks.active {
 		task.mu.Lock()
 		if task.owner == owner && taskIsRunningForStatusLocked(task) {
-			tasks = append(tasks, runningTaskView{
-				agentName: task.agentName, preview: task.preview,
-				elapsed: now.Sub(task.startedAt), lastProgress: task.view.lastProgress,
-				lastProgressAt: task.view.lastProgressAt,
-				stoppable:      !task.isExternalCodexLocked() || task.canResolveExternalCodexControlLocked(),
-			})
+			tasks = append(tasks, runningTaskViewFromTaskLocked(task, now))
 		}
 		task.mu.Unlock()
 	}
 	return tasks
+}
+
+// runningTasksForRoute 同时按操作者、route、平台和机器人账号过滤，避免群聊混入私聊或其他窗口任务。
+func (h *Handler) runningTasksForRoute(platformName platform.PlatformName, accountID string, routeUserID string, actorUserID string, now time.Time) []runningTaskView {
+	accountID = strings.TrimSpace(accountID)
+	routeUserID = strings.TrimSpace(routeUserID)
+	actorUserID = strings.TrimSpace(actorUserID)
+	var tasks []runningTaskView
+	h.tasks.mu.Lock()
+	defer h.tasks.mu.Unlock()
+	for _, task := range h.tasks.active {
+		task.mu.Lock()
+		if task.owner == actorUserID &&
+			strings.TrimSpace(task.routeUserID) == routeUserID &&
+			task.writerPlatform == platformName &&
+			strings.TrimSpace(task.writerAccountID) == accountID &&
+			taskIsRunningForStatusLocked(task) {
+			tasks = append(tasks, runningTaskViewFromTaskLocked(task, now))
+		}
+		task.mu.Unlock()
+	}
+	return tasks
+}
+
+// runningTaskViewFromTaskLocked 在持有 task.mu 时复制可展示字段。
+func runningTaskViewFromTaskLocked(task *activeAgentTask, now time.Time) runningTaskView {
+	return runningTaskView{
+		agentName: task.agentName, preview: task.preview,
+		elapsed: now.Sub(task.startedAt), lastProgress: task.view.lastProgress,
+		lastProgressAt: task.view.lastProgressAt,
+		stoppable:      !task.isExternalCodexLocked() || task.canResolveExternalCodexControlLocked(),
+	}
 }
 
 func taskIsRunningForStatusLocked(task *activeAgentTask) bool {

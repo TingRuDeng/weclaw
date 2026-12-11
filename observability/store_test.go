@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -323,4 +324,130 @@ func mustReadFile(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+func exactTraceEventSize(t *testing.T, target int) Event {
+	t.Helper()
+	event := Event{
+		ID:        "00000000-0000-4000-8000-000000000001",
+		CreatedAt: time.Date(2026, 7, 19, 1, 2, 3, 0, time.UTC),
+		Stage:     "boundary.test",
+	}
+	base, err := json.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	padding := target - len(base) - len(`,"kind":""`)
+	if padding < 0 {
+		t.Fatalf("target %d too small for event base %d", target, len(base))
+	}
+	event.Kind = strings.Repeat("x", padding)
+	data, err := json.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != target {
+		t.Fatalf("encoded size=%d, want %d", len(data), target)
+	}
+	return event
+}
+
+func TestStoreRecordLineBoundaryAccountsForTrailingNewline(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state", "trace.jsonl")
+	store, err := NewStore(StoreOptions{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Record(exactTraceEventSize(t, maxTraceLineBytes-1)); err != nil {
+		t.Fatalf("maxTraceLineBytes-1 event rejected: %v", err)
+	}
+	page, err := store.Query(context.Background(), Query{Limit: 10})
+	if err != nil || len(page.Events) != 1 {
+		t.Fatalf("boundary query events=%d err=%v", len(page.Events), err)
+	}
+	if err := store.Record(exactTraceEventSize(t, maxTraceLineBytes)); err == nil {
+		t.Fatal("maxTraceLineBytes event was accepted despite trailing newline")
+	}
+	if page, err := store.Query(context.Background(), Query{Limit: 10}); err != nil || len(page.Events) != 1 {
+		t.Fatalf("rejected boundary event changed file: events=%d err=%v", len(page.Events), err)
+	}
+}
+
+func TestStoreConcurrentRecordRotationAndQuery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state", "trace.jsonl")
+	store, err := NewStore(StoreOptions{Path: path, MaxBytes: 4096, Backups: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const writers = 4
+	const recordsPerWriter = 120
+	var wait sync.WaitGroup
+	var mu sync.Mutex
+	var failures []error
+	record := func(index int) error {
+		event := Event{
+			Stage: "concurrent.record", State: "running",
+			TraceID: "trace-concurrent", Kind: strings.Repeat("k", index%32),
+		}
+		return store.Record(event)
+	}
+	for writer := 0; writer < writers; writer++ {
+		wait.Add(1)
+		go func(writer int) {
+			defer wait.Done()
+			for index := 0; index < recordsPerWriter; index++ {
+				if err := record(writer*recordsPerWriter + index); err != nil {
+					mu.Lock()
+					failures = append(failures, err)
+					mu.Unlock()
+				}
+			}
+		}(writer)
+	}
+	queryCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for queryIndex := 0; queryIndex < 120; queryIndex++ {
+		if _, err := store.Query(queryCtx, Query{TraceID: "trace-concurrent", Limit: 50}); err != nil {
+			mu.Lock()
+			failures = append(failures, err)
+			mu.Unlock()
+		}
+	}
+	wait.Wait()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(failures) > 0 {
+		t.Fatalf("concurrent record/query failures=%v", failures)
+	}
+}
+
+func TestRecordProtocolSanitizesAndTruncatesPayloadOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state", "trace.jsonl")
+	store, err := NewStore(StoreOptions{Path: path, IncludeProtocolPayload: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	padding := strings.Repeat("z", maxProtocolPayloadRunes*2)
+	raw := []byte(`{"jsonrpc":"2.0","id":1,"method":"account/read","params":{"accessToken":"REAL_PROTOCOL_TOKEN","padding":"` + padding + `"}}`)
+	if err := store.RecordProtocol(ProtocolRecord{
+		Trace:     NewTraceContext(TraceSeed{MessageID: "protocol-boundary"}),
+		Direction: "outbound", AgentName: "codex", Raw: raw,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := store.Query(context.Background(), Query{Limit: 10})
+	if err != nil || len(page.Events) != 1 {
+		t.Fatalf("events=%d err=%v", len(page.Events), err)
+	}
+	payload := page.Events[0].Payload
+	if strings.Contains(payload, "REAL_PROTOCOL_TOKEN") {
+		t.Fatalf("protocol payload leaked credential: %s", payload)
+	}
+	if runes := []rune(payload); len(runes) > maxProtocolPayloadRunes+1 {
+		t.Fatalf("payload runes=%d, want capped at %d", len(runes), maxProtocolPayloadRunes)
+	}
+	if strings.Count(payload, "…") > 1 {
+		t.Fatalf("payload was truncated more than once: %s", payload)
+	}
 }

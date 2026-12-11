@@ -15,17 +15,18 @@ const queuedAgentMessage = "已排队，将在当前任务结束后自动执行�
 const sharedCodexStopAccepted = "已发送停止请求；这会同时停止本地 Codex 和当前消息窗口中的共享任务，正在等待任务结束。"
 
 type taskCommandRequest struct {
-	ctx             context.Context
-	platformName    platform.PlatformName
-	accountID       string
-	actorUserID     string
-	routeUserID     string
-	reply           platform.Replier
-	clientID        string
-	messageKey      string
-	targetKey       string
-	targetAgentName string
-	expectation     pendingTaskControlExpectation
+	ctx                context.Context
+	platformName       platform.PlatformName
+	accountID          string
+	authorizedIdentity string
+	actorUserID        string
+	routeUserID        string
+	reply              platform.Replier
+	clientID           string
+	messageKey         string
+	targetKey          string
+	targetAgentName    string
+	expectation        pendingTaskControlExpectation
 }
 
 type taskCommandTarget struct {
@@ -94,7 +95,7 @@ func (h *Handler) handleGuideCommand(req taskCommandRequest) {
 	if !waitForActiveTask(req.ctx, task) {
 		return
 	}
-	h.sendToNamedAgent(agentMessageRequest{ctx: req.ctx, platformName: req.platformName, accountID: req.accountID, userID: req.actorUserID, routeUserID: req.routeUserID, reply: req.reply, name: target.name, message: message, clientID: req.clientID, messageKey: req.messageKey})
+	h.sendToNamedAgent(agentMessageRequest{ctx: req.ctx, platformName: req.platformName, accountID: req.accountID, userID: req.actorUserID, routeUserID: req.routeUserID, authorizedIdentity: req.authorizedIdentity, reply: req.reply, name: target.name, message: message, clientID: req.clientID, messageKey: req.messageKey})
 
 }
 

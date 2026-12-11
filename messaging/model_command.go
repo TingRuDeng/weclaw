@@ -21,6 +21,7 @@ type modelAgentRoute struct {
 	routeUserID                 string
 	platform                    platform.PlatformName
 	accountID                   string
+	routeIsGroup                bool
 	modelSettingCard            bool
 	modelSettingCodexThreadID   string
 	modelSettingClaudeSessionID string
@@ -54,7 +55,12 @@ func (h *Handler) handleModelSettingPlatformCommand(ctx context.Context, req pla
 		setting, prefix = modelSettingFast, "/fast"
 	}
 	arg := strings.TrimSpace(strings.TrimPrefix(req.Trimmed, prefix))
-	route := modelAgentRoute{routeUserID: req.RouteUserID, platform: msg.Platform, accountID: msg.AccountID}
+	route := modelAgentRoute{
+		routeUserID:  req.RouteUserID,
+		platform:     msg.Platform,
+		accountID:    msg.AccountID,
+		routeIsGroup: platformMessageIsGroup(msg, req.RouteUserID),
+	}
 	if command := msg.RawCommand; command != nil && command.Action == "choice" {
 		route.modelSettingCard = true
 		route.modelSettingCodexThreadID = strings.TrimSpace(command.Value[modelSettingThreadMetadataKey])
@@ -146,6 +152,9 @@ func (h *Handler) handleModelCommandForRoute(ctx context.Context, route modelAge
 		return modelFixedByConfigHint(name)
 	}
 	arg = strings.TrimSpace(arg)
+	if arg != "" && !h.groupModelSettingTargetsBoundSession(route, name, ag) {
+		return groupModelSettingRejectedText()
+	}
 	control = h.withCurrentSessionStatus(modelSettingControllerRequest{
 		ctx: ctx, route: route, name: name, agent: ag, controller: control,
 	})
@@ -188,6 +197,9 @@ func (h *Handler) handleReasoningCommandForRoute(ctx context.Context, route mode
 		return modelFixedByConfigHint(name)
 	}
 	arg = strings.TrimSpace(arg)
+	if arg != "" && !h.groupModelSettingTargetsBoundSession(route, name, ag) {
+		return groupModelSettingRejectedText()
+	}
 	control = h.withCurrentSessionStatus(modelSettingControllerRequest{
 		ctx: ctx, route: route, name: name, agent: ag, controller: control,
 	})
@@ -221,4 +233,25 @@ func (h *Handler) resolveModelAgentForRoute(ctx context.Context, route modelAgen
 		return "", nil, false
 	}
 	return name, ag, true
+}
+
+// groupModelSettingTargetsBoundSession 保证群聊内的修改只落在当前 route 已绑定的会话上。
+// 群聊没有绑定或 Agent 不支持会话级配置时拒绝，避免静默跌落修改全局 Agent 默认值。
+func (h *Handler) groupModelSettingTargetsBoundSession(route modelAgentRoute, name string, ag agent.Agent) bool {
+	if !route.routeIsGroup {
+		return true
+	}
+	if isCodexAgent(name, ag.Info()) {
+		_, bound := h.currentCodexSessionSettingRef(route, name)
+		return bound
+	}
+	if isClaudeAgent(name, ag.Info()) {
+		_, bound := h.currentClaudeSessionSettingRef(route, name)
+		return bound
+	}
+	return false
+}
+
+func groupModelSettingRejectedText() string {
+	return "群聊中只能修改当前窗口已绑定的会话配置。请先在私聊中修改 Agent 默认值，或发送 /cx ls、/cc ls 选择会话后再试。"
 }

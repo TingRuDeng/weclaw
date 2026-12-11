@@ -168,11 +168,34 @@ func (h *Handler) withFollowerDeliveryGuardReason(guard terminalDeliveryGuard, r
 		deliver()
 		return true, ""
 	}
-	if !guard.complete() {
+	if !guard.complete() && !guard.identityOnly() {
 		return false, "guard_incomplete"
 	}
 	if reply == nil {
 		return false, "reply_unavailable"
+	}
+	if guard.identityOnly() {
+		h.mu.RLock()
+		registry := h.platformRegistry
+		h.mu.RUnlock()
+		if registry == nil {
+			// 未注入 Registry 的测试或嵌入式调用没有可校验的授权源，保留旧投递契约；
+			// 正式服务始终注入 Registry，身份守卫会逐次复核。
+			deliver()
+			return true, ""
+		}
+		reporter, ok := optionalDeliveryRouteReporter(reply)
+		if !ok || !reporter.DeliveryRoute().Valid() {
+			return false, "route_unavailable"
+		}
+		h.codexFollowerDeliveryMu.RLock()
+		defer h.codexFollowerDeliveryMu.RUnlock()
+		route := reporter.DeliveryRoute()
+		if !registry.AllowsStoredIdentity(route.Platform, route.AccountID, []string{guard.AuthorizedIdentity}) {
+			return false, "identity_not_allowed"
+		}
+		deliver()
+		return true, ""
 	}
 	reporter, ok := optionalDeliveryRouteReporter(reply)
 	if !ok || !reporter.DeliveryRoute().Valid() {

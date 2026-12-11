@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/fastclaw-ai/weclaw/platform"
 )
 
 type codexSessionCommandRuntime struct {
@@ -295,6 +296,10 @@ func (h *Handler) dispatchCodexMutationCommand(runtime codexSessionCommandRuntim
 			reply: runtime.req.Reply,
 		})
 	case "archive":
+		// 归档主机级共享 thread 会解除当前窗口绑定，群聊统一要求私聊门禁。
+		if runtime.req.RouteIsGroup || (!runtime.private && runtime.req.Platform == platform.PlatformFeishu) {
+			return textNavigationResult("归档 Codex 会话会修改主机级共享历史，只允许在私聊中执行。")
+		}
 		return textNavigationResult(h.handleCodexArchiveCommand(runtime))
 	case "rename":
 		return textNavigationResult(h.handleCodexRenameCommand(runtime))
@@ -329,7 +334,7 @@ func (runtime codexSessionCommandRuntime) shortSelectionRequest() codexShortSele
 	return codexShortSelectionRequest{
 		UserID: runtime.routeUserID, ActorUserID: runtime.actorUserID, AuthorizedIdentity: runtime.req.AuthorizedIdentity,
 		RouteIsGroup: runtime.req.RouteIsGroup,
-		AgentName: runtime.agentName, WorkspaceRoot: runtime.workspaceRoot,
+		AgentName:    runtime.agentName, WorkspaceRoot: runtime.workspaceRoot,
 		Agent: runtime.agent, BindingKey: runtime.bindingKey, Target: runtime.fields[1],
 		Platform:  runtime.req.Platform,
 		AccountID: runtime.req.AccountID, Reply: runtime.req.Reply, Admin: runtime.admin,
@@ -343,8 +348,8 @@ func (runtime codexSessionCommandRuntime) workspaceCdRequest(target string) code
 		Context: runtime.ctx, TaskContext: runtime.externalTaskCtx,
 		UserID: runtime.routeUserID, ActorUserID: runtime.actorUserID, AuthorizedIdentity: runtime.req.AuthorizedIdentity,
 		RouteIsGroup: runtime.req.RouteIsGroup,
-		BindingKey: runtime.bindingKey,
-		AgentName:  runtime.agentName, Target: target, Agent: runtime.agent,
+		BindingKey:   runtime.bindingKey,
+		AgentName:    runtime.agentName, Target: target, Agent: runtime.agent,
 		Platform: runtime.req.Platform, AccountID: runtime.req.AccountID,
 		Reply: runtime.req.Reply, Admin: runtime.admin,
 	}

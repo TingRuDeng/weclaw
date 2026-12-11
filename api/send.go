@@ -170,7 +170,6 @@ func (s *Server) sendExtractedImages(ctx context.Context, reply platform.RemoteM
 	var sendErrors []error
 	for index, imageURL := range imageURLs {
 		if err := reply.SendMediaFromURL(ctx, imageURL); err != nil {
-			log.Printf("[api] send extracted image failed: %v", err)
 			sendErrors = append(sendErrors, fmt.Errorf("send extracted image %d failed: %w", index+1, err))
 			continue
 		}

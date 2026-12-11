@@ -205,3 +205,19 @@ func TestLoadRejectsSymlinkDataDir(t *testing.T) {
 		t.Fatalf("Load() error=%v, want data-dir symlink rejection", err)
 	}
 }
+
+func TestLoadPreservesAPIAllowInsecureHTTP(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WECLAW_HOME", dir)
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"api_allow_insecure_http":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.APIAllowInsecureHTTP {
+		t.Fatal("api_allow_insecure_http was lost while loading config")
+	}
+}

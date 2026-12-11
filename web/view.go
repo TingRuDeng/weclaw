@@ -14,18 +14,19 @@ const secretMask = "__WECLAW_UNCHANGED__"
 
 // configView 是面向前端的脱敏配置视图。
 type configView struct {
-	Revision           string                           `json:"revision"`
-	DefaultAgent       string                           `json:"default_agent"`
-	APIAddr            string                           `json:"api_addr"`
-	APIToken           string                           `json:"api_token"`
-	UpdateSource       string                           `json:"update_source"`
-	SaveDir            string                           `json:"save_dir"`
-	RateLimitPerMinute int                              `json:"rate_limit_per_minute"`
-	AuditLog           *bool                            `json:"audit_log"`
-	AuditLogPath       string                           `json:"audit_log_path"`
-	Progress           config.ProgressConfig            `json:"progress"`
-	Agents             map[string]agentView             `json:"agents"`
-	Platforms          map[string]config.PlatformConfig `json:"platforms"`
+	Revision             string                           `json:"revision"`
+	DefaultAgent         string                           `json:"default_agent"`
+	APIAddr              string                           `json:"api_addr"`
+	APIToken             string                           `json:"api_token"`
+	APIAllowInsecureHTTP bool                             `json:"api_allow_insecure_http"`
+	UpdateSource         string                           `json:"update_source"`
+	SaveDir              string                           `json:"save_dir"`
+	RateLimitPerMinute   int                              `json:"rate_limit_per_minute"`
+	AuditLog             *bool                            `json:"audit_log"`
+	AuditLogPath         string                           `json:"audit_log_path"`
+	Progress             config.ProgressConfig            `json:"progress"`
+	Agents               map[string]agentView             `json:"agents"`
+	Platforms            map[string]config.PlatformConfig `json:"platforms"`
 }
 
 // agentView 是脱敏后的 agent 配置（密钥字段掩码）。
@@ -58,17 +59,18 @@ type agentView struct {
 // redactConfig 把配置转为脱敏视图：所有密钥替换为掩码常量(非空时)，env 值掩码。
 func redactConfig(cfg *config.Config) configView {
 	v := configView{
-		Revision:           configRevision(cfg),
-		DefaultAgent:       cfg.DefaultAgent,
-		APIAddr:            cfg.APIAddr,
-		UpdateSource:       cfg.UpdateSource,
-		SaveDir:            cfg.SaveDir,
-		RateLimitPerMinute: cfg.RateLimitPerMinute,
-		AuditLog:           cfg.AuditLog,
-		AuditLogPath:       cfg.AuditLogPath,
-		Progress:           cfg.Progress,
-		Agents:             make(map[string]agentView, len(cfg.Agents)),
-		Platforms:          cfg.Platforms,
+		Revision:             configRevision(cfg),
+		DefaultAgent:         cfg.DefaultAgent,
+		APIAddr:              cfg.APIAddr,
+		APIAllowInsecureHTTP: cfg.APIAllowInsecureHTTP,
+		UpdateSource:         cfg.UpdateSource,
+		SaveDir:              cfg.SaveDir,
+		RateLimitPerMinute:   cfg.RateLimitPerMinute,
+		AuditLog:             cfg.AuditLog,
+		AuditLogPath:         cfg.AuditLogPath,
+		Progress:             cfg.Progress,
+		Agents:               make(map[string]agentView, len(cfg.Agents)),
+		Platforms:            cfg.Platforms,
 	}
 	if cfg.APIToken != "" {
 		v.APIToken = secretMask
@@ -128,6 +130,7 @@ func mergeView(current *config.Config, v configView) *config.Config {
 	merged := *current // 浅拷贝顶层标量
 	merged.DefaultAgent = v.DefaultAgent
 	merged.APIAddr = v.APIAddr
+	merged.APIAllowInsecureHTTP = v.APIAllowInsecureHTTP
 	merged.UpdateSource = v.UpdateSource
 	merged.SaveDir = v.SaveDir
 	merged.RateLimitPerMinute = v.RateLimitPerMinute
@@ -199,13 +202,14 @@ func mergeEnv(incoming, existing map[string]string) map[string]string {
 }
 
 type restartConfigProjection struct {
-	APIAddr      string
-	APIToken     string
-	SaveDir      string
-	AuditLog     *bool
-	AuditLogPath string
-	Agents       map[string]config.AgentConfig
-	Platforms    map[string]config.PlatformConfig
+	APIAddr              string
+	APIToken             string
+	APIAllowInsecureHTTP bool
+	SaveDir              string
+	AuditLog             *bool
+	AuditLogPath         string
+	Agents               map[string]config.AgentConfig
+	Platforms            map[string]config.PlatformConfig
 }
 
 // restartRequiredConfigChanged 判断是否修改了无法热重载的运行配置。
@@ -227,7 +231,8 @@ func restartProjection(cfg *config.Config) restartConfigProjection {
 		platforms[name] = restartPlatformProjection(platformCfg)
 	}
 	return restartConfigProjection{
-		APIAddr: cfg.APIAddr, APIToken: cfg.APIToken, SaveDir: cfg.SaveDir,
+		APIAddr: cfg.APIAddr, APIToken: cfg.APIToken, APIAllowInsecureHTTP: cfg.APIAllowInsecureHTTP,
+		SaveDir:  cfg.SaveDir,
 		AuditLog: cfg.AuditLog, AuditLogPath: cfg.AuditLogPath,
 		Agents: agents, Platforms: platforms,
 	}

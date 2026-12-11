@@ -30,6 +30,9 @@ func (h *Handler) handleFastCommandForRoute(ctx context.Context, route modelAgen
 	})
 
 	arg = strings.ToLower(strings.TrimSpace(arg))
+	if arg != "" && !h.groupModelSettingTargetsBoundSession(route, name, ag) {
+		return groupModelSettingRejectedText()
+	}
 	if arg == "" {
 		return renderFastOverview(ctx, control)
 	}

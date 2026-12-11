@@ -437,8 +437,10 @@ func (h *Handler) handleAntigravityNew(ctx context.Context, msg platform.Incomin
 			return
 		}
 		token := newAntigravityPendingToken()
+		authorizedIdentity, _ := msg.AuthorizedIdentity()
 		h.storeAntigravityPending(antigravityPendingNew{
-			token: token, accountID: msg.AccountID, actorUserID: msg.UserID, routeUserID: routeUserID,
+			token: token, accountID: msg.AccountID, authorizedIdentity: authorizedIdentity,
+			actorUserID: msg.UserID, routeUserID: routeUserID,
 			body: body, expiresAt: time.Now().Add(antigravityPendingNewTTL),
 		})
 		choices := make([]platform.Choice, 0, len(projects))

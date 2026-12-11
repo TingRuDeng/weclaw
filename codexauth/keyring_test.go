@@ -191,3 +191,110 @@ func TestStoreReportsCapacityErrorSeparatelyFromUnavailableKeyring(t *testing.T)
 		t.Fatalf("err.Error() = %q, want capacity diagnostic instead of generic unavailable message", err.Error())
 	}
 }
+
+type selectiveRollbackDeleteKeyring struct {
+	*macOSLimitFakeKeyring
+	failDeleteChunk int
+}
+
+func (k *selectiveRollbackDeleteKeyring) Delete(service, user string) error {
+	if strings.HasSuffix(user, fmt.Sprintf("#chunk:%d", k.failDeleteChunk)) {
+		return errors.New("injected rollback delete failure")
+	}
+	return k.macOSLimitFakeKeyring.Delete(service, user)
+}
+
+func TestChunkedKeyringCapacityRejectionWritesNothing(t *testing.T) {
+	base := newMacOSLimitFakeKeyring()
+	chunked := newChunkedSecretStore(base)
+	oversized := strings.Repeat("x", maxKeyringChunks*keyringChunkMaxBytes+1)
+
+	err := chunked.Set(keyringService, "host:capacity", oversized)
+
+	if !errors.Is(err, keyring.ErrSetDataTooBig) {
+		t.Fatalf("Set(capacity) error = %v, want ErrSetDataTooBig", err)
+	}
+	base.mu.Lock()
+	setCalls := base.setCalls
+	values := len(base.values)
+	base.mu.Unlock()
+	if setCalls != 0 || values != 0 {
+		t.Fatalf("capacity rejection performed %d writes and left %d entries", setCalls, values)
+	}
+}
+
+func TestChunkedKeyringChunkFailureRollbackSuccessReportsCleanRollback(t *testing.T) {
+	base := newMacOSLimitFakeKeyring()
+	base.failOnChunk = 1
+	chunked := newChunkedSecretStore(base)
+	largeSecret := strings.Repeat("r", keyringChunkMaxBytes*2+64)
+
+	err := chunked.Set(keyringService, "host:rollback-ok", largeSecret)
+
+	var rollbackErr *keyringRollbackError
+	if !errors.As(err, &rollbackErr) {
+		t.Fatalf("Set() error = %v, want keyringRollbackError", err)
+	}
+	if !rollbackErr.rollbackComplete() || keyringSecretRollbackIncomplete(err) {
+		t.Fatalf("rollback state incomplete: %v", err)
+	}
+	if !strings.Contains(err.Error(), "rollback removed partial chunks") ||
+		strings.Contains(err.Error(), "rollback is incomplete") {
+		t.Fatalf("error=%q, want clean rollback diagnostic", err)
+	}
+	base.mu.Lock()
+	remaining := len(base.values)
+	base.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("clean rollback left %d entries: %v", remaining, base.values)
+	}
+}
+
+func TestChunkedKeyringChunkFailureRollbackDeleteFailureKeepsReason(t *testing.T) {
+	base := &selectiveRollbackDeleteKeyring{
+		macOSLimitFakeKeyring: newMacOSLimitFakeKeyring(),
+		failDeleteChunk:       0,
+	}
+	base.failOnChunk = 1
+	chunked := newChunkedSecretStore(base)
+	largeSecret := strings.Repeat("s", keyringChunkMaxBytes*2+64)
+
+	err := chunked.Set(keyringService, "host:rollback-fail", largeSecret)
+
+	if !keyringSecretRollbackIncomplete(err) {
+		t.Fatalf("Set() error = %v, want incomplete rollback detection", err)
+	}
+	for _, want := range []string{"rollback is incomplete", "partial chunks may remain", "injected rollback delete failure"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error=%q, want %q", err, want)
+		}
+	}
+	base.mu.Lock()
+	_, leaked := base.values[keyringService+"\x00"+keyringChunkKey("host:rollback-fail", 0)]
+	base.mu.Unlock()
+	if !leaked {
+		t.Fatal("rollback delete failure must leave the failed chunk discoverable for retry")
+	}
+}
+
+func TestChunkedKeyringOrphanSweepContinuesAfterMissingMiddleChunk(t *testing.T) {
+	base := newFakeKeyring()
+	chunked := newChunkedSecretStore(base)
+	for _, index := range []int{0, 2} {
+		if err := base.Set(keyringService, keyringChunkKey("host:orphan-gap", index), "part"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := chunked.Delete(keyringService, "host:orphan-gap"); err != nil {
+		t.Fatalf("Delete(orphan gap) error = %v", err)
+	}
+
+	base.mu.Lock()
+	remaining := len(base.values)
+	values := fmt.Sprint(base.values)
+	base.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("orphan sweep stopped at missing chunk and leaked %d entries: %s", remaining, values)
+	}
+}

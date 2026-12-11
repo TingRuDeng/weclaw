@@ -417,3 +417,57 @@ func TestAntigravityPlainTextWithUnknownAtPrefixRoutesToAntigravity(t *testing.T
 		})
 	}
 }
+
+func TestDetachUnauthorizedAntigravityBindingsClearsScopedNavAndPending(t *testing.T) {
+	h := NewHandler(nil, nil)
+	route := platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: "cli_a", ChatID: "oc_chat"}
+	registry := platform.NewRegistry([]platform.RegistryEntry{{
+		Platform: &outboxTestPlatform{name: route.Platform, account: route.AccountID, reply: newOutboxTestReplier(route)},
+		Access:   platform.NewAccessControl([]string{"allowed-user"}),
+	}})
+	allowedNav := "feishu:cli_a:tenant:dm:oc_dm:allowed-user"
+	revokedNav := "feishu:cli_a:tenant:dm:oc_dm:revoked-user"
+	otherAccountNav := "feishu:cli_b:tenant:dm:oc_dm:revoked-user"
+	h.antigravityNav = map[string]antigravityNavigationView{
+		antigravityBindingKey("cli_a", allowedNav):      {Mode: antigravityNavModeProjects},
+		antigravityBindingKey("cli_a", revokedNav):      {Mode: antigravityNavModeProjects},
+		antigravityBindingKey("cli_b", otherAccountNav): {Mode: antigravityNavModeProjects},
+	}
+	h.antigravityPending = map[string]antigravityPendingNew{
+		"revoked": {
+			token: "revoked", accountID: "cli_a", authorizedIdentity: "revoked-user",
+			actorUserID: "revoked-user", routeUserID: revokedNav,
+		},
+		"allowed": {
+			token: "allowed", accountID: "cli_a", authorizedIdentity: "allowed-user",
+			actorUserID: "allowed-user", routeUserID: allowedNav,
+		},
+		"other": {
+			token: "other", accountID: "cli_b", authorizedIdentity: "revoked-user",
+			actorUserID: "revoked-user", routeUserID: otherAccountNav,
+		},
+	}
+
+	h.detachUnauthorizedAntigravityBindings(registry, platform.PlatformFeishu, "cli_a")
+
+	h.antigravityMu.Lock()
+	defer h.antigravityMu.Unlock()
+	if _, ok := h.antigravityNav[antigravityBindingKey("cli_a", revokedNav)]; ok {
+		t.Fatal("revoked account nav entry survived")
+	}
+	if _, ok := h.antigravityNav[antigravityBindingKey("cli_a", allowedNav)]; !ok {
+		t.Fatal("authorized nav entry was cleared")
+	}
+	if _, ok := h.antigravityNav[antigravityBindingKey("cli_b", otherAccountNav)]; !ok {
+		t.Fatal("other account nav entry must not be affected")
+	}
+	if _, ok := h.antigravityPending["revoked"]; ok {
+		t.Fatal("revoked identity pending entry survived")
+	}
+	if _, ok := h.antigravityPending["allowed"]; !ok {
+		t.Fatal("authorized pending entry was cleared")
+	}
+	if _, ok := h.antigravityPending["other"]; !ok {
+		t.Fatal("other account pending entry must not be affected")
+	}
+}

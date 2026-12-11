@@ -1824,3 +1824,75 @@ func TestCodexAcquireDoesNotHoldDeliveryBarrierAcrossBindRPC(t *testing.T) {
 		t.Fatalf("acquire error: %v", err)
 	}
 }
+
+func TestCodexFollowerRevocationDoesNotHoldDeliveryBarrierDuringProgressCleanup(t *testing.T) {
+	h, ag, _, snapshot, watchDone := newCodexFollowerFixture(t, agent.CodexThreadState{
+		ThreadID: "thread-local", Active: true, ActiveTurnID: "turn-local-1",
+	})
+	reply := platformtest.NewReplier(platform.Capabilities{Text: true})
+	registry := newCodexFollowerTestRegistry(snapshot.Target.DeliveryRoute, reply)
+	h.SetPlatformRegistry(registry)
+	t.Cleanup(func() {
+		select {
+		case <-watchDone:
+		default:
+			close(watchDone)
+		}
+	})
+	if err := h.reconcileCodexFollower(context.Background(), registry, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ag.watchStarted:
+	case <-time.After(time.Second):
+		t.Fatal("authorized follower did not attach its observer")
+	}
+	task, ok := h.activeTask(snapshot.ConversationID)
+	if !ok {
+		t.Fatal("follower observer was not registered as an active task")
+	}
+	task.mu.Lock()
+	progress := task.progress
+	task.mu.Unlock()
+	if progress == nil {
+		t.Fatal("active follower task has no progress session")
+	}
+	// 模拟 durable recovery / 平台 I/O 阻塞，撤权流程不得因此占住全局投递锁。
+	progress.ioMu.Lock()
+	refreshDone := make(chan struct{})
+	go func() {
+		h.refreshFeishuAccountAccess(snapshot.Target.DeliveryRoute.AccountID, nil)
+		close(refreshDone)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, active := h.activeTask(snapshot.ConversationID); !active {
+			break
+		}
+		if time.Now().After(deadline) {
+			progress.ioMu.Unlock()
+			t.Fatal("revocation did not detach the active follower before timeout")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	barrierAcquired := make(chan struct{})
+	go func() {
+		h.codexFollowerDeliveryMu.Lock()
+		close(barrierAcquired)
+		h.codexFollowerDeliveryMu.Unlock()
+	}()
+	select {
+	case <-barrierAcquired:
+	case <-time.After(time.Second):
+		progress.ioMu.Unlock()
+		t.Fatal("global follower delivery lock remained held while progress cleanup was blocked on I/O")
+	}
+	progress.ioMu.Unlock()
+	select {
+	case <-refreshDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("revocation did not finish after progress cleanup unblocked")
+	}
+}

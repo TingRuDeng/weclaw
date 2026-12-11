@@ -71,7 +71,7 @@ func TestProgressCommandChangesPlatformOverride(t *testing.T) {
 			Text:      "/progress typing",
 			Metadata:  map[string]string{"feishu_union_id": "on_admin"},
 		}, "on_admin"),
-		RouteUserID: "ou_user",
+		RouteUserID: "feishu:cli_a:tenant:dm:oc_dm:ou_user",
 		Reply:       reply,
 		Trimmed:     "/progress typing",
 	})
@@ -100,7 +100,7 @@ func TestProgressCommandChangesOnlyCurrentFeishuAccount(t *testing.T) {
 			Text:      "/progress typing",
 			Metadata:  map[string]string{"feishu_union_id": "on_admin"},
 		}, "on_admin"),
-		RouteUserID: "ou_user",
+		RouteUserID: "feishu:cli_a:tenant:dm:oc_dm:ou_user",
 		Reply:       reply,
 		Trimmed:     "/progress typing",
 	})
@@ -132,8 +132,8 @@ func TestProgressCommandRejectsMutationWithoutRegistryCapability(t *testing.T) {
 		Trimmed:     "/progress typing",
 	})
 
-	if !containsText(reply.Texts, "allowed_users") {
-		t.Fatalf("reply=%#v, want authorization notice", reply.Texts)
+	if !containsText(reply.Texts, "群聊中只允许查看进度模式") {
+		t.Fatalf("reply=%#v, want group private-chat gate notice", reply.Texts)
 	}
 	if got := h.resolveProgressConfigForAccount(platform.PlatformFeishu, "cli_a", "codex").Mode; got != progressModeSummary {
 		t.Fatalf("progress mode=%q, want unchanged summary", got)
@@ -226,5 +226,62 @@ func TestResolveProgressConfigKeepsWechatMode(t *testing.T) {
 
 	if got.Mode != progressModeStream {
 		t.Fatalf("wechat progress mode=%q, want unchanged stream", got.Mode)
+	}
+}
+
+func TestProgressCommandGroupMutationRejectedEvenForAuthorizedUser(t *testing.T) {
+	h := NewHandler(nil, nil)
+	h.SetPlatformProgressConfigs(map[string]config.ProgressConfig{
+		PlatformAccountConfigKey(platform.PlatformFeishu, "cli_a"): {Mode: progressModeStream},
+	})
+	reply := platformtest.NewReplier(platform.Capabilities{Text: true})
+	msg := authorizeIncomingMessageForTest(t, platform.IncomingMessage{
+		Platform:  platform.PlatformFeishu,
+		AccountID: "cli_a",
+		UserID:    "ou_user",
+		Text:      "/progress typing",
+		Metadata:  map[string]string{"feishu_union_id": "on_admin"},
+	}, "on_admin")
+	msg.Route = platform.SessionRoute{Key: "feishu:cli_a:tenant:group:oc_group", IsGroup: true}
+
+	h.handleBuiltInPlatformCommand(context.Background(), platformCommandRequest{
+		Message:     msg,
+		RouteUserID: msg.Route.Key,
+		Reply:       reply,
+		Trimmed:     "/progress typing",
+	})
+
+	if !containsText(reply.Texts, "群聊中只允许查看进度模式") {
+		t.Fatalf("reply=%#v, want group mutation rejection despite authorization", reply.Texts)
+	}
+	if got := h.resolveProgressConfigForAccount(platform.PlatformFeishu, "cli_a", "codex").Mode; got != progressModeStream {
+		t.Fatalf("progress mode=%q, want unchanged stream", got)
+	}
+}
+
+func TestProgressCommandGroupViewStillAllowed(t *testing.T) {
+	h := NewHandler(nil, nil)
+	h.SetPlatformProgressConfigs(map[string]config.ProgressConfig{
+		PlatformAccountConfigKey(platform.PlatformFeishu, "cli_a"): {Mode: progressModeStream},
+	})
+	reply := platformtest.NewReplier(platform.Capabilities{Text: true})
+	msg := authorizeIncomingMessageForTest(t, platform.IncomingMessage{
+		Platform:  platform.PlatformFeishu,
+		AccountID: "cli_a",
+		UserID:    "ou_user",
+		Text:      "/progress",
+		Metadata:  map[string]string{"feishu_union_id": "on_admin"},
+	}, "on_admin")
+	msg.Route = platform.SessionRoute{Key: "feishu:cli_a:tenant:group:oc_group", IsGroup: true}
+
+	h.handleBuiltInPlatformCommand(context.Background(), platformCommandRequest{
+		Message:     msg,
+		RouteUserID: msg.Route.Key,
+		Reply:       reply,
+		Trimmed:     "/progress",
+	})
+
+	if !containsText(reply.Texts, "当前进度模式：stream") {
+		t.Fatalf("reply=%#v, group view must remain allowed", reply.Texts)
 	}
 }

@@ -3,6 +3,7 @@ package codexauth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -533,5 +534,48 @@ func TestAccountStoreLockRejectsSymlinkAndLoosePermissions(t *testing.T) {
 	}
 	if _, err := acquireFileLock(context.Background(), lockPath); err == nil {
 		t.Fatal("权限过宽的 lock 必须被拒绝")
+	}
+}
+
+func TestStoreKeepsCreateIntentWhenKeyringRollbackLeavesChunks(t *testing.T) {
+	base := &selectiveRollbackDeleteKeyring{
+		macOSLimitFakeKeyring: newMacOSLimitFakeKeyring(),
+		failDeleteChunk:       0,
+	}
+	base.failOnChunk = 1
+	store := newTestStore(t, base)
+	writeOversizedTestAuthJSON(t, store.AuthPath(), 4600)
+
+	_, err := store.SaveAuthFile(context.Background(), SaveOptions{Label: "rollback-failed"})
+	if !keyringSecretRollbackIncomplete(errors.Unwrap(err)) && !keyringSecretRollbackIncomplete(err) {
+		t.Fatalf("SaveAuthFile() error = %v, want incomplete keyring rollback", err)
+	}
+	intents, intentErr := store.readSecretCreateIntents()
+	if intentErr != nil {
+		t.Fatal(intentErr)
+	}
+	if len(intents) != 1 {
+		t.Fatalf("create intents=%#v, want retained intent for retry", intents)
+	}
+
+	// 恢复凭据库后，下一次事务必须先清理未提交分片并移除 intent。
+	base.failDeleteChunk = -1
+	base.failOnChunk = -1
+	if err := store.WithTransaction(context.Background(), func(*Transaction) error { return nil }); err != nil {
+		t.Fatalf("retry cleanup transaction error = %v", err)
+	}
+	intents, intentErr = store.readSecretCreateIntents()
+	if intentErr != nil {
+		t.Fatal(intentErr)
+	}
+	if len(intents) != 0 {
+		t.Fatalf("create intents=%#v, want cleared after successful retry", intents)
+	}
+	base.mu.Lock()
+	remaining := len(base.values)
+	values := fmt.Sprint(base.values)
+	base.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("retry cleanup leaked %d keyring entries: %s", remaining, values)
 	}
 }

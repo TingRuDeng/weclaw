@@ -832,6 +832,10 @@ func (tx *Transaction) materializeSecret(snapshot *Snapshot, backend SecretBacke
 		writeErr = fmt.Errorf("unknown secret backend")
 	}
 	if writeErr != nil {
+		// 回滚未删净时保留 create intent，交给 retryPendingSecretCreates 继续清理。
+		if keyringSecretRollbackIncomplete(writeErr) {
+			return "", writeErr
+		}
 		clearErr := tx.removeSecretCreateIntents([]pendingSecret{secret})
 		return "", errors.Join(writeErr, clearErr)
 	}

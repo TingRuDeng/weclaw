@@ -124,3 +124,84 @@ func autoApproveApprovalOption(options []agent.ApprovalOption) string {
 	}
 	return ""
 }
+
+// detachUnauthorizedYoloModes 在账号撤权后清除不再被授权身份的 yolo 放行状态。
+// 无法从 route 反查身份归属时按最小安全原则清除该平台/账号相关键。
+func (h *Handler) detachUnauthorizedYoloModes(registry *platform.Registry, platformName platform.PlatformName, accountID string) {
+	if registry == nil || platformName == "" {
+		return
+	}
+	accountID = strings.TrimSpace(accountID)
+	h.yoloUsers.Range(func(key any, _ any) bool {
+		modeKey, ok := key.(string)
+		if !ok {
+			h.yoloUsers.Delete(key)
+			return true
+		}
+		if !yoloModeKeyScopedToPlatform(modeKey, platformName, accountID) {
+			return true
+		}
+		if yoloModeKeyAuthorized(registry, platformName, accountID, modeKey) {
+			return true
+		}
+		h.yoloUsers.Delete(key)
+		return true
+	})
+}
+
+// yoloModeKeyScopedToPlatform 只判断键是否属于当前撤权的平台账号，避免误删其他账号。
+func yoloModeKeyScopedToPlatform(modeKey string, platformName platform.PlatformName, accountID string) bool {
+	route := yoloModeRoutePart(modeKey)
+	if route == "" {
+		return true
+	}
+	prefix := string(platformName) + ":"
+	if !strings.HasPrefix(route, prefix) {
+		return platformName == platform.PlatformWeChat && !strings.Contains(route, ":")
+	}
+	parts := strings.Split(route, ":")
+	if len(parts) < 2 {
+		return true
+	}
+	if accountID == "" {
+		return true
+	}
+	if parts[1] == accountID {
+		return true
+	}
+	// 旧版飞书 route 可能省略账号段（feishu:<tenant>:group:...）；无法归属时保守清理。
+	return len(parts) >= 3 && (parts[2] == "group" || parts[2] == "dm")
+}
+
+func yoloModeKeyAuthorized(registry *platform.Registry, platformName platform.PlatformName, accountID string, modeKey string) bool {
+	route := yoloModeRoutePart(modeKey)
+	actor := yoloModeActorPart(modeKey)
+	identity := actor
+	if identity == "" {
+		if _, openID, ok := parseFeishuDMRouteKey(route); ok {
+			identity = openID
+		} else if !strings.Contains(route, ":") {
+			identity = route
+		} else if platformName == platform.PlatformWeChat {
+			identity = route
+		}
+	}
+	if strings.TrimSpace(identity) == "" {
+		return false
+	}
+	return registry.AllowsStoredIdentity(platformName, accountID, []string{identity})
+}
+
+func yoloModeRoutePart(modeKey string) string {
+	if index := strings.Index(modeKey, "\x00actor:"); index >= 0 {
+		return modeKey[:index]
+	}
+	return modeKey
+}
+
+func yoloModeActorPart(modeKey string) string {
+	if index := strings.Index(modeKey, "\x00actor:"); index >= 0 {
+		return modeKey[index+len("\x00actor:"):]
+	}
+	return ""
+}

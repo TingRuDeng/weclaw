@@ -2,6 +2,7 @@ package messaging
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -309,5 +310,69 @@ func TestReasoningSettingCardRejectsEffortsFromDifferentModel(t *testing.T) {
 
 	if len(choices) != 0 {
 		t.Fatalf("choices=%#v，未知当前模型不能借用其他模型的推理强度", choices)
+	}
+}
+
+func TestGroupModelSettingsRejectUnboundGlobalDefault(t *testing.T) {
+	codex := &fakeCurrentCodexModelAgent{fakeCodexModelAgent: fakeCodexModelAgent{
+		fakeAgent: fakeAgent{info: agent.AgentInfo{Name: "codex", Type: "acp", Command: "codex"}},
+		model:     "new-thread-default",
+		effort:    "medium",
+		models: []agent.CodexModel{{
+			ID: "gpt-5.5", Default: true,
+			ServiceTiers: []agent.CodexServiceTier{{ID: agent.CodexServiceTierFast, Name: "Fast"}},
+		}},
+	}}
+	h := newModelHandler(codex)
+	groupKey := "feishu:tenant:group:chat-model:user-1"
+
+	for index, command := range []string{"/model gpt-next", "/reasoning high", "/fast on"} {
+		reply := handleModelCardMessage(t, h, modelCardTestRequest{groupKey, command, fmt.Sprintf("group-unbound-%d", index)})
+		if !containsText(reply.Texts, "群聊中只能修改当前窗口已绑定的会话配置") {
+			t.Fatalf("command=%q texts=%#v, want group binding rejection", command, reply.Texts)
+		}
+	}
+	if codex.model != "new-thread-default" || codex.effort != "medium" || codex.serviceTier != "" || len(codex.updates) != 0 {
+		t.Fatalf("group command mutated global defaults: model=%q effort=%q tier=%q updates=%#v",
+			codex.model, codex.effort, codex.serviceTier, codex.updates)
+	}
+}
+
+func TestGroupModelSettingsUpdateBoundSession(t *testing.T) {
+	codex := &fakeCurrentCodexModelAgent{fakeCodexModelAgent: fakeCodexModelAgent{
+		fakeAgent: fakeAgent{info: agent.AgentInfo{Name: "codex", Type: "acp", Command: "codex"}},
+		model:     "new-thread-default",
+		effort:    "medium",
+		models: []agent.CodexModel{{
+			ID: "gpt-current", EffortOptions: []string{"medium", "high"},
+			ServiceTiers: []agent.CodexServiceTier{{ID: agent.CodexServiceTierFast, Name: "Fast"}},
+		}, {
+			ID: "gpt-next", EffortOptions: []string{"medium", "high"},
+			ServiceTiers: []agent.CodexServiceTier{{ID: agent.CodexServiceTierFast, Name: "Fast"}},
+		}},
+	}, config: agent.CodexThreadConfig{Model: "gpt-current", Effort: "medium"}}
+	h := newClaudeModelHandler(codex, &fakeClaudeModelAgent{})
+	groupKey := "feishu:tenant:group:chat-model-bound:user-1"
+	workspace := t.TempDir()
+	seedCurrentCodexModelSession(t, h, groupKey, workspace, "thread-group")
+
+	for index, command := range []string{"/model gpt-next", "/reasoning high", "/fast on"} {
+		reply := handleModelCardMessage(t, h, modelCardTestRequest{groupKey, command, fmt.Sprintf("group-bound-%d", index)})
+		if !containsText(reply.Texts, "当前 Codex 会话") {
+			t.Fatalf("command=%q texts=%#v, want bound session update", command, reply.Texts)
+		}
+	}
+	if len(codex.updates) != 3 {
+		t.Fatalf("updates=%#v, want three bound session updates", codex.updates)
+	}
+	wantConversationID := buildCodexConversationID(groupKey, "codex", workspace)
+	for _, update := range codex.updates {
+		if update.ConversationID != wantConversationID || update.ThreadID != "thread-group" {
+			t.Fatalf("update=%#v, want current route bound thread", update)
+		}
+	}
+	if codex.model != "new-thread-default" || codex.effort != "medium" || codex.serviceTier != "" {
+		t.Fatalf("bound session update leaked into new-thread defaults: model=%q effort=%q tier=%q",
+			codex.model, codex.effort, codex.serviceTier)
 	}
 }

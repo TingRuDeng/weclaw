@@ -465,6 +465,7 @@ func (runtime startRuntime) startServices() error {
 	go runSoftConfigReloader(runtime.ctx, runtime.handler, runtime.registry, runtime.configModTime)
 	apiServer := api.NewServer(runtime.apiAddress(),
 		api.WithToken(runtime.cfg.APIToken),
+		api.WithAllowInsecureHTTP(runtime.cfg.APIAllowInsecureHTTP),
 		api.WithRegistry(runtime.registry),
 		api.WithRuntimeStatusProvider(runtime.handler),
 		api.WithRuntimeRestartController(runtime.handler),

@@ -115,8 +115,13 @@ func checkAPIToken(cfg *config.Config) doctorResult {
 		result.Detail = fmt.Sprintf("api_addr %q is non-loopback but api_token is empty", addr)
 		return result
 	}
+	if !cfg.APIAllowInsecureHTTP {
+		result.Status = doctorFail
+		result.Detail = fmt.Sprintf("api_addr %q is non-loopback but api_allow_insecure_http is false", addr)
+		return result
+	}
 	result.Status = doctorOK
-	result.Detail = "token configured for non-loopback address"
+	result.Detail = "token and plaintext HTTP opt-in configured for non-loopback address"
 	return result
 }
 

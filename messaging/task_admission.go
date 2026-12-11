@@ -104,6 +104,9 @@ func newActiveAgentTask(ctx context.Context, meta activeTaskMeta) (*activeAgentT
 		startedAt: time.Now(), runtimeOwner: meta.runtimeOwner, ownerRevision: meta.ownerRevision,
 		writerPlatform: meta.writerPlatform, writerAccountID: strings.TrimSpace(meta.writerAccountID),
 		writerDeliveryRoute: meta.writerDeliveryRoute,
+		terminalDeliveryGuard: terminalDeliveryGuard{
+			AuthorizedIdentity: strings.TrimSpace(meta.authorizedIdentity),
+		},
 		phase:               codexTaskRunning, codexThreadID: strings.TrimSpace(meta.codexThreadID),
 		codexTurnID: strings.TrimSpace(meta.codexTurnID), inProcessCodexLifecycle: meta.inProcessCodexLifecycle,
 		interactionLease: meta.interactionLease, detachCodexObserver: meta.detachCodexObserver,

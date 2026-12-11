@@ -155,6 +155,7 @@ type activeTaskMeta struct {
 	writerPlatform          platform.PlatformName
 	writerAccountID         string
 	writerDeliveryRoute     platform.DeliveryRoute
+	authorizedIdentity      string
 	codexThreadID           string
 	codexTurnID             string
 	inProcessCodexLifecycle bool

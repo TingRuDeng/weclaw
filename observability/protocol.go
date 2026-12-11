@@ -81,7 +81,8 @@ func (store *Store) RecordProtocol(record ProtocolRecord) error {
 	event.TurnID = firstNonEmpty(metadata.TurnID, event.TurnID)
 	event.Summary = protocolSummary(event.Direction, event.Method, event.RequestID)
 	if includePayload {
-		event.Payload = sanitizeProtocolJSON(record.Raw)
+		// Store.Record 统一执行一次脱敏与长度截断，避免协议 Payload 被重复处理。
+		event.Payload = string(record.Raw)
 	}
 	return store.Record(event)
 }
@@ -265,18 +266,6 @@ func protocolSummary(direction string, method string, requestID string) string {
 	return strings.Join(parts, " ")
 }
 
-func isSensitiveProtocolKey(key string) bool {
-	normalized := strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(key))
-	for _, sensitive := range []string{
-		"token", "secret", "password", "passwd", "apikey", "authorization", "cookie", "privatekey",
-	} {
-		if normalized == sensitive || strings.HasSuffix(normalized, sensitive) {
-			return true
-		}
-	}
-	return false
-}
-
 func sanitizeProtocolJSON(raw []byte) string {
 	var value any
 	if err := json.Unmarshal(raw, &value); err != nil {
@@ -295,7 +284,7 @@ func redactProtocolValue(value any) any {
 	case map[string]any:
 		result := make(map[string]any, len(typed))
 		for key, child := range typed {
-			if isSensitiveProtocolKey(key) {
+			if isSensitiveFieldKey(key) {
 				result[key] = "[REDACTED]"
 				continue
 			}

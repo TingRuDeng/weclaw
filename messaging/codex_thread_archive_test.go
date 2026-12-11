@@ -93,7 +93,7 @@ func TestCodexArchiveListIndexUsesBrowsedWorkspace(t *testing.T) {
 
 	reply := h.handleCodexSessionCommandForRoute(context.Background(), codexSessionCommandRequest{
 		ActorUserID: "user-1", RouteUserID: "user-1",
-		Trimmed: "/cx archive 1", Platform: platform.PlatformFeishu,
+		Trimmed: "/cx archive 1", Platform: platform.PlatformFeishu, Private: true,
 	})
 
 	if calls := ag.archivedThreads(); len(calls) != 1 || calls[0] != "thread-newer" {
@@ -301,4 +301,24 @@ func newCodexArchiveCommandFixture(
 	h.ensureCodexSessions().setActiveWorkspace(bindingKey, workspace)
 	h.ensureCodexSessions().setThread(bindingKey, workspace, threadID)
 	return h, ag, workspace, bindingKey
+}
+
+func TestCodexArchiveInGroupRequiresPrivateChat(t *testing.T) {
+	h, ag, _, _ := newCodexArchiveCommandFixture(t, "thread-current")
+
+	reply := h.handleCodexSessionCommandForRoute(context.Background(), codexSessionCommandRequest{
+		ActorUserID:  "user-1",
+		RouteUserID:  "feishu:tenant:group:oc_chat",
+		RouteIsGroup: true,
+		Trimmed:      "/cx archive current",
+		Platform:     platform.PlatformFeishu,
+		Private:      false,
+	})
+
+	if !strings.Contains(reply, "私聊") {
+		t.Fatalf("reply=%q, want private-chat gate", reply)
+	}
+	if calls := ag.archivedThreads(); len(calls) != 0 {
+		t.Fatalf("group archive must not touch shared history, calls=%q", calls)
+	}
 }

@@ -212,7 +212,13 @@ func (h *Handler) codexFollowerDeliveryGuardForTask(task *activeAgentTask) termi
 	task.mu.Lock()
 	bindingKey := codexBindingKey(task.routeUserID, task.agentName)
 	threadID := strings.TrimSpace(task.codexThreadID)
+	codexTask := threadID != "" || task.inProcessCodexLifecycle || task.runtimeOwner != ""
+	identity := strings.TrimSpace(task.terminalDeliveryGuard.AuthorizedIdentity)
 	task.mu.Unlock()
+	if !codexTask {
+		// 普通终态只需要已验证身份守卫；旧版无身份记录由空守卫继续兼容恢复。
+		return terminalDeliveryGuard{AuthorizedIdentity: identity}
+	}
 	snapshot, ok := h.ensureCodexSessions().followerSnapshot(bindingKey)
 	if !ok || strings.TrimSpace(snapshot.Target.ThreadID) != threadID {
 		return terminalDeliveryGuard{}
@@ -363,6 +369,15 @@ func (h *Handler) terminalOutboxDeliveryDecision(registry *platform.Registry, en
 	}
 	guard := terminalDeliveryGuardFromEntry(entry)
 	if guard.empty() {
+		return true, ""
+	}
+	if guard.identityOnly() {
+		if registry == nil {
+			return false, "registry_unavailable"
+		}
+		if !registry.AllowsStoredIdentity(entry.Route.Platform, entry.Route.AccountID, []string{guard.AuthorizedIdentity}) {
+			return false, "identity_not_allowed"
+		}
 		return true, ""
 	}
 	if !guard.complete() {

@@ -43,10 +43,12 @@ func (runtime platformMessageRuntime) releaseImageLease() {
 func (runtime platformMessageRuntime) agentRequest(message string) agentMessageRequest {
 	input := runtime.input
 	input.Text = message
+	authorizedIdentity, _ := runtime.msg.AuthorizedIdentity()
 	return agentMessageRequest{
 		ctx: runtime.ctx, platformName: runtime.msg.Platform, accountID: runtime.msg.AccountID,
 		userID: runtime.msg.UserID, routeUserID: runtime.routeUserID, routeIsGroup: runtime.routeIsGroup,
-		reply: runtime.reply, message: agentTaskDisplayMessage(message, input), input: input,
+		authorizedIdentity: authorizedIdentity,
+		reply:              runtime.reply, message: agentTaskDisplayMessage(message, input), input: input,
 		imageLease: runtime.imageLease, clientID: runtime.clientID, messageKey: runtime.messageKey, trace: runtime.trace,
 	}
 }
@@ -458,10 +460,12 @@ func (h *Handler) knownAgentNames(names []string) []string {
 func newBroadcastAgentsRequest(runtime platformMessageRuntime, names []string, message string) broadcastAgentsRequest {
 	input := runtime.input
 	input.Text = message
+	authorizedIdentity, _ := runtime.msg.AuthorizedIdentity()
 	return broadcastAgentsRequest{
 		ctx: runtime.ctx, platformName: runtime.msg.Platform, accountID: runtime.msg.AccountID,
 		userID: runtime.msg.UserID, routeUserID: runtime.routeUserID, routeIsGroup: runtime.routeIsGroup,
-		replyWriter: runtime.reply, names: names, message: agentTaskDisplayMessage(message, input),
+		authorizedIdentity: authorizedIdentity,
+		replyWriter:        runtime.reply, names: names, message: agentTaskDisplayMessage(message, input),
 		input: input, imageLease: runtime.imageLease,
 		clientID: runtime.clientID, messageKey: runtime.messageKey, trace: runtime.trace,
 	}

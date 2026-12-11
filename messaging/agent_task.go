@@ -12,18 +12,19 @@ import (
 )
 
 type agentTaskOptions struct {
-	ctx           context.Context
-	platformName  platform.PlatformName
-	accountID     string
-	userID        string
-	routeUserID   string
-	routeIsGroup  bool
-	reply         platform.Replier
-	agentName     string
-	workspaceRoot string
-	message       string
-	input         agent.MessageInput
-	imageLease    *stagedImageLease
+	ctx                context.Context
+	platformName       platform.PlatformName
+	accountID          string
+	userID             string
+	routeUserID        string
+	routeIsGroup       bool
+	authorizedIdentity string
+	reply              platform.Replier
+	agentName          string
+	workspaceRoot      string
+	message            string
+	input              agent.MessageInput
+	imageLease         *stagedImageLease
 	// imageLeaseRetained 标记当前任务是否已持有一个可转交的副本引用。
 	imageLeaseRetained bool
 	replyPrefix        string
@@ -97,7 +98,9 @@ func (h *Handler) startAgentTask(opts agentTaskOptions) {
 	}
 	admission := h.beginOrQueueClaudeTask(agentCtx, key, activeTaskMeta{
 		owner: opts.userID, routeUserID: opts.routeUserID, agentName: opts.agentName, message: opts.message,
-		trace: opts.trace.WithSession(opts.claudeBinding.SessionID), sessionID: opts.claudeBinding.SessionID,
+		writerPlatform: opts.platformName, writerAccountID: opts.accountID,
+		authorizedIdentity: opts.authorizedIdentity,
+		trace:              opts.trace.WithSession(opts.claudeBinding.SessionID), sessionID: opts.claudeBinding.SessionID,
 	}, pending)
 	if admission.status != activeTaskStarted {
 		if admission.status != activeTaskQueued {

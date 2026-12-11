@@ -137,3 +137,28 @@ func TestClaudeModelResetClearsNewSessionDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeModelResetInGroupRequiresPrivateChat(t *testing.T) {
+	h := NewHandler(nil, nil)
+	claude := &fakeClaudeModelAgent{
+		fakeAgent: fakeAgent{info: agent.AgentInfo{Name: "claude", Type: "acp", Command: "claude-agent-acp"}},
+		model:     "fable",
+		effort:    "max",
+	}
+	h.SetDefaultAgent("claude", claude)
+
+	result := h.handleClaudeSessionCommandForRouteRequest(context.Background(), claudeSessionCommandRequest{
+		ActorUserID: "ou_user",
+		RouteUserID: "feishu:tenant:group:oc_chat",
+		Trimmed:     "/cc model reset",
+		Platform:    platform.PlatformFeishu,
+		Private:     false,
+	})
+
+	if !strings.Contains(result.Reply, "私聊") {
+		t.Fatalf("reply=%q, want private-chat gate", result.Reply)
+	}
+	if claude.model != "fable" || claude.effort != "max" {
+		t.Fatalf("group reset mutated defaults: model=%q effort=%q", claude.model, claude.effort)
+	}
+}

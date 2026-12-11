@@ -43,12 +43,13 @@ type antigravityBinding struct {
 }
 
 type antigravityPendingNew struct {
-	token       string
-	accountID   string
-	actorUserID string
-	routeUserID string
-	body        string
-	expiresAt   time.Time
+	token              string
+	accountID          string
+	authorizedIdentity string
+	actorUserID        string
+	routeUserID        string
+	body               string
+	expiresAt          time.Time
 }
 
 // SetAntigravityClient injects the sidecar client; a nil client leaves /ag
@@ -135,6 +136,7 @@ func (h *Handler) detachUnauthorizedAntigravityBindings(registry *platform.Regis
 	accountID = strings.TrimSpace(accountID)
 	h.antigravityMu.Lock()
 	var revoked []*antigravityBinding
+	revokedRoutes := make(map[string]struct{})
 	for key, binding := range h.antigravityBindings {
 		if binding == nil || binding.observer == nil {
 			continue
@@ -148,11 +150,50 @@ func (h *Handler) detachUnauthorizedAntigravityBindings(registry *platform.Regis
 		delete(h.antigravityBindings, key)
 		h.nextAntigravityGenerationLocked()
 		revoked = append(revoked, binding)
+		if _, route, ok := strings.Cut(key, "\x00"); ok {
+			revokedRoutes[strings.TrimSpace(route)] = struct{}{}
+		}
+	}
+	// 同一临界区内清理导航缓存与待选记录，避免撤权后旧卡片继续提交操作。
+	for key := range h.antigravityNav {
+		keyAccountID, route, ok := strings.Cut(key, "\x00")
+		if !ok || strings.TrimSpace(keyAccountID) != accountID {
+			continue
+		}
+		if _, revoked := revokedRoutes[strings.TrimSpace(route)]; revoked {
+			delete(h.antigravityNav, key)
+			continue
+		}
+		if identity := antigravityRouteIdentity(route); identity != "" &&
+			!registry.AllowsStoredIdentity(platform.PlatformFeishu, accountID, []string{identity}) {
+			delete(h.antigravityNav, key)
+		}
+	}
+	for token, pending := range h.antigravityPending {
+		if strings.TrimSpace(pending.accountID) != accountID {
+			continue
+		}
+		identity := strings.TrimSpace(pending.authorizedIdentity)
+		if identity == "" {
+			identity = strings.TrimSpace(pending.actorUserID)
+		}
+		if identity == "" || !registry.AllowsStoredIdentity(platform.PlatformFeishu, accountID, []string{identity}) {
+			delete(h.antigravityPending, token)
+		}
 	}
 	h.antigravityMu.Unlock()
 	for _, binding := range revoked {
 		stopAndDetachAntigravityObserver(binding.observer)
 	}
+}
+
+// antigravityRouteIdentity 从可解析的 DM route 找回授权身份；群聊 route 不携带单一身份。
+func antigravityRouteIdentity(routeUserID string) string {
+	_, openID, ok := parseFeishuDMRouteKey(routeUserID)
+	if !ok {
+		return ""
+	}
+	return openID
 }
 
 // StopAntigravityObservers cancels every observer and waits a bounded time so

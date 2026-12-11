@@ -14,20 +14,21 @@ import (
 )
 
 type broadcastAgentsRequest struct {
-	ctx          context.Context
-	platformName platform.PlatformName
-	accountID    string
-	userID       string
-	routeUserID  string
-	routeIsGroup bool
-	replyWriter  platform.Replier
-	names        []string
-	message      string
-	input        agent.MessageInput
-	imageLease   *stagedImageLease
-	clientID     string
-	messageKey   string
-	trace        observability.TraceContext
+	ctx                context.Context
+	platformName       platform.PlatformName
+	accountID          string
+	userID             string
+	routeUserID        string
+	routeIsGroup       bool
+	authorizedIdentity string
+	replyWriter        platform.Replier
+	names              []string
+	message            string
+	input              agent.MessageInput
+	imageLease         *stagedImageLease
+	clientID           string
+	messageKey         string
+	trace              observability.TraceContext
 }
 
 type broadcastAgentResult struct {
@@ -123,6 +124,8 @@ func (h *Handler) beginBroadcastRuntime(req broadcastAgentsRequest, name string,
 	unlock := h.lockAgentExecution(key)
 	task, taskCtx, err := h.beginSynchronousActiveTask(ctx, key, activeTaskMeta{
 		owner: req.userID, routeUserID: req.routeUserID, agentName: name, message: req.message, trace: req.trace,
+		writerPlatform: req.platformName, writerAccountID: req.accountID,
+		authorizedIdentity: req.authorizedIdentity,
 	})
 	if err != nil {
 		unlock()
@@ -151,7 +154,8 @@ func (h *Handler) beginClaudeBroadcastRuntime(req broadcastAgentsRequest, name s
 	pendingOpts := agentTaskOptions{
 		ctx: req.ctx, platformName: req.platformName, accountID: req.accountID,
 		userID: req.userID, routeUserID: req.routeUserID, reply: reply,
-		agentName: name, message: req.message, input: req.input, replyPrefix: "[" + name + "] ",
+		authorizedIdentity: req.authorizedIdentity,
+		agentName:          name, message: req.message, input: req.input, replyPrefix: "[" + name + "] ",
 		agent: ag, progressCfg: h.resolveProgressConfigForAccount(req.platformName, req.accountID, name), trace: req.trace,
 	}
 	retainedForPending := false
@@ -168,7 +172,9 @@ func (h *Handler) beginClaudeBroadcastRuntime(req broadcastAgentsRequest, name s
 	}
 	admission := h.beginOrQueueClaudeTask(ctx, key, activeTaskMeta{
 		owner: req.userID, routeUserID: req.routeUserID, agentName: name, message: req.message,
-		trace: req.trace.WithSession(binding.SessionID), sessionID: binding.SessionID,
+		writerPlatform: req.platformName, writerAccountID: req.accountID,
+		authorizedIdentity: req.authorizedIdentity,
+		trace:              req.trace.WithSession(binding.SessionID), sessionID: binding.SessionID,
 	}, pending)
 	if admission.status != activeTaskStarted {
 		unlockBinding()

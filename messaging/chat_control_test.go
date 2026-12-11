@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -558,6 +559,48 @@ func TestRunningTasksFooterDoesNotPromptCodexAppOperation(t *testing.T) {
 	}
 }
 
+func TestListActiveTasksScopesToRoutePlatformAndAccount(t *testing.T) {
+	h := NewHandler(nil, nil)
+	actor := "ou_actor"
+	currentRoute := "feishu:cli_a:tenant:group:chat-current"
+	metas := []activeTaskMeta{
+		{
+			owner: actor, routeUserID: currentRoute, agentName: "codex", message: "当前窗口任务",
+			writerPlatform: platform.PlatformFeishu, writerAccountID: "cli_a",
+		},
+		{
+			owner: actor, routeUserID: "feishu:cli_a:tenant:group:chat-other", agentName: "codex", message: "其他群聊任务",
+			writerPlatform: platform.PlatformFeishu, writerAccountID: "cli_a",
+		},
+		{
+			owner: actor, routeUserID: currentRoute, agentName: "codex", message: "其他机器人任务",
+			writerPlatform: platform.PlatformFeishu, writerAccountID: "cli_b",
+		},
+		{
+			owner: actor, routeUserID: currentRoute, agentName: "codex", message: "其他平台任务",
+			writerPlatform: platform.PlatformWeChat, writerAccountID: "cli_a",
+		},
+	}
+	for index, meta := range metas {
+		if _, _, started := h.beginActiveTask(context.Background(), fmt.Sprintf("route-scope-%d", index), meta); !started {
+			t.Fatalf("task %d did not start", index)
+		}
+	}
+
+	got := h.handleListActiveTasksForRoute(platform.PlatformFeishu, "cli_a", currentRoute, actor)
+	if !strings.Contains(got, "当前窗口任务") {
+		t.Fatalf("current route task missing from /ps: %q", got)
+	}
+	for _, hidden := range []string{"其他群聊任务", "其他机器人任务", "其他平台任务"} {
+		if strings.Contains(got, hidden) {
+			t.Fatalf("/ps leaked %q across route window: %q", hidden, got)
+		}
+	}
+	if all := h.handleListActiveTasks(actor); !strings.Contains(all, "其他群聊任务") || !strings.Contains(all, "其他机器人任务") {
+		t.Fatalf("legacy owner wrapper should keep listing user tasks: %q", all)
+	}
+}
+
 func TestListInProcessUnknownCodexTaskAdvertisesStop(t *testing.T) {
 	h := NewHandler(nil, nil)
 	h.beginActiveTask(context.Background(), "codex-task", activeTaskMeta{
@@ -571,5 +614,33 @@ func TestListInProcessUnknownCodexTaskAdvertisesStop(t *testing.T) {
 
 	if !strings.Contains(got, "/stop") {
 		t.Fatalf("in-process task with resolvable runtime should advertise /stop, got %q", got)
+	}
+}
+
+func TestDetachUnauthorizedYoloModesClearsOnlyRevokedAccountKeys(t *testing.T) {
+	h := NewHandler(nil, nil)
+	route := platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: "cli_a", ChatID: "oc_chat"}
+	registry := platform.NewRegistry([]platform.RegistryEntry{{
+		Platform: &outboxTestPlatform{name: route.Platform, account: route.AccountID, reply: newOutboxTestReplier(route)},
+		Access:   platform.NewAccessControl([]string{"allowed-user"}),
+	}})
+	allowedDM := "feishu:cli_a:tenant:dm:oc_dm:allowed-user"
+	revokedDM := "feishu:cli_a:tenant:dm:oc_dm:revoked-user"
+	revokedGroup := "feishu:cli_a:tenant:group:oc_group\x00actor:revoked-user"
+	otherAccount := "feishu:cli_b:tenant:dm:oc_dm:revoked-user"
+	for _, key := range []string{allowedDM, revokedDM, revokedGroup, otherAccount} {
+		h.yoloUsers.Store(key, struct{}{})
+	}
+
+	h.detachUnauthorizedYoloModes(registry, platform.PlatformFeishu, "cli_a")
+
+	if !h.isYoloMode(allowedDM) {
+		t.Fatal("authorized user yolo mode was cleared")
+	}
+	if h.isYoloMode(revokedDM) || h.isYoloMode(revokedGroup) {
+		t.Fatal("revoked user yolo mode survived account revocation")
+	}
+	if !h.isYoloMode(otherAccount) {
+		t.Fatal("other account yolo mode must not be affected")
 	}
 }

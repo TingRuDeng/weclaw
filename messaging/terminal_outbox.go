@@ -161,6 +161,12 @@ func (g terminalDeliveryGuard) complete() bool {
 		g.FollowerRevision != 0 && strings.TrimSpace(g.FollowerThreadID) != ""
 }
 
+// identityOnly 表示普通（非 Codex）终态记录只携带已验证身份，不依赖 follower 四元组。
+func (g terminalDeliveryGuard) identityOnly() bool {
+	return strings.TrimSpace(g.AuthorizedIdentity) != "" && strings.TrimSpace(g.FollowerBindingKey) == "" &&
+		g.FollowerRevision == 0 && strings.TrimSpace(g.FollowerThreadID) == ""
+}
+
 func terminalDeliveryGuardFromDraft(draft terminalOutboxDraft) terminalDeliveryGuard {
 	return terminalDeliveryGuard{
 		AuthorizedIdentity: strings.TrimSpace(draft.AuthorizedIdentity),
@@ -187,7 +193,7 @@ func mergeTerminalDeliveryGuard(entry *terminalOutboxEntry, draft terminalOutbox
 	if guard.empty() {
 		return nil
 	}
-	if !guard.complete() {
+	if !guard.complete() && !guard.identityOnly() {
 		return fmt.Errorf("incomplete terminal follower delivery guard")
 	}
 	entry.AuthorizedIdentity = guard.AuthorizedIdentity

@@ -102,6 +102,46 @@ type chunkedSecretStore struct {
 	chunkSize int
 }
 
+// keyringRollbackError 保留原始写入失败与回滚删除失败，供上层判断 intent 是否必须保留。
+type keyringRollbackError struct {
+	WriteErr     error
+	RollbackErrs []error
+}
+
+func (e *keyringRollbackError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if len(e.RollbackErrs) == 0 {
+		return fmt.Sprintf("keyring chunk write failed; rollback removed partial chunks: %v", e.WriteErr)
+	}
+	return fmt.Sprintf("keyring chunk write failed and rollback is incomplete (partial chunks may remain): %v; rollback errors: %v",
+		e.WriteErr, errors.Join(e.RollbackErrs...))
+}
+
+func (e *keyringRollbackError) Unwrap() error { return e.WriteErr }
+
+func (e *keyringRollbackError) rollbackComplete() bool {
+	return e != nil && len(e.RollbackErrs) == 0
+}
+
+// keyringSecretRollbackIncomplete 判断凭据库写入失败后是否仍有未删净分片。
+func keyringSecretRollbackIncomplete(err error) bool {
+	var rollbackErr *keyringRollbackError
+	return errors.As(err, &rollbackErr) && !rollbackErr.rollbackComplete()
+}
+
+// rollbackKeyringChunks 删除 count 个候选分片；缺失分片视为已清理，其余删除错误全部保留。
+func (c *chunkedSecretStore) rollbackKeyringChunks(service, user string, count int) []error {
+	var rollbackErrs []error
+	for index := 0; index < count; index++ {
+		if err := c.base.Delete(service, keyringChunkKey(user, index)); err != nil && !isKeyringNotFound(err) {
+			rollbackErrs = append(rollbackErrs, fmt.Errorf("delete keyring chunk %d: %w", index, err))
+		}
+	}
+	return rollbackErrs
+}
+
 func newChunkedSecretStore(base SecretStore) SecretStore {
 	if existing, ok := base.(*chunkedSecretStore); ok {
 		return existing
@@ -162,10 +202,11 @@ func (c *chunkedSecretStore) Set(service, user, password string) error {
 			end = len(password)
 		}
 		if err := c.base.Set(service, keyringChunkKey(user, i), password[start:end]); err != nil {
-			for prev := 0; prev < i; prev++ {
-				_ = c.base.Delete(service, keyringChunkKey(user, prev))
+			// 失败的 Set 也可能已落盘，回滚 0..i，避免留下未删净分片。
+			return &keyringRollbackError{
+				WriteErr:     err,
+				RollbackErrs: c.rollbackKeyringChunks(service, user, i+1),
 			}
-			return err
 		}
 	}
 	sum := sha256.Sum256([]byte(password))
@@ -174,16 +215,16 @@ func (c *chunkedSecretStore) Set(service, user, password string) error {
 		SHA256: hex.EncodeToString(sum[:]),
 	})
 	if err != nil {
-		for prev := 0; prev < count; prev++ {
-			_ = c.base.Delete(service, keyringChunkKey(user, prev))
+		return &keyringRollbackError{
+			WriteErr:     err,
+			RollbackErrs: c.rollbackKeyringChunks(service, user, count),
 		}
-		return err
 	}
 	if err := c.base.Set(service, user, keyringChunkManifestPrefix+string(manifestBytes)); err != nil {
-		for prev := 0; prev < count; prev++ {
-			_ = c.base.Delete(service, keyringChunkKey(user, prev))
+		return &keyringRollbackError{
+			WriteErr:     err,
+			RollbackErrs: c.rollbackKeyringChunks(service, user, count),
 		}
-		return err
 	}
 	return nil
 }
@@ -209,12 +250,12 @@ func (c *chunkedSecretStore) Delete(service, user string) error {
 	if !isKeyringNotFound(err) {
 		return err
 	}
-	// 清单缺失（如写入中断）时仍按上限清扫连续分片，避免孤儿凭据残留。
+	// 清单缺失（如写入中断）时仍遍历完整上限，跳过中间缺口，避免后续孤儿分片残留。
 	for i := 0; i < maxKeyringChunks; i++ {
 		chunkKey := keyringChunkKey(user, i)
 		if _, chunkErr := c.base.Get(service, chunkKey); chunkErr != nil {
 			if isKeyringNotFound(chunkErr) {
-				break
+				continue
 			}
 			return chunkErr
 		}

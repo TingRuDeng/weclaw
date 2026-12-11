@@ -28,16 +28,17 @@ const (
 
 // Server provides an HTTP API for sending messages.
 type Server struct {
-	registry *platform.Registry
-	status   RuntimeStatusProvider
-	restart  RuntimeRestartController
-	accounts CodexAccountController
-	codexCLI CodexCLIHostController
-	traces   observability.QueryProvider
-	outbox   TerminalOutboxController
-	addr     string
-	token    string
-	sendAuth *auththrottle.Throttle
+	registry          *platform.Registry
+	status            RuntimeStatusProvider
+	restart           RuntimeRestartController
+	accounts          CodexAccountController
+	codexCLI          CodexCLIHostController
+	traces            observability.QueryProvider
+	outbox            TerminalOutboxController
+	addr              string
+	token             string
+	allowInsecureHTTP bool
+	sendAuth          *auththrottle.Throttle
 }
 
 // RuntimeStatusProvider 暴露服务进程内的轻量运行态，供本机 CLI 做重启保护。
@@ -87,6 +88,13 @@ type Option func(*Server)
 func WithToken(token string) Option {
 	return func(s *Server) {
 		s.token = strings.TrimSpace(token)
+	}
+}
+
+// WithAllowInsecureHTTP 显式允许非回环地址使用明文 HTTP；必须同时配置 token。
+func WithAllowInsecureHTTP(allow bool) Option {
+	return func(s *Server) {
+		s.allowInsecureHTTP = allow
 	}
 }
 
@@ -321,12 +329,18 @@ func newHTTPServer(addr string, handler http.Handler) *http.Server {
 	}
 }
 
-// Validate 在监听暴露到非本机地址前要求显式 token，避免发送 API 被未授权调用。
+// Validate 在监听暴露到非本机地址前要求显式 token 与明文 HTTP opt-in。
 func (s *Server) Validate() error {
-	if s.token != "" || isLoopbackListenAddr(s.addr) {
+	if isLoopbackListenAddr(s.addr) {
 		return nil
 	}
-	return fmt.Errorf("api token is required when api_addr %q is not loopback", s.addr)
+	if s.token == "" {
+		return fmt.Errorf("api token is required when api_addr %q is not loopback", s.addr)
+	}
+	if !s.allowInsecureHTTP {
+		return fmt.Errorf("api_addr %q is not loopback; set api_allow_insecure_http=true to allow plaintext HTTP", s.addr)
+	}
+	return nil
 }
 
 func (s *Server) handleRuntimeStatus(w http.ResponseWriter, r *http.Request) {

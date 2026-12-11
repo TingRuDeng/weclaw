@@ -186,6 +186,35 @@ func TestDoctorFailsNonLoopbackWithoutToken(t *testing.T) {
 	}
 }
 
+func TestDoctorFailsNonLoopbackWithoutInsecureHTTPOptIn(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.APIAddr = "0.0.0.0:18011"
+	cfg.APIToken = "configured-token"
+	results := runDoctorChecks(cfg, testDoctorDeps())
+	r, ok := findResult(results, "api server")
+	if !ok {
+		t.Fatal("missing api server check")
+	}
+	if r.Status != doctorFail || !strings.Contains(r.Detail, "api_allow_insecure_http") {
+		t.Fatalf("status=%v detail=%q, want failure for missing insecure HTTP opt-in", r.Status, r.Detail)
+	}
+}
+
+func TestDoctorPassesNonLoopbackWithTokenAndInsecureHTTPOptIn(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.APIAddr = "0.0.0.0:18011"
+	cfg.APIToken = "configured-token"
+	cfg.APIAllowInsecureHTTP = true
+	results := runDoctorChecks(cfg, testDoctorDeps())
+	r, ok := findResult(results, "api server")
+	if !ok {
+		t.Fatal("missing api server check")
+	}
+	if r.Status != doctorOK {
+		t.Fatalf("status=%v detail=%q, want ok with explicit opt-in", r.Status, r.Detail)
+	}
+}
+
 func TestDoctorWarnsLoopbackWithoutToken(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.APIAddr = "127.0.0.1:18011"

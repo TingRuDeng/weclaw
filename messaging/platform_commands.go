@@ -76,6 +76,11 @@ func (h *Handler) routeSessionPlatformCommand(ctx context.Context, req platformC
 	msg := req.Message
 	switch {
 	case isProgressCommand(req.Trimmed):
+		// 无参数只查看；带参数会修改账号级配置，群聊中无论是否管理员都必须拒绝。
+		if len(strings.Fields(req.Trimmed)) > 1 && !isPrivatePlatformMessage(msg, routeUserID) {
+			replyPlatformCommand(ctx, req, "群聊中只允许查看进度模式；修改账号级进度配置请在私聊中执行。")
+			return true
+		}
 		if len(strings.Fields(req.Trimmed)) > 1 && !h.isAdminMessage(msg) {
 			replyPlatformCommand(ctx, req, "当前账号未授权修改进度模式，请将该身份加入当前机器人或平台的 allowed_users。")
 			return true
@@ -110,7 +115,7 @@ func (h *Handler) routeTaskPlatformCommand(ctx context.Context, req platformComm
 	case req.Trimmed == "/stop":
 		replyPlatformCommand(ctx, req, h.handleStopActiveTask(newTaskCommandRequest(ctx, req, routeUserID)))
 	case req.Trimmed == "/ps":
-		replyPlatformCommand(ctx, req, h.handleListActiveTasks(msg.UserID))
+		replyPlatformCommand(ctx, req, h.handleListActiveTasksForRoute(msg.Platform, msg.AccountID, routeUserID, msg.UserID))
 	case req.Trimmed == "/mode" || strings.HasPrefix(req.Trimmed, "/mode "):
 		return h.handleModePlatformCommand(ctx, req, routeUserID)
 	default:
@@ -166,9 +171,11 @@ func replyPlatformCommand(ctx context.Context, req platformCommandRequest, text 
 
 // newTaskCommandRequest 从平台命令中提取任务控制所需上下文。
 func newTaskCommandRequest(ctx context.Context, req platformCommandRequest, routeUserID string) taskCommandRequest {
+	authorizedIdentity, _ := req.Message.AuthorizedIdentity()
 	return taskCommandRequest{
 		ctx: ctx, platformName: req.Message.Platform, accountID: req.Message.AccountID,
-		actorUserID: req.Message.UserID, routeUserID: routeUserID,
+		authorizedIdentity: authorizedIdentity,
+		actorUserID:        req.Message.UserID, routeUserID: routeUserID,
 		reply: req.Reply, clientID: req.ClientID,
 		messageKey: req.MessageKey,
 	}

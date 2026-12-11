@@ -624,7 +624,7 @@ func validateTerminalOutboxEntry(entry *terminalOutboxEntry) error {
 		return fmt.Errorf("invalid terminal outbox route")
 	}
 	guard := terminalDeliveryGuardFromEntry(entry)
-	if !guard.empty() && !guard.complete() {
+	if !guard.empty() && !guard.complete() && !guard.identityOnly() {
 		return fmt.Errorf("incomplete terminal follower delivery guard")
 	}
 	if entry.ReplaySelectionID != "" || entry.ReplayTurnID != "" {

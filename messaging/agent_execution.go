@@ -13,20 +13,21 @@ import (
 
 // agentMessageRequest 统一承载 Agent 消息，避免默认与指定 Agent 入口长期分叉。
 type agentMessageRequest struct {
-	ctx          context.Context
-	platformName platform.PlatformName
-	accountID    string
-	userID       string
-	routeUserID  string
-	routeIsGroup bool
-	reply        platform.Replier
-	name         string
-	message      string
-	input        agent.MessageInput
-	imageLease   *stagedImageLease
-	clientID     string
-	messageKey   string
-	trace        observability.TraceContext
+	ctx                context.Context
+	platformName       platform.PlatformName
+	accountID          string
+	userID             string
+	routeUserID        string
+	routeIsGroup       bool
+	authorizedIdentity string
+	reply              platform.Replier
+	name               string
+	message            string
+	input              agent.MessageInput
+	imageLease         *stagedImageLease
+	clientID           string
+	messageKey         string
+	trace              observability.TraceContext
 	// imageLeaseRetained 记录当前请求是否已持有一个可转交的副本引用。
 	imageLeaseRetained bool
 }
@@ -136,7 +137,8 @@ func newAgentTaskOptions(runtime agentDispatchRuntime) agentTaskOptions {
 	return agentTaskOptions{
 		ctx: runtime.req.ctx, platformName: runtime.req.platformName, accountID: runtime.req.accountID,
 		userID: runtime.req.userID, routeUserID: runtime.req.routeUserID, routeIsGroup: runtime.req.routeIsGroup,
-		reply: runtime.req.reply, agentName: runtime.req.name, message: runtime.req.message,
+		authorizedIdentity: runtime.req.authorizedIdentity,
+		reply:              runtime.req.reply, agentName: runtime.req.name, message: runtime.req.message,
 		input: runtime.req.input, imageLease: runtime.req.imageLease, imageLeaseRetained: runtime.req.imageLeaseRetained,
 		replyPrefix: runtime.prefix, agent: runtime.agent, progressCfg: runtime.progressCfg, trace: runtime.req.trace,
 	}
@@ -155,6 +157,8 @@ func (h *Handler) runSynchronousAgentMessage(runtime synchronousAgentRuntime) {
 	admission := h.beginOrQueueActiveTask(agentCtx, key, activeTaskMeta{
 		owner: runtime.req.userID, routeUserID: runtime.req.routeUserID,
 		agentName: runtime.req.name, message: runtime.req.message, trace: runtime.req.trace,
+		writerPlatform: runtime.req.platformName, writerAccountID: runtime.req.accountID,
+		authorizedIdentity: runtime.req.authorizedIdentity,
 	}, h.pendingSynchronousAgentTask(runtime))
 	if admission.status != activeTaskStarted {
 		if admission.status != activeTaskQueued {
