@@ -11,11 +11,12 @@ import (
 )
 
 type fakeMessageSender struct {
-	texts      []string
-	images     []string
-	files      []string
-	cards      []string
-	patchCards []string
+	texts          []string
+	images         []string
+	files          []string
+	cards          []string
+	patchCards     []string
+	sendCardErrors []error
 }
 
 type fakeIdempotentMessageSender struct {
@@ -86,6 +87,11 @@ func (f *fakeMessageSender) SendFile(ctx context.Context, openID string, localPa
 // SendCard 记录测试发送的卡片 ID。
 func (f *fakeMessageSender) SendCard(ctx context.Context, openID string, cardID string) error {
 	f.cards = append(f.cards, openID+":"+cardID)
+	if len(f.sendCardErrors) > 0 {
+		err := f.sendCardErrors[0]
+		f.sendCardErrors = f.sendCardErrors[1:]
+		return err
+	}
 	return nil
 }
 
@@ -392,6 +398,107 @@ func TestReplierAskChoicesRollsBackPanelItemWhenUpdateFails(t *testing.T) {
 	content := approvalPanelContentForTest(body)
 	if !strings.Contains(content, "待处理审批：2 个") || strings.Contains(content, "pwd") {
 		t.Fatalf("panel content=%q, want rollback of failed second approval", content)
+	}
+}
+
+func TestReplierApprovalPanelCreateFailureDoesNotBindGhostCard(t *testing.T) {
+	sender := &fakeMessageSender{}
+	cardKit := &fakeCardKitClient{
+		cardIDs: []string{"card-task-1", "card-fallback-1"},
+	}
+	registry := newTaskCardRegistry()
+	reply := newReplierWithTaskCards(sender, "ou_user", cardKit, registry)
+	if _, err := reply.OpenStream(context.Background(), platform.StreamOptions{Title: "Codex", InitialContent: "thinking"}); err != nil {
+		t.Fatalf("OpenStream error: %v", err)
+	}
+	cardKit.createErrors = []error{errors.New("create card failed")}
+
+	if err := reply.AskChoices(context.Background(), approvalPromptForTest("date"), approvalChoiceForTest("approval-1")); err != nil {
+		t.Fatalf("AskChoices error: %v", err)
+	}
+
+	registry.mu.Lock()
+	state := registry.cards["card-task-1"]
+	panelID := state.approvalPanelID
+	rows := len(state.approvalPanelRows)
+	registry.mu.Unlock()
+	if panelID != "" {
+		t.Fatalf("approval panel id=%q, want no bound ghost card", panelID)
+	}
+	if rows != 0 {
+		t.Fatalf("approval panel rows=%d, want failed row removed", rows)
+	}
+	if len(sender.cards) != 2 || sender.cards[1] != "ou_user:card-fallback-1" {
+		t.Fatalf("sent cards=%#v, want independent fallback approval card", sender.cards)
+	}
+}
+
+func TestReplierApprovalPanelSendFailureDoesNotBindCard(t *testing.T) {
+	sender := &fakeMessageSender{}
+	cardKit := &fakeCardKitClient{cardIDs: []string{"card-task-1", "card-panel-1"}}
+	registry := newTaskCardRegistry()
+	reply := newReplierWithTaskCards(sender, "ou_user", cardKit, registry)
+	if _, err := reply.OpenStream(context.Background(), platform.StreamOptions{Title: "Codex", InitialContent: "thinking"}); err != nil {
+		t.Fatalf("OpenStream error: %v", err)
+	}
+	sender.sendCardErrors = []error{errors.New("send result unknown")}
+
+	err := reply.AskChoices(context.Background(), approvalPromptForTest("date"), approvalChoiceForTest("approval-1"))
+	if err == nil {
+		t.Fatal("AskChoices must surface unknown send result")
+	}
+
+	registry.mu.Lock()
+	state := registry.cards["card-task-1"]
+	panelID := state.approvalPanelID
+	rows := len(state.approvalPanelRows)
+	registry.mu.Unlock()
+	if panelID != "" {
+		t.Fatalf("approval panel id=%q, want no bind after unknown send result", panelID)
+	}
+	if rows != 0 {
+		t.Fatalf("approval panel rows=%d, want failed row removed", rows)
+	}
+	if len(cardKit.createdCards) != 2 {
+		t.Fatalf("created cards=%d, want task card and one panel create without retry", len(cardKit.createdCards))
+	}
+}
+
+type approvalPanelBindFailSender struct {
+	fakeMessageSender
+	registry   *taskCardRegistry
+	taskCardID string
+	armed      bool
+}
+
+func (s *approvalPanelBindFailSender) SendCard(ctx context.Context, openID string, cardID string) error {
+	if err := s.fakeMessageSender.SendCard(ctx, openID, cardID); err != nil {
+		return err
+	}
+	if s.armed {
+		s.registry.mu.Lock()
+		delete(s.registry.cards, s.taskCardID)
+		s.registry.mu.Unlock()
+	}
+	return nil
+}
+
+func TestReplierApprovalPanelBindFailureDoesNotSendFallbackCard(t *testing.T) {
+	registry := newTaskCardRegistry()
+	sender := &approvalPanelBindFailSender{registry: registry, taskCardID: "card-task-1"}
+	cardKit := &fakeCardKitClient{cardIDs: []string{"card-task-1", "card-panel-1", "card-fallback-1"}}
+	reply := newReplierWithTaskCards(sender, "ou_user", cardKit, registry)
+	if _, err := reply.OpenStream(context.Background(), platform.StreamOptions{Title: "Codex", InitialContent: "thinking"}); err != nil {
+		t.Fatalf("OpenStream error: %v", err)
+	}
+	sender.armed = true
+
+	err := reply.AskChoices(context.Background(), approvalPromptForTest("date"), approvalChoiceForTest("approval-1"))
+	if err == nil {
+		t.Fatal("bind failure must surface an error")
+	}
+	if len(sender.cards) != 2 {
+		t.Fatalf("sent cards=%#v, want task card and panel without fallback", sender.cards)
 	}
 }
 

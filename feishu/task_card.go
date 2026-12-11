@@ -26,6 +26,7 @@ type taskCardState struct {
 	waitingApprovals   map[string]bool
 	resolvedApprovals  map[string]bool
 	approvalSuccessor  string
+	approvalFrozen     bool
 	sequence           int
 	approvalPanelID    string
 	approvalPanelSeq   int

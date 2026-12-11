@@ -736,6 +736,114 @@ func TestReplaceBinaryUsesAtomicTargetDirectoryStage(t *testing.T) {
 	}
 }
 
+func TestReplaceBinaryDoesNotEscalateNonPermissionError(t *testing.T) {
+	wantErr := errors.New("source file missing")
+	stageCalls := 0
+	mktempCalls := 0
+	originalStage := replaceBinaryStage
+	originalMktemp := sudoMktemp
+	t.Cleanup(func() {
+		replaceBinaryStage = originalStage
+		sudoMktemp = originalMktemp
+	})
+	replaceBinaryStage = func(string, string) error {
+		stageCalls++
+		return wantErr
+	}
+	sudoMktemp = func(string) (string, error) {
+		mktempCalls++
+		return "", nil
+	}
+
+	err := replaceBinary("src", "dst")
+
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("replaceBinary error=%v, want original failure", err)
+	}
+	if stageCalls != 1 || mktempCalls != 0 {
+		t.Fatalf("stageCalls=%d mktempCalls=%d, want no sudo escalation", stageCalls, mktempCalls)
+	}
+}
+
+func TestReplaceBinaryEscalatesPermissionErrorWithSudoMktemp(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "weclaw")
+	stage := filepath.Join(dir, ".weclaw-update-test")
+	originalStage := replaceBinaryStage
+	originalMktemp := sudoMktemp
+	originalRun := sudoRun
+	t.Cleanup(func() {
+		replaceBinaryStage = originalStage
+		sudoMktemp = originalMktemp
+		sudoRun = originalRun
+	})
+	replaceBinaryStage = func(string, string) error {
+		return &os.PathError{Op: "rename", Path: dst, Err: os.ErrPermission}
+	}
+	var template string
+	sudoMktemp = func(got string) (string, error) {
+		template = got
+		return stage, nil
+	}
+	var calls [][]string
+	sudoRun = func(args ...string) error {
+		calls = append(calls, args)
+		return nil
+	}
+
+	err := replaceBinary("downloaded", dst)
+
+	if err != nil {
+		t.Fatalf("replaceBinary error=%v", err)
+	}
+	if filepath.Dir(template) != dir || !strings.Contains(filepath.Base(template), ".weclaw-update-") {
+		t.Fatalf("mktemp template=%q, want unpredictable stage in target directory", template)
+	}
+	want := [][]string{
+		{"cp", "--", "downloaded", stage},
+		{"chmod", "--", "755", stage},
+		{"mv", "--", stage, dst},
+	}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("sudo calls=%v, want %v without cleanup after mv", calls, want)
+	}
+}
+
+func TestSudoStageCleansUpOnceWhenCopyFails(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "weclaw")
+	stage := filepath.Join(dir, ".weclaw-update-test")
+	originalMktemp := sudoMktemp
+	originalRun := sudoRun
+	t.Cleanup(func() {
+		sudoMktemp = originalMktemp
+		sudoRun = originalRun
+	})
+	sudoMktemp = func(string) (string, error) { return stage, nil }
+	copyErr := errors.New("cp failed")
+	var calls [][]string
+	sudoRun = func(args ...string) error {
+		calls = append(calls, args)
+		if args[0] == "cp" {
+			return copyErr
+		}
+		return nil
+	}
+
+	err := sudoStageAndReplaceBinary("downloaded", dst)
+
+	if !errors.Is(err, copyErr) {
+		t.Fatalf("sudoStageAndReplaceBinary error=%v, want copy failure", err)
+	}
+	want := [][]string{
+		{"cp", "--", "downloaded", stage},
+		{"rm", "-f", "--", stage},
+	}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("sudo calls=%v, want one cleanup with -- separator: %v", calls, want)
+	}
+}
+
 func TestInstallBinaryWithRollbackRestoresPreviousBinary(t *testing.T) {
 	sourceDir := t.TempDir()
 	targetDir := t.TempDir()
@@ -845,5 +953,36 @@ func TestResolveSymlinkResolvesRelativeTarget(t *testing.T) {
 	}
 	if got != target {
 		t.Fatalf("resolveSymlink=%q, want %q", got, target)
+	}
+}
+
+func TestSudoStageRejectsUnsafeMktempPaths(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "weclaw")
+	originalMktemp := sudoMktemp
+	originalRun := sudoRun
+	t.Cleanup(func() {
+		sudoMktemp = originalMktemp
+		sudoRun = originalRun
+	})
+	cases := []string{
+		filepath.Join(dir, "other-stage"),
+		filepath.Join(dir, "..", "escaped"),
+		dst,
+		filepath.Join(dir, "sub", ".weclaw-update-stage"),
+	}
+	for _, stage := range cases {
+		stage := stage
+		t.Run(filepath.Base(stage), func(t *testing.T) {
+			sudoMktemp = func(string) (string, error) { return stage, nil }
+			runCalls := 0
+			sudoRun = func(...string) error { runCalls++; return nil }
+			if err := sudoStageAndReplaceBinary("downloaded", dst); err == nil {
+				t.Fatalf("unsafe mktemp path %q was accepted", stage)
+			}
+			if runCalls != 0 {
+				t.Fatalf("unsafe mktemp path executed %d sudo commands", runCalls)
+			}
+		})
 	}
 }

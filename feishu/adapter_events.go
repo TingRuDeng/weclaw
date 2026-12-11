@@ -98,17 +98,27 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, event *larkim.P2Messag
 		return nil
 	}
 	scope := ExtractFeishuSessionScope(event)
-	handled, err := a.handleMirrorDedup(ctx, event, scope, msg, dispatch, reservation, cleanup)
+	handled, mirrorMatch, err := a.handleMirrorDedup(event, scope, msg, reservation, cleanup)
 	if handled {
 		cleanupOwned = false
 		return err
 	}
-	cleanupTransferred, err := a.dispatchReservedIncomingMessage(context.WithoutCancel(ctx), msg, dispatch, reservation, cleanup)
+	mirrorAdmitted := false
+	cleanupTransferred, err := a.dispatchReservedIncomingMessage(context.WithoutCancel(ctx), msg, dispatch, reservation, cleanup, func() {
+		if mirrorMatch != nil {
+			// 持久去重准入成功即取得镜像结果，话题 handler 仍可继续阻塞执行。
+			mirrorMatch.confirm()
+			mirrorAdmitted = true
+		}
+	})
 	if cleanupTransferred {
 		cleanupOwned = false
 	}
 	if err != nil {
 		reservation.release()
+	}
+	if mirrorMatch != nil && !mirrorAdmitted {
+		mirrorMatch.release()
 	}
 	return err
 }
@@ -178,15 +188,13 @@ func isPermanentResourceDownloadError(err error) bool {
 }
 
 // handleMirrorDedup 在 adapter 层消化飞书话题“同时发送到群”的群聊镜像。
-func (a *Adapter) handleMirrorDedup(ctx context.Context, event *larkim.P2MessageReceiveV1, scope FeishuSessionScope, msg platform.IncomingMessage, dispatch platform.DispatchFunc, reservation feishuDedupReservation, cleanup func()) (bool, error) {
+// thread 路径返回待确认的判定权，由调用方在业务准入后提交或释放。
+func (a *Adapter) handleMirrorDedup(event *larkim.P2MessageReceiveV1, scope FeishuSessionScope, msg platform.IncomingMessage, reservation feishuDedupReservation, cleanup func()) (bool, *threadMirrorMatch, error) {
 	if a.deduper == nil {
-		return false, nil
+		return false, nil, nil
 	}
 	if hasThreadFields(scope) {
-		if err := a.deduper.recordThreadMirrorFingerprint(event, scope, msg.Text); err != nil {
-			return true, err
-		}
-		return false, nil
+		return false, a.deduper.beginThreadMirrorMatch(event, scope, msg.Text), nil
 	}
 	consume := func() error {
 		err := completeFeishuDedupReservation(reservation)
@@ -195,30 +203,26 @@ func (a *Adapter) handleMirrorDedup(ctx context.Context, event *larkim.P2Message
 		}
 		return err
 	}
-	return a.deduper.deferPossibleGroupMirror(event, scope, msg.Text, func() {
-		transferred, err := a.dispatchReservedIncomingMessage(context.WithoutCancel(ctx), msg, dispatch, reservation, cleanup)
-		if !transferred {
-			cleanup()
-		}
-		if err != nil {
-			reservation.release()
-			log.Printf("[feishu] failed to dispatch pending group message: %v", err)
-		}
-	}, consume, cleanup)
+	handled, err := a.deduper.deferPossibleGroupMirror(event, scope, msg.Text, consume, cleanup)
+	return handled, nil, err
 }
 
 // dispatchIncomingMessage 统一记录飞书消息解析结果并分发到业务层。
 func (a *Adapter) dispatchIncomingMessage(ctx context.Context, msg platform.IncomingMessage, dispatch platform.DispatchFunc) {
-	_, _ = a.dispatchReservedIncomingMessage(ctx, msg, dispatch, feishuDedupReservation{}, func() {})
+	_, _ = a.dispatchReservedIncomingMessage(ctx, msg, dispatch, feishuDedupReservation{}, func() {}, nil)
 }
 
 // dispatchReservedIncomingMessage 在真正轮到本消息进入业务层时才提交去重记录。
+// onAdmitted 在持久去重准入成功后、业务 dispatch 开始前同步调用。
 // 返回 cleanup 是否已交给正在执行（或已经执行完）的业务调用。
-func (a *Adapter) dispatchReservedIncomingMessage(ctx context.Context, msg platform.IncomingMessage, dispatch platform.DispatchFunc, reservation feishuDedupReservation, cleanup func()) (bool, error) {
+func (a *Adapter) dispatchReservedIncomingMessage(ctx context.Context, msg platform.IncomingMessage, dispatch platform.DispatchFunc, reservation feishuDedupReservation, cleanup func(), onAdmitted func()) (bool, error) {
 	ticket := a.dispatches.reserve(feishuDispatchKey(msg), feishuDispatchOperationLabel(msg))
 	var admissionErr error
 	admit := func() bool {
 		admissionErr = completeFeishuDedupReservation(reservation)
+		if admissionErr == nil && onAdmitted != nil {
+			onAdmitted()
+		}
 		return admissionErr == nil
 	}
 	dispatchMessage := func() {

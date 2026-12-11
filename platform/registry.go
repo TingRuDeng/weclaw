@@ -40,6 +40,29 @@ type IdentityObserver func(IncomingMessage)
 // DenyNoticeProvider 按入站消息生成未授权提示，空返回值使用默认提示。
 type DenyNoticeProvider func(IncomingMessage) string
 
+type acceptanceContextKey struct{}
+
+// AcceptanceNotifier 在消息跨过 Registry 准入边界后通知平台 adapter。
+// 它在允许消息进入 dispatch 前或拒绝消息完成终结通知后调用，调用方必须保证幂等。
+type AcceptanceNotifier func()
+
+// WithAcceptanceNotifier 把业务接管回执挂到 ctx；Registry 对同一条消息恰好调用一次。
+func WithAcceptanceNotifier(ctx context.Context, notify AcceptanceNotifier) context.Context {
+	if ctx == nil || notify == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, acceptanceContextKey{}, notify)
+}
+
+func notifyAcceptance(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if notify, ok := ctx.Value(acceptanceContextKey{}).(AcceptanceNotifier); ok && notify != nil {
+		notify()
+	}
+}
+
 type RegistryOption func(*Registry)
 
 // WithIdentityObserver 注册入站身份观察器，便于拒绝未授权消息前记录飞书身份。
@@ -297,11 +320,13 @@ func guardedDispatch(entry RegistryEntry, dispatch DispatchFunc, limiter *denyNo
 			log.Printf("[platform] denied %s user %q aliases=%q on account %q",
 				entry.Platform.Name(), msg.UserID, msg.UserAliases, entry.Platform.AccountID())
 			sendDenyNotice(ctx, entry, msg, reply, limiter, denyProvider)
+			notifyAcceptance(ctx)
 			return
 		}
 		msg.accessGrant = &incomingAccessGrant{
 			platform: entry.Platform.Name(), account: entry.Platform.AccountID(), identity: identity,
 		}
+		notifyAcceptance(ctx)
 		dispatch(ctx, msg, reply)
 	}
 }

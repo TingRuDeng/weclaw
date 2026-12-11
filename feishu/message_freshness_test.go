@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -137,6 +139,127 @@ func TestStaleMessageLogContainsTimingWithoutContent(t *testing.T) {
 	if strings.Contains(output, "敏感正文") {
 		t.Fatalf("日志不应包含消息正文：%q", output)
 	}
+}
+
+// TestAdapterRunKeepsAcceptanceWatermarkAcrossReconnect 验证重连不会重置接收水位。
+func TestAdapterRunKeepsAcceptanceWatermarkAcrossReconnect(t *testing.T) {
+	startedAt := time.Date(2026, 7, 13, 20, 47, 52, 0, time.Local)
+	clock := newControlledFreshnessClock(startedAt)
+	first := &failingWSRunner{err: errors.New("temporary connection failure"), started: make(chan struct{})}
+	second := &blockingWSRunner{started: make(chan struct{}), closed: make(chan struct{})}
+	reconnectEntered := make(chan struct{})
+	var attempts int
+	adapter := NewAdapter(Credentials{AppID: "cli_a", AppSecret: "secret"})
+	adapter.now = clock.Now
+	adapter.validate = func(context.Context, Credentials) error { return nil }
+	adapter.reconnectWait = func(context.Context, time.Duration) error {
+		// 先推进时钟，旧实现会在重连后建立新水位并拒收窗口内消息。
+		clock.Set(startedAt.Add(40 * time.Second))
+		close(reconnectEntered)
+		return nil
+	}
+	adapter.wsFactory = func(*dispatcher.EventDispatcher) wsRunner {
+		attempts++
+		if attempts == 1 {
+			return first
+		}
+		return second
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- adapter.Run(ctx, func(context.Context, platform.IncomingMessage, platform.Replier) {})
+	}()
+	<-first.started
+	<-reconnectEntered
+	select {
+	case <-second.started:
+	case <-time.After(time.Second):
+		t.Fatal("Run did not reconnect")
+	}
+
+	var dispatched atomic.Int64
+	dispatch := func(context.Context, platform.IncomingMessage, platform.Replier) { dispatched.Add(1) }
+
+	// 重连窗口内产生的消息在重连完成后仍处于同一运行周期，必须正常分发。
+	if err := adapter.handleMessageEvent(ctx, newFreshnessDMEvent("om_reconnect_window", startedAt.Add(10*time.Second), "/cx ls"), dispatch); err != nil {
+		t.Fatalf("dispatch reconnect-window message: %v", err)
+	}
+	if got := dispatched.Load(); got != 1 {
+		t.Fatalf("dispatches=%d, want reconnect-window message accepted", got)
+	}
+
+	// 冷启动前消息仍按运行水位拒收。
+	if err := adapter.handleMessageEvent(ctx, newFreshnessDMEvent("om_before_run", startedAt.Add(-time.Second), "/cx ls"), dispatch); err != nil {
+		t.Fatalf("reject message created before run: %v", err)
+	}
+	if got := dispatched.Load(); got != 1 {
+		t.Fatalf("dispatches=%d, want message created before run rejected", got)
+	}
+
+	// 超过最大年龄的消息仍拒收。
+	clock.Set(startedAt.Add(5 * time.Minute))
+	if err := adapter.handleMessageEvent(ctx, newFreshnessDMEvent("om_too_old_after_reconnect", startedAt.Add(45*time.Second), "/cx ls"), dispatch); err != nil {
+		t.Fatalf("reject over-age message: %v", err)
+	}
+	if got := dispatched.Load(); got != 1 {
+		t.Fatalf("dispatches=%d, want over-age message rejected", got)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run error=%v, want nil after cancellation", err)
+	}
+}
+
+// TestMessageFreshnessSnapshotSurvivesConcurrentConfiguration 验证配置写入与时效判断并发时共享同一份快照。
+func TestMessageFreshnessSnapshotSurvivesConcurrentConfiguration(t *testing.T) {
+	startedAt := time.Date(2026, 7, 13, 20, 47, 52, 0, time.Local)
+	clock := newControlledFreshnessClock(startedAt)
+	adapter := NewAdapter(Credentials{AppID: "cli_a", AppSecret: "secret"})
+	adapter.now = clock.Now
+	adapter.beginMessageAcceptance()
+	event := newFreshnessDMEvent("om_concurrent", startedAt.Add(time.Second), "/cx ls")
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				adapter.SetMaxMessageAge(DefaultMessageMaxAge)
+				adapter.beginMessageAcceptance()
+				_ = adapter.shouldIgnoreStaleMessage(event)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if adapter.shouldIgnoreStaleMessage(event) {
+		t.Fatal("fresh message should not be rejected after concurrent configuration")
+	}
+}
+
+type controlledFreshnessClock struct {
+	mu      sync.Mutex
+	current time.Time
+}
+
+func newControlledFreshnessClock(current time.Time) *controlledFreshnessClock {
+	return &controlledFreshnessClock{current: current}
+}
+
+func (c *controlledFreshnessClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.current
+}
+
+func (c *controlledFreshnessClock) Set(current time.Time) {
+	c.mu.Lock()
+	c.current = current
+	c.mu.Unlock()
 }
 
 // startFreshnessTestAdapter 创建使用固定时钟的运行中飞书适配器。

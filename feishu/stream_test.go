@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,25 +19,51 @@ func TestIgnoreCardKitUpdateErrorDoesNotSwallowStaleSequence(t *testing.T) {
 	}
 }
 
+type cardKitWrite struct {
+	cardID   string
+	kind     string
+	sequence int
+}
+
 type fakeCardKitClient struct {
-	cardID           string
-	cardIDs          []string
-	createdCards     []string
-	streamingSeqs    []int
-	streamSeqs       []int
-	streamTexts      []string
-	streamCardIDs    []string
-	streamElementIDs []string
-	updateSeqs       []int
-	updateCards      []string
-	updateCardIDs    []string
-	destroyed        []string
-	streamErrors     []error
-	streamingErrors  []error
-	updateErrors     []error
-	updateCardCh     chan string
-	streamStarted    chan struct{}
-	streamBlock      <-chan struct{}
+	cardID              string
+	cardIDs             []string
+	createErrors        []error
+	createdCards        []string
+	streamingSeqs       []int
+	streamSeqs          []int
+	streamTexts         []string
+	streamCardIDs       []string
+	streamElementIDs    []string
+	updateSeqs          []int
+	updateCards         []string
+	updateCardIDs       []string
+	destroyed           []string
+	streamErrors        []error
+	streamingErrors     []error
+	updateErrors        []error
+	updateCardCh        chan string
+	streamStarted       chan struct{}
+	streamBlock         <-chan struct{}
+	writes              []cardKitWrite
+	rejectStaleSequence bool
+	lastCardSequence    map[string]int
+}
+
+// recordWrite 模拟 CardKit 的 300317 冲突检测：同卡序号必须严格递增。
+func (f *fakeCardKitClient) recordWrite(cardID string, kind string, sequence int) error {
+	f.writes = append(f.writes, cardKitWrite{cardID: cardID, kind: kind, sequence: sequence})
+	if !f.rejectStaleSequence {
+		return nil
+	}
+	if f.lastCardSequence == nil {
+		f.lastCardSequence = make(map[string]int)
+	}
+	if last, ok := f.lastCardSequence[cardID]; ok && sequence <= last {
+		return formatFeishuAPIError("app", 300317, "sequence is stale")
+	}
+	f.lastCardSequence[cardID] = sequence
+	return nil
 }
 
 type fakeIdempotentCardKitClient struct {
@@ -73,6 +100,13 @@ func (f *fakeIdempotentCardKitClient) UpdateCardIdempotent(ctx context.Context, 
 // CreateCard 记录创建卡片 JSON 并返回固定 card_id。
 func (f *fakeCardKitClient) CreateCard(ctx context.Context, cardJSON string) (string, error) {
 	f.createdCards = append(f.createdCards, cardJSON)
+	if len(f.createErrors) > 0 {
+		err := f.createErrors[0]
+		f.createErrors = f.createErrors[1:]
+		if err != nil {
+			return "", err
+		}
+	}
 	if len(f.cardIDs) > 0 {
 		cardID := f.cardIDs[0]
 		f.cardIDs = f.cardIDs[1:]
@@ -87,6 +121,9 @@ func (f *fakeCardKitClient) CreateCard(ctx context.Context, cardJSON string) (st
 // SetStreaming 记录 streaming_mode 更新顺序号。
 func (f *fakeCardKitClient) SetStreaming(ctx context.Context, cardID string, enabled bool, sequence int) error {
 	f.streamingSeqs = append(f.streamingSeqs, sequence)
+	if err := f.recordWrite(cardID, "streaming", sequence); err != nil {
+		return err
+	}
 	if len(f.streamingErrors) > 0 {
 		err := f.streamingErrors[0]
 		f.streamingErrors = f.streamingErrors[1:]
@@ -105,6 +142,9 @@ func (f *fakeCardKitClient) StreamContent(ctx context.Context, cardID string, el
 	f.streamTexts = append(f.streamTexts, content)
 	f.streamCardIDs = append(f.streamCardIDs, cardID)
 	f.streamElementIDs = append(f.streamElementIDs, elementID)
+	if err := f.recordWrite(cardID, "content", sequence); err != nil {
+		return err
+	}
 	if f.streamStarted != nil {
 		select {
 		case f.streamStarted <- struct{}{}:
@@ -294,6 +334,9 @@ func (f *fakeCardKitClient) UpdateCard(ctx context.Context, cardID string, cardJ
 	f.updateCardIDs = append(f.updateCardIDs, cardID)
 	f.updateSeqs = append(f.updateSeqs, sequence)
 	f.updateCards = append(f.updateCards, cardJSON)
+	if err := f.recordWrite(cardID, "update", sequence); err != nil {
+		return err
+	}
 	if f.updateCardCh != nil {
 		f.updateCardCh <- cardJSON
 	}
@@ -1561,5 +1604,376 @@ func TestFeishuStreamPresentationGenerationCancelsStaleFlush(t *testing.T) {
 	stream.flushPresentationForGeneration(1)
 	if len(kit.streamTexts) != 1 || kit.streamTexts[0] != "fresh" {
 		t.Fatalf("streamTexts=%#v, want [fresh] only", kit.streamTexts)
+	}
+}
+
+// TestFeishuPrepareSupersedeAtHandoffUsesLatestSequenceAndReplays 复现旧流在引用导出后
+// 继续推进的情形：交接点必须基于最新进度/审批分配序号，且重放不得撞号。
+func TestFeishuPrepareSupersedeAtHandoffUsesLatestSequenceAndReplays(t *testing.T) {
+	cardKit := &fakeIdempotentCardKitClient{fakeCardKitClient: fakeCardKitClient{
+		cardID: "card-task", rejectStaleSequence: true,
+	}}
+	registry := newTaskCardRegistry()
+	reply := newReplierWithTaskCards(&fakeMessageSender{}, "ou_user", cardKit, registry)
+	streamValue, err := reply.OpenStream(context.Background(), platform.StreamOptions{
+		Title: "Codex", InitialContent: "初始",
+		InitialPresentation: &platform.StreamPresentation{Summary: "开始", Details: "初始"},
+	})
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	stream := streamValue.(*feishuStream)
+	stream.throttle = 0
+
+	reference, err := stream.DurableReference()
+	if err != nil {
+		t.Fatalf("DurableReference: %v", err)
+	}
+	var referencePayload feishuStreamReferencePayload
+	if err := json.Unmarshal(reference.Payload, &referencePayload); err != nil || referencePayload.Sequence != 1 {
+		t.Fatalf("reference payload=%#v err=%v, want early sequence 1", referencePayload, err)
+	}
+
+	// 用 channel barrier 让旧流在导出引用之后、交接冻结之前完成一次真实进度刷新。
+	streamStarted := make(chan struct{}, 1)
+	releaseStream := make(chan struct{})
+	cardKit.streamStarted = streamStarted
+	cardKit.streamBlock = releaseStream
+	updateDone := make(chan error, 1)
+	go func() {
+		updateDone <- stream.Update(context.Background(), "交接前最新进度")
+	}()
+	<-streamStarted
+	registry.addApproval("card-task", parsedCardAction{
+		Choice: "accept", Approval: "req-1", Label: "允许本次", Summary: "命令：date",
+	})
+	close(releaseStream)
+	if err := <-updateDone; err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	latest, latestSequence, ok := registry.snapshotWithSequence("card-task")
+	if !ok || latestSequence != 3 {
+		t.Fatalf("latest registry snapshot=%#v seq=%d ok=%v, want approval sequence 3", latest, latestSequence, ok)
+	}
+
+	checkpoint, err := stream.PrepareSupersedeAtHandoff("已在下方新卡继续展示。", "reanchor-handoff-1")
+	if err != nil {
+		t.Fatalf("PrepareSupersedeAtHandoff: %v", err)
+	}
+	var op feishuStreamTerminalOp
+	if err := json.Unmarshal(checkpoint.Payload, &op); err != nil {
+		t.Fatalf("decode checkpoint: %v", err)
+	}
+	if op.DisableSeq != latestSequence+1 || op.UpdateSeq != latestSequence+2 {
+		t.Fatalf("disable=%d update=%d, want %d/%d based on latest sequence %d (reference was %d)",
+			op.DisableSeq, op.UpdateSeq, latestSequence+1, latestSequence+2, latestSequence, referencePayload.Sequence)
+	}
+	if op.UpdateOperation == "" || op.DisableOperation == "" || op.DisableOperation == op.UpdateOperation {
+		t.Fatalf("operation ids=%q/%q", op.DisableOperation, op.UpdateOperation)
+	}
+	if op.TaskCard == nil || !strings.Contains(op.TaskCard.Content, "交接前最新进度") ||
+		!strings.Contains(strings.Join(op.TaskCard.Approvals, "\n"), "命令：date") {
+		t.Fatalf("task card=%#v, want latest progress and approval正文", op.TaskCard)
+	}
+	if _, err := stream.DurableReference(); err == nil {
+		t.Fatal("handoff must freeze the old stream")
+	}
+
+	repeated, err := stream.PrepareSupersedeAtHandoff("已在下方新卡继续展示。", "reanchor-handoff-1")
+	if err != nil {
+		t.Fatalf("repeated handoff: %v", err)
+	}
+	if repeated.Kind != checkpoint.Kind || string(repeated.Payload) != string(checkpoint.Payload) {
+		t.Fatalf("repeated handoff changed checkpoint: %#v -> %#v", checkpoint, repeated)
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := stream.DeliverPreparedSupersede(context.Background(), checkpoint); err != nil {
+			t.Fatalf("DeliverPreparedSupersede attempt %d: %v", attempt, err)
+		}
+	}
+	if len(cardKit.streamOperations) != 2 || cardKit.streamOperations[0] != cardKit.streamOperations[1] {
+		t.Fatalf("stream operation ids=%#v, want one idempotent operation replayed twice", cardKit.streamOperations)
+	}
+	if len(cardKit.updateOperations) != 2 || cardKit.updateOperations[0] != cardKit.updateOperations[1] {
+		t.Fatalf("update operation ids=%#v, want one idempotent operation replayed twice", cardKit.updateOperations)
+	}
+	seen := make(map[int]bool)
+	last := 0
+	for _, write := range cardKit.writes {
+		if write.cardID != "card-task" {
+			continue
+		}
+		if write.sequence <= last {
+			t.Fatalf("card writes=%#v, sequences must strictly increase", cardKit.writes)
+		}
+		if seen[write.sequence] {
+			t.Fatalf("card writes=%#v, duplicate sequence %d would trigger 300317", cardKit.writes, write.sequence)
+		}
+		seen[write.sequence] = true
+		last = write.sequence
+	}
+	if last != op.UpdateSeq {
+		t.Fatalf("last write sequence=%d, want final supersede update %d", last, op.UpdateSeq)
+	}
+}
+
+// TestFeishuAbortHandoffFreezeRestoresProgressUpdates 确认持久化失败回滚后旧流仍可更新。
+func TestFeishuAbortHandoffFreezeRestoresProgressUpdates(t *testing.T) {
+	cardKit := &fakeCardKitClient{}
+	stream := &feishuStream{
+		cardKit: cardKit, cardID: "card-1", title: "Codex", sequence: 1,
+		throttle: 0, now: time.Now,
+	}
+	if err := stream.Update(context.Background(), "进展 A"); err != nil {
+		t.Fatalf("Update A: %v", err)
+	}
+	if _, err := stream.PrepareSupersedeAtHandoff("已转移", "handoff-abort-1"); err != nil {
+		t.Fatalf("PrepareSupersedeAtHandoff: %v", err)
+	}
+	if err := stream.Update(context.Background(), "冻结中的迟到更新"); err != nil {
+		t.Fatalf("frozen Update must be a no-op, got %v", err)
+	}
+	if len(cardKit.streamSeqs) != 1 {
+		t.Fatalf("stream seqs=%#v, frozen stream must not write", cardKit.streamSeqs)
+	}
+	stream.AbortHandoffFreeze()
+	if err := stream.Update(context.Background(), "恢复后的更新"); err != nil {
+		t.Fatalf("Update after abort: %v", err)
+	}
+	if len(cardKit.streamTexts) != 2 || cardKit.streamTexts[1] != "恢复后的更新" {
+		t.Fatalf("stream texts=%#v, want resumed progress update", cardKit.streamTexts)
+	}
+	if _, err := stream.DurableReference(); err != nil {
+		t.Fatalf("aborted handoff must leave stream exportable: %v", err)
+	}
+}
+
+// TestFeishuPrepareDetachAtHandoffSharesCheckpointSequenceAllocation 核对 detach 与 supersede
+// 共用同一套交接冻结与序号分配逻辑。
+func TestFeishuPrepareDetachAtHandoffSharesCheckpointSequenceAllocation(t *testing.T) {
+	cardKit := &fakeIdempotentCardKitClient{fakeCardKitClient: fakeCardKitClient{rejectStaleSequence: true}}
+	stream := &feishuStream{
+		cardKit: cardKit, cardID: "card-1", title: "Codex", sequence: 4,
+		lastSummary: "摘要", lastContent: "详情", throttle: 0, now: time.Now,
+	}
+	checkpoint, err := stream.PrepareDetachAtHandoff("已解除当前窗口的会话绑定。", "detach-handoff-1")
+	if err != nil {
+		t.Fatalf("PrepareDetachAtHandoff: %v", err)
+	}
+	var op feishuStreamTerminalOp
+	if err := json.Unmarshal(checkpoint.Payload, &op); err != nil {
+		t.Fatalf("decode checkpoint: %v", err)
+	}
+	if op.CardID != "card-1" || op.Status != cardStatusDetached || op.DisableSeq != 5 || op.UpdateSeq != 6 {
+		t.Fatalf("operation=%#v, want detached checkpoint at sequence 5/6", op)
+	}
+	if op.TaskCard == nil || op.TaskCard.Status != cardStatusDetached {
+		t.Fatalf("task card=%#v, want detached status", op.TaskCard)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := stream.DeliverPreparedSupersede(context.Background(), checkpoint); err != nil {
+			t.Fatalf("DeliverPreparedSupersede attempt %d: %v", attempt, err)
+		}
+	}
+	if len(cardKit.streamingSeqs) != 1 || cardKit.streamingSeqs[0] != 5 ||
+		len(cardKit.updateSeqs) != 1 || cardKit.updateSeqs[0] != 6 {
+		t.Fatalf("streaming=%#v updates=%#v, want one idempotent replay of 5/6", cardKit.streamingSeqs, cardKit.updateSeqs)
+	}
+}
+
+// TestFeishuCommitSupersedeAtHandoffRollsBackFailedPersistAndReplaysSuccess 确认
+// outbox 提交在旧卡临界区内完成，失败后旧流恢复，成功后的 checkpoint 可直接重放。
+func TestFeishuCommitSupersedeAtHandoffRollsBackFailedPersistAndReplaysSuccess(t *testing.T) {
+	cardKit := &fakeIdempotentCardKitClient{}
+	stream := &feishuStream{
+		cardKit: cardKit, cardID: "card-1", title: "Codex", sequence: 1,
+		lastSummary: "摘要", lastContent: "进展 A", throttle: 0, now: time.Now,
+	}
+	persistErr := errors.New("outbox write failed")
+	var failed platform.SupersedeCheckpoint
+	err := stream.CommitSupersedeAtHandoff("已转移", "commit-handoff-1", "", func(checkpoint platform.SupersedeCheckpoint) error {
+		failed = checkpoint
+		return persistErr
+	})
+	if !errors.Is(err, persistErr) {
+		t.Fatalf("CommitSupersedeAtHandoff error=%v, want persist failure", err)
+	}
+	var failedOp feishuStreamTerminalOp
+	if err := json.Unmarshal(failed.Payload, &failedOp); err != nil {
+		t.Fatalf("decode failed checkpoint: %v", err)
+	}
+	if failedOp.DisableSeq != 2 || failedOp.UpdateSeq != 3 {
+		t.Fatalf("failed checkpoint seqs=%d/%d, want 2/3", failedOp.DisableSeq, failedOp.UpdateSeq)
+	}
+	if _, err := stream.DurableReference(); err != nil {
+		t.Fatalf("failed persist must restore old stream: %v", err)
+	}
+	if err := stream.Update(context.Background(), "恢复后的进度"); err != nil {
+		t.Fatalf("Update after failed persist: %v", err)
+	}
+
+	var committed platform.SupersedeCheckpoint
+	if err := stream.CommitSupersedeAtHandoff("已转移", "commit-handoff-1", "", func(checkpoint platform.SupersedeCheckpoint) error {
+		committed = checkpoint
+		return nil
+	}); err != nil {
+		t.Fatalf("CommitSupersedeAtHandoff: %v", err)
+	}
+	var committedOp feishuStreamTerminalOp
+	if err := json.Unmarshal(committed.Payload, &committedOp); err != nil {
+		t.Fatalf("decode committed checkpoint: %v", err)
+	}
+	if committedOp.DisableSeq != 5 || committedOp.UpdateSeq != 6 {
+		t.Fatalf("committed checkpoint seqs=%d/%d, want 5/6 after resumed progress", committedOp.DisableSeq, committedOp.UpdateSeq)
+	}
+	if err := stream.DeliverPreparedSupersede(context.Background(), committed); err != nil {
+		t.Fatalf("DeliverPreparedSupersede: %v", err)
+	}
+	if len(cardKit.streamingSeqs) != 1 || cardKit.streamingSeqs[0] != 5 ||
+		len(cardKit.updateSeqs) != 1 || cardKit.updateSeqs[0] != 6 {
+		t.Fatalf("streaming=%#v updates=%#v, want committed 5/6", cardKit.streamingSeqs, cardKit.updateSeqs)
+	}
+}
+
+// TestFeishuCommitHandoffFreezesApprovalRoutingBeforeDelivery 验证 checkpoint 落盘后、
+// 释放旧卡锁前，审批写入已切换到后继卡（supersede）或被拒绝（detach），
+// 不会在旧卡上追加更大序号导致投递 300317。
+func TestFeishuCommitHandoffFreezesApprovalRoutingBeforeDelivery(t *testing.T) {
+	for _, detach := range []bool{false, true} {
+		name := "supersede"
+		if detach {
+			name = "detach"
+		}
+		t.Run(name, func(t *testing.T) {
+			cardKit := &fakeIdempotentCardKitClient{
+				fakeCardKitClient: fakeCardKitClient{rejectStaleSequence: true},
+			}
+			registry := newTaskCardRegistry()
+			registry.recordWithSequence("card-old", cardOptions{Status: cardStatusThinking, Title: "Codex", Content: "进展"}, 1)
+			registry.recordWithSequence("card-new", cardOptions{Status: cardStatusThinking, Title: "Codex", Content: "新卡"}, 0)
+			stream := &feishuStream{
+				cardKit: cardKit, taskCards: registry,
+				cardID: "card-old", title: "Codex", sequence: 1,
+				lastContent: "进展", throttle: 0, now: time.Now,
+			}
+
+			approvalStarted := make(chan struct{})
+			releaseApproval := make(chan struct{})
+			approvalDone := make(chan struct{})
+			var approvalTarget string
+			var approvalErr error
+			go func() {
+				close(approvalStarted)
+				<-releaseApproval
+				approvalErr = registry.withApprovalCardOperation("card-old", func(target string) error {
+					approvalTarget = target
+					_, sequence, ok := registry.addApprovalWithSequence(target, parsedCardAction{
+						Approval: "req-2", Label: "拒绝", Choice: "deny_once", Status: approvalStatusArchived,
+					})
+					if !ok {
+						return nil
+					}
+					return cardKit.UpdateCard(context.Background(), target, "{}", sequence)
+				})
+				close(approvalDone)
+			}()
+			<-approvalStarted
+
+			var checkpoint platform.SupersedeCheckpoint
+			var err error
+			if detach {
+				err = stream.CommitDetachAtHandoff("已解除", "handoff-approval-detach", func(cp platform.SupersedeCheckpoint) error {
+					checkpoint = cp
+					return nil
+				})
+			} else {
+				err = stream.CommitSupersedeAtHandoff("已转移", "handoff-approval-supersede", "card-new", func(cp platform.SupersedeCheckpoint) error {
+					checkpoint = cp
+					return nil
+				})
+			}
+			if err != nil {
+				t.Fatalf("commit handoff: %v", err)
+			}
+			close(releaseApproval)
+			select {
+			case <-approvalDone:
+			case <-time.After(time.Second):
+				t.Fatal("approval did not finish")
+			}
+
+			if detach {
+				if !errors.Is(approvalErr, errApprovalCardFrozen) {
+					t.Fatalf("detach approval error=%v, want frozen", approvalErr)
+				}
+				if approvalTarget != "" {
+					t.Fatalf("detach approval target=%q, want no write target", approvalTarget)
+				}
+			} else {
+				if approvalErr != nil {
+					t.Fatalf("supersede approval error=%v", approvalErr)
+				}
+				if approvalTarget != "card-new" {
+					t.Fatalf("supersede approval target=%q, want card-new", approvalTarget)
+				}
+			}
+
+			if err := stream.DeliverPreparedSupersede(context.Background(), checkpoint); err != nil {
+				t.Fatalf("deliver checkpoint: %v", err)
+			}
+			if got := cardKit.updateCountFor("card-old"); got != 1 {
+				t.Fatalf("old card update count=%d, want only checkpoint update", got)
+			}
+			if len(cardKit.updateSeqs) == 0 || cardKit.updateSeqs[len(cardKit.updateSeqs)-1] != 3 {
+				t.Fatalf("update seqs=%#v, want checkpoint update 3 last", cardKit.updateSeqs)
+			}
+		})
+	}
+}
+
+// TestFeishuHandoffFailureRestoresPendingThrottledUpdate 验证交接落盘失败后，
+// 冻结前尚未刷出的节流内容会重新调度并写入旧卡，且序号继续单调递增。
+func TestFeishuHandoffFailureRestoresPendingThrottledUpdate(t *testing.T) {
+	var clockMu sync.Mutex
+	current := time.Unix(1700000000, 0)
+	advanceClock := func(delay time.Duration) {
+		clockMu.Lock()
+		current = current.Add(delay)
+		clockMu.Unlock()
+	}
+	now := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return current
+	}
+	cardKit := &fakeCardKitClient{streamStarted: make(chan struct{}, 1)}
+	stream := &feishuStream{
+		cardKit: cardKit, cardID: "card-old", title: "Codex", sequence: 1,
+		lastContent: "初始进展", lastUpdate: current, throttle: time.Second, now: now,
+	}
+	if err := stream.Update(context.Background(), "挂起进度"); err != nil {
+		t.Fatalf("queue pending update: %v", err)
+	}
+	advanceClock(2 * time.Second)
+
+	persistErr := errors.New("outbox write failed")
+	err := stream.CommitSupersedeAtHandoff("已转移", "handoff-pending-1", "", func(platform.SupersedeCheckpoint) error {
+		return persistErr
+	})
+	if !errors.Is(err, persistErr) {
+		t.Fatalf("CommitSupersedeAtHandoff error=%v, want persist failure", err)
+	}
+
+	select {
+	case <-cardKit.streamStarted:
+	case <-time.After(time.Second):
+		t.Fatal("pending throttled update was not restored and flushed")
+	}
+	if len(cardKit.streamTexts) == 0 || cardKit.streamTexts[len(cardKit.streamTexts)-1] != "挂起进度" {
+		t.Fatalf("stream texts=%#v, want restored pending content", cardKit.streamTexts)
+	}
+	if len(cardKit.streamSeqs) == 0 || cardKit.streamSeqs[len(cardKit.streamSeqs)-1] <= 3 {
+		t.Fatalf("stream seqs=%#v, want monotonic sequence after 3", cardKit.streamSeqs)
 	}
 }

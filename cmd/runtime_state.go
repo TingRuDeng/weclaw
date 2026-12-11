@@ -21,6 +21,8 @@ type runtimeState struct {
 	Version   string    `json:"version,omitempty"`
 	Mode      string    `json:"mode,omitempty"`
 	StartedAt time.Time `json:"started_at,omitempty"`
+	// KernelStartedAt 记录同源内核启动时间；新记录优先用它精确核验 PID 复用。
+	KernelStartedAt time.Time `json:"kernel_started_at,omitempty"`
 }
 
 // readRuntimeState 同时兼容旧版纯数字 pid 文件和新版 JSON 状态文件。
@@ -74,12 +76,18 @@ func writeRuntimeState(state runtimeState) error {
 // writeCurrentRuntimeState 记录当前前台服务进程，后台 daemon 子进程也走这里。
 func writeCurrentRuntimeState(mode string) error {
 	exe, _ := os.Executable()
+	kernelStartedAt := currentProcessKernelStartedAt()
+	startedAt := kernelStartedAt
+	if startedAt.IsZero() {
+		startedAt = time.Now()
+	}
 	return writeRuntimeState(runtimeState{
-		PID:       os.Getpid(),
-		Exe:       exe,
-		Version:   Version,
-		Mode:      mode,
-		StartedAt: time.Now(),
+		PID:             os.Getpid(),
+		Exe:             exe,
+		Version:         Version,
+		Mode:            mode,
+		StartedAt:       startedAt,
+		KernelStartedAt: kernelStartedAt,
 	})
 }
 

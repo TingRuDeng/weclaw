@@ -364,3 +364,41 @@ func (r *recordingReplier) OpenStream(ctx context.Context, opts StreamOptions) (
 func (r *recordingReplier) AskChoices(ctx context.Context, prompt string, choices []Choice) error {
 	return nil
 }
+
+func TestGuardedDispatchNotifiesAcceptanceBeforeBusinessDispatch(t *testing.T) {
+	entry := RegistryEntry{Platform: &recordingPlatform{}, Access: NewAccessControl([]string{"user-1"})}
+	notified := false
+	seen := false
+	dispatch := guardedDispatch(entry, func(context.Context, IncomingMessage, Replier) {
+		if !notified {
+			t.Fatal("business dispatch entered before acceptance was signaled")
+		}
+		seen = true
+	}, newDenyNoticeLimiter(time.Minute), nil, nil)
+	ctx := WithAcceptanceNotifier(context.Background(), func() { notified = true })
+
+	dispatch(ctx, IncomingMessage{Platform: PlatformWeChat, AccountID: "acct-1", UserID: "user-1", Text: "hi"}, &recordingReplier{})
+
+	if !notified || !seen {
+		t.Fatalf("notified=%v dispatch=%v, want both", notified, seen)
+	}
+}
+
+func TestGuardedDispatchNotifiesAcceptanceAfterExplicitDenial(t *testing.T) {
+	entry := RegistryEntry{Platform: &recordingPlatform{}, Access: NewAccessControl(nil)}
+	notified := false
+	dispatchCalled := false
+	dispatch := guardedDispatch(entry, func(context.Context, IncomingMessage, Replier) {
+		dispatchCalled = true
+	}, newDenyNoticeLimiter(time.Minute), nil, nil)
+	ctx := WithAcceptanceNotifier(context.Background(), func() { notified = true })
+
+	dispatch(ctx, IncomingMessage{Platform: PlatformWeChat, AccountID: "acct-1", UserID: "user-1", Text: "hi"}, &recordingReplier{})
+
+	if dispatchCalled {
+		t.Fatal("denied message entered business dispatch")
+	}
+	if !notified {
+		t.Fatal("explicit denial did not signal acceptance")
+	}
+}

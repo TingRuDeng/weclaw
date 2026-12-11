@@ -22,6 +22,14 @@ func (h *Handler) startCodexAgentTaskAttempt(opts codexAgentTaskOptions, retried
 	if strings.TrimSpace(opts.routeUserID) == "" {
 		opts.routeUserID = opts.userID
 	}
+	// 本次调用持有一个图片租约引用；只有成功交给运行任务、新 pending 或递归重试时才取消 defer 释放。
+	opts.retainImageLease()
+	leaseHandedOff := false
+	defer func() {
+		if !leaseHandedOff {
+			opts.releaseImageLease()
+		}
+	}()
 	bindingKey := codexBindingKey(opts.routeUserID, opts.agentName)
 	unlockRegistry := h.lockWorkspaceRegistryControl()
 	defer func() { unlockRegistry() }()
@@ -87,6 +95,7 @@ func (h *Handler) startCodexAgentTaskAttempt(opts codexAgentTaskOptions, retried
 			cancelTaskTimeout()
 			retryOpts := opts
 			retryOpts.route = h.codexConversationRouteForSession(opts.userID, opts.routeUserID, opts.agentName, opts.agent)
+			leaseHandedOff = true
 			h.startCodexAgentTaskAttempt(retryOpts, true)
 			return
 		case <-agentCtx.Done():
@@ -100,7 +109,6 @@ func (h *Handler) startCodexAgentTaskAttempt(opts codexAgentTaskOptions, retried
 	runtimeOwner, ownerRevision := codexTaskOwnerSnapshot(opts.agent)
 	writerRoute := codexTaskWriterRoute(opts.platform, opts.accountID, opts.reply)
 	opts.route = route
-	opts.retainImageLease()
 	admission := h.beginOrQueueActiveTask(agentCtx, executionKey, activeTaskMeta{
 		owner:        opts.userID,
 		routeUserID:  opts.routeUserID,
@@ -113,8 +121,8 @@ func (h *Handler) startCodexAgentTaskAttempt(opts codexAgentTaskOptions, retried
 		trace: opts.trace.WithConversation(route.conversationID).WithThreadTurn(route.threadID, ""),
 	}, h.pendingCodexTask(opts))
 	if admission.status != activeTaskStarted {
-		if admission.status != activeTaskQueued {
-			opts.releaseImageLease()
+		if admission.status == activeTaskQueued {
+			leaseHandedOff = true
 		}
 		h.recordTaskAdmissionTrace(opts.trace, admission.status)
 		cancelTaskTimeout()
@@ -125,6 +133,7 @@ func (h *Handler) startCodexAgentTaskAttempt(opts codexAgentTaskOptions, retried
 		}, admission.status)
 		return
 	}
+	leaseHandedOff = true
 	task := admission.task
 	taskCtx := admission.taskCtx
 
@@ -143,6 +152,8 @@ func (h *Handler) pendingCodexTask(opts codexAgentTaskOptions) pendingAgentTask 
 	opts.ctx = context.WithoutCancel(opts.ctx)
 	return pendingAgentTask{
 		message:    opts.message,
+		input:      cloneAgentMessageInput(opts.input),
+		imageLease: opts.imageLease,
 		codexRoute: opts.route,
 		run: func() {
 			opts.route = h.refreshReplacedCodexRoute(opts.route)

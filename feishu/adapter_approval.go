@@ -153,6 +153,10 @@ func (a *Adapter) patchResolvedApprovalCard(resolved <-chan parsedCardAction) {
 
 func (a *Adapter) approvalCardActionResponse(handled parsedCardAction) *callback.CardActionTriggerResponse {
 	if strings.TrimSpace(handled.Status) == approvalStatusPending {
+		if handled.Panel {
+			// 多审批面板中的单次点击仍在等待结果，保留整张面板，避免抹掉其他待审批按钮。
+			return &callback.CardActionTriggerResponse{Toast: approvalActionToast(handled)}
+		}
 		return &callback.CardActionTriggerResponse{
 			Toast: approvalActionToast(handled),
 			Card:  buildSubmittedChoiceCard(handled),

@@ -33,6 +33,8 @@ type fakeWechatMonitor struct {
 	started      chan struct{}
 	stopped      chan struct{}
 	lastActivity time.Time
+	filter       func(ilink.WeixinMessage) bool
+	window       time.Duration
 }
 
 func (f *fakeWechatMonitor) Run(ctx context.Context) error {
@@ -47,6 +49,16 @@ func (f *fakeWechatMonitor) LastActivity() time.Time {
 }
 
 func (f *fakeWechatMonitor) SetAggregationWindow(window time.Duration) {
+	f.window = window
+}
+
+func (f *fakeWechatMonitor) SetMessageFilter(filter func(ilink.WeixinMessage) bool) {
+	f.filter = filter
+}
+
+func handleWeixinMessageForTest(t *testing.T, handler ilink.MessageHandler, ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage) {
+	t.Helper()
+	handler(ctx, client, msg, func() {})
 }
 
 func TestAdapterWatchdogCancelsIdleMonitor(t *testing.T) {
@@ -113,14 +125,14 @@ func TestAdapterSkipsSelfEchoMessage(t *testing.T) {
 		dispatched++
 	})
 
-	handler(context.Background(), client, ilink.WeixinMessage{
+	handleWeixinMessageForTest(t, handler, context.Background(), client, ilink.WeixinMessage{
 		FromUserID:   "user-1",
 		ToUserID:     "bot-1",
 		ClientID:     "weclaw:echo",
 		MessageType:  ilink.MessageTypeUser,
 		MessageState: ilink.MessageStateFinish,
 	})
-	handler(context.Background(), client, ilink.WeixinMessage{
+	handleWeixinMessageForTest(t, handler, context.Background(), client, ilink.WeixinMessage{
 		FromUserID:   "user-1",
 		ToUserID:     "bot-1",
 		MessageType:  ilink.MessageTypeUser,
@@ -145,7 +157,7 @@ func TestAdapterPersistsAuthorizedContextTokenBeforeDispatch(t *testing.T) {
 		}
 	})
 
-	handler(context.Background(), client, ilink.WeixinMessage{
+	handleWeixinMessageForTest(t, handler, context.Background(), client, ilink.WeixinMessage{
 		FromUserID:   "user-1",
 		ToUserID:     "bot-1",
 		MessageType:  ilink.MessageTypeUser,
@@ -179,7 +191,7 @@ func TestAdapterDoesNotPersistUnauthorizedContextToken(t *testing.T) {
 		}
 	})
 
-	handler(context.Background(), client, ilink.WeixinMessage{
+	handleWeixinMessageForTest(t, handler, context.Background(), client, ilink.WeixinMessage{
 		FromUserID: "unknown-user", ToUserID: "bot-1",
 		MessageType: ilink.MessageTypeUser, MessageState: ilink.MessageStateFinish,
 		ContextToken: "untrusted-context",
@@ -235,7 +247,7 @@ func TestAdapterDownloadsAuthorizedCDNAttachmentAndCleansTempFile(t *testing.T) 
 		tempPath = att.Path
 	})
 
-	handler(context.Background(), client, ilink.WeixinMessage{
+	handleWeixinMessageForTest(t, handler, context.Background(), client, ilink.WeixinMessage{
 		MessageID:    77,
 		FromUserID:   "user-1",
 		MessageType:  ilink.MessageTypeUser,
@@ -267,7 +279,7 @@ func TestAdapterSkipsCDNDownloadForUnauthorizedUserAndRecordsFailure(t *testing.
 	}
 	client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "bot-a"})
 	handler := adapter.handleWeixinMessage(func(context.Context, platform.IncomingMessage, platform.Replier) {})
-	handler(context.Background(), client, ilink.WeixinMessage{
+	handleWeixinMessageForTest(t, handler, context.Background(), client, ilink.WeixinMessage{
 		MessageID: 78, FromUserID: "stranger", ToUserID: "bot-a",
 		MessageType: ilink.MessageTypeUser, MessageState: ilink.MessageStateFinish,
 		ItemList: []ilink.MessageItem{{
@@ -285,7 +297,7 @@ func TestAdapterSkipsCDNDownloadForUnauthorizedUserAndRecordsFailure(t *testing.
 			gotErr = msg.Attachments[0].Metadata["download_error"]
 		}
 	})
-	handler(context.Background(), client, ilink.WeixinMessage{
+	handleWeixinMessageForTest(t, handler, context.Background(), client, ilink.WeixinMessage{
 		MessageID: 79, FromUserID: "allowed-user", ToUserID: "bot-a",
 		MessageType: ilink.MessageTypeUser, MessageState: ilink.MessageStateFinish,
 		ItemList: []ilink.MessageItem{{
@@ -295,5 +307,119 @@ func TestAdapterSkipsCDNDownloadForUnauthorizedUserAndRecordsFailure(t *testing.
 	})
 	if gotErr != "cdn unavailable" {
 		t.Fatalf("download_error=%q, want cdn unavailable", gotErr)
+	}
+}
+
+func TestAdapterInstallsWeixinMessageFilter(t *testing.T) {
+	monitor := &fakeWechatMonitor{
+		started:      make(chan struct{}),
+		stopped:      make(chan struct{}),
+		lastActivity: time.Now(),
+	}
+	adapter := NewAdapter(&ilink.Credentials{ILinkBotID: "bot-1"})
+	adapter.newMonitor = func(client *ilink.Client, handler ilink.MessageHandler) (monitorRunner, error) {
+		return monitor, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- adapter.Run(ctx, func(context.Context, platform.IncomingMessage, platform.Replier) {})
+	}()
+	<-monitor.started
+	if monitor.filter == nil {
+		t.Fatal("adapter did not install the weixin message filter")
+	}
+	cases := []struct {
+		name string
+		msg  ilink.WeixinMessage
+		want bool
+	}{
+		{"valid user finish", ilink.WeixinMessage{MessageType: ilink.MessageTypeUser, MessageState: ilink.MessageStateFinish}, true},
+		{"generating", ilink.WeixinMessage{MessageType: ilink.MessageTypeUser, MessageState: ilink.MessageStateGenerating}, false},
+		{"bot", ilink.WeixinMessage{MessageType: ilink.MessageTypeBot, MessageState: ilink.MessageStateFinish}, false},
+		{"self echo", ilink.WeixinMessage{MessageType: ilink.MessageTypeUser, MessageState: ilink.MessageStateFinish, ClientID: "weclaw:echo"}, false},
+	}
+	for _, tc := range cases {
+		if got := monitor.filter(tc.msg); got != tc.want {
+			t.Fatalf("%s filter=%v, want %v", tc.name, got, tc.want)
+		}
+	}
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("Run error=%v, want nil", err)
+	}
+}
+
+func TestAdapterSignalsAcceptedOnlyAfterAttachmentDownload(t *testing.T) {
+	t.Setenv("WECLAW_HOME", t.TempDir())
+	adapter := NewAdapter(&ilink.Credentials{ILinkBotID: "bot-a"})
+	adapter.SetAccessControl(platform.NewAccessControl([]string{"user-1"}))
+	downloadStarted := make(chan struct{})
+	releaseDownload := make(chan struct{})
+	dispatchCalled := make(chan struct{})
+	adapter.downloadCDN = func(context.Context, string, string) ([]byte, error) {
+		close(downloadStarted)
+		<-releaseDownload
+		return []byte("data"), nil
+	}
+	client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "bot-a"})
+	handler := adapter.handleWeixinMessage(func(context.Context, platform.IncomingMessage, platform.Replier) {
+		close(dispatchCalled)
+	})
+	accepted := make(chan struct{})
+	handlerDone := make(chan struct{})
+	go func() {
+		defer close(handlerDone)
+		handler(context.Background(), client, ilink.WeixinMessage{
+			MessageID: 90, FromUserID: "user-1", ToUserID: "bot-a",
+			MessageType: ilink.MessageTypeUser, MessageState: ilink.MessageStateFinish,
+			ItemList: []ilink.MessageItem{{
+				Type:     ilink.ItemTypeFile,
+				FileItem: &ilink.FileItem{FileName: "a.txt", Media: &ilink.MediaInfo{EncryptQueryParam: "p", AESKey: "k"}},
+			}},
+		}, func() { close(accepted) })
+	}()
+
+	<-downloadStarted
+	select {
+	case <-accepted:
+		t.Fatal("accept must not fire while attachment download is still running")
+	default:
+	}
+	close(releaseDownload)
+	select {
+	case <-dispatchCalled:
+	case <-time.After(time.Second):
+		t.Fatal("business dispatch was not entered after the download completed")
+	}
+	select {
+	case <-accepted:
+	case <-time.After(time.Second):
+		t.Fatal("accept was not signaled after business dispatch")
+	}
+	<-handlerDone
+}
+
+func TestAdapterDoesNotSignalAcceptedForCanceledMessage(t *testing.T) {
+	adapter := NewAdapter(&ilink.Credentials{ILinkBotID: "bot-a"})
+	client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "bot-a"})
+	dispatchCalled := false
+	handler := adapter.handleWeixinMessage(func(context.Context, platform.IncomingMessage, platform.Replier) {
+		dispatchCalled = true
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	accepted := make(chan struct{})
+	handler(ctx, client, ilink.WeixinMessage{
+		MessageID: 91, FromUserID: "user-1", ToUserID: "bot-a",
+		MessageType: ilink.MessageTypeUser, MessageState: ilink.MessageStateFinish,
+	}, func() { close(accepted) })
+	select {
+	case <-accepted:
+		t.Fatal("canceled message must not signal accepted")
+	default:
+	}
+	if dispatchCalled {
+		t.Fatal("canceled message must not enter business dispatch")
 	}
 }

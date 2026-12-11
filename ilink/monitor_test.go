@@ -2,12 +2,16 @@ package ilink
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -65,41 +69,41 @@ func TestMonitorSerializesMessagesFromSameUser(t *testing.T) {
 	defer cancel()
 	firstEntered := make(chan struct{})
 	releaseFirst := make(chan struct{})
-	secondHandled := make(chan struct{})
-	handled := make(chan string, 2)
+	secondEntered := make(chan struct{})
 	monitor := &Monitor{
-		queues: make(map[string]*monitorMessageQueue),
-		handler: func(_ context.Context, _ *Client, msg WeixinMessage) {
+		queues:        make(map[string]*monitorMessageQueue),
+		dispatchAsync: true,
+		handler: func(_ context.Context, _ *Client, msg WeixinMessage, accept func()) {
+			accept()
 			text := msg.ItemList[0].TextItem.Text
-			handled <- text
 			if text == "first" {
 				close(firstEntered)
 				<-releaseFirst
 				return
 			}
-			close(secondHandled)
+			close(secondEntered)
 		},
 	}
 
-	monitor.enqueueMessage(ctx, textMonitorMessage("u1", "first"))
+	if _, ok := monitor.enqueueQueuedMessage(ctx, textMonitorMessage("u1", "first"), nil, nil); !ok {
+		t.Fatal("first enqueue failed")
+	}
 	<-firstEntered
-	monitor.enqueueMessage(ctx, textMonitorMessage("u1", "second"))
+	if _, ok := monitor.enqueueQueuedMessage(ctx, textMonitorMessage("u1", "second"), nil, nil); !ok {
+		t.Fatal("second enqueue failed")
+	}
 
 	select {
-	case <-secondHandled:
+	case <-secondEntered:
 		t.Fatal("同一用户第二条消息不应在第一条完成前处理")
-	case <-time.After(20 * time.Millisecond):
+	default:
 	}
 
 	close(releaseFirst)
 	select {
-	case <-secondHandled:
+	case <-secondEntered:
 	case <-time.After(time.Second):
 		t.Fatal("同一用户第二条消息未在第一条完成后处理")
-	}
-
-	if got := []string{<-handled, <-handled}; !reflect.DeepEqual(got, []string{"first", "second"}) {
-		t.Fatalf("handled = %#v, want first/second", got)
 	}
 }
 
@@ -107,199 +111,451 @@ func TestMonitorAllowsDifferentUsersInParallel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	firstEntered := make(chan struct{})
-	secondHandled := make(chan struct{})
+	secondEntered := make(chan struct{})
 	releaseFirst := make(chan struct{})
 	monitor := &Monitor{
-		queues: make(map[string]*monitorMessageQueue),
-		handler: func(_ context.Context, _ *Client, msg WeixinMessage) {
-			text := msg.ItemList[0].TextItem.Text
-			if text == "first" {
+		queues:        make(map[string]*monitorMessageQueue),
+		dispatchAsync: true,
+		handler: func(_ context.Context, _ *Client, msg WeixinMessage, accept func()) {
+			accept()
+			if msg.ItemList[0].TextItem.Text == "first" {
 				close(firstEntered)
 				<-releaseFirst
 				return
 			}
-			close(secondHandled)
+			close(secondEntered)
 		},
 	}
 
-	monitor.enqueueMessage(ctx, textMonitorMessage("u1", "first"))
+	if _, ok := monitor.enqueueQueuedMessage(ctx, textMonitorMessage("u1", "first"), nil, nil); !ok {
+		t.Fatal("first enqueue failed")
+	}
 	<-firstEntered
-	monitor.enqueueMessage(ctx, textMonitorMessage("u2", "second"))
+	if _, ok := monitor.enqueueQueuedMessage(ctx, textMonitorMessage("u2", "second"), nil, nil); !ok {
+		t.Fatal("second enqueue failed")
+	}
 
 	select {
-	case <-secondHandled:
+	case <-secondEntered:
 	case <-time.After(time.Second):
 		t.Fatal("不同用户消息应允许并行处理")
 	}
 	close(releaseFirst)
 }
 
-func TestFullUserQueueDoesNotHoldGlobalQueueLock(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	fullQueue := make(chan queuedWeixinMessage, 1)
-	fullQueue <- queuedWeixinMessage{message: textMonitorMessage("u1", "queued")}
-	secondHandled := make(chan struct{})
-	monitor := &Monitor{
-		queues: map[string]*monitorMessageQueue{"u1": {ch: fullQueue}},
-		handler: func(_ context.Context, _ *Client, msg WeixinMessage) {
-			if msg.FromUserID == "u2" {
-				close(secondHandled)
-			}
-		},
-	}
-	blockedSendDone := make(chan struct{})
-	go func() {
-		monitor.enqueueMessage(ctx, textMonitorMessage("u1", "blocked"))
-		close(blockedSendDone)
-	}()
-
-	secondEnqueueDone := make(chan struct{})
-	go func() {
-		monitor.enqueueMessage(ctx, textMonitorMessage("u2", "independent"))
-		close(secondEnqueueDone)
-	}()
-	select {
-	case <-secondHandled:
-	case <-time.After(time.Second):
-		t.Fatal("full u1 queue blocked independent u2 queue")
-	}
-	<-secondEnqueueDone
-	cancel()
-	select {
-	case <-blockedSendDone:
-	case <-time.After(time.Second):
-		t.Fatal("blocked u1 enqueue did not observe cancellation")
-	}
-}
-
-func TestProcessUpdateResponseAdvancesCursorAfterDispatch(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	monitor := &Monitor{
-		getUpdatesBuf: "before",
-		bufPath:       t.TempDir() + "/sync.json",
-		queues:        make(map[string]*monitorMessageQueue),
-		handler: func(context.Context, *Client, WeixinMessage) {
-			close(entered)
-			<-release
-		},
-	}
-	done := make(chan bool, 1)
-	go func() {
-		done <- monitor.processUpdateResponse(ctx, &GetUpdatesResponse{
-			GetUpdatesBuf: "after",
-			Msgs:          []WeixinMessage{textMonitorMessage("u1", "hello")},
-		})
-	}()
-	<-entered
-	if monitor.getUpdatesBuf != "before" {
-		t.Fatalf("cursor=%q, should not advance before dispatch completes", monitor.getUpdatesBuf)
-	}
-	close(release)
-	if ok := <-done; !ok || monitor.getUpdatesBuf != "after" {
-		t.Fatalf("processed=%v cursor=%q, want after", ok, monitor.getUpdatesBuf)
-	}
-}
-
-func TestProcessUpdateResponseDoesNotWaitForAsyncHandler(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	monitor := &Monitor{
-		getUpdatesBuf: "before",
-		bufPath:       t.TempDir() + "/sync.json",
-		queues:        make(map[string]*monitorMessageQueue),
-		dispatchAsync: true,
-		handler: func(context.Context, *Client, WeixinMessage) {
-			close(entered)
-			<-release
-		},
-	}
-	done := make(chan bool, 1)
-	go func() {
-		done <- monitor.processUpdateResponse(ctx, &GetUpdatesResponse{
-			GetUpdatesBuf: "after",
-			Msgs:          []WeixinMessage{textMonitorMessage("u1", "long task")},
-		})
-	}()
-	select {
-	case <-entered:
-	case <-time.After(time.Second):
-		t.Fatal("async handler did not start")
-	}
-	select {
-	case ok := <-done:
-		if !ok || monitor.getUpdatesBuf != "after" {
-			t.Fatalf("processed=%v cursor=%q, want async cursor advance", ok, monitor.getUpdatesBuf)
-		}
-	case <-time.After(200 * time.Millisecond):
-		t.Fatal("processUpdateResponse waited for long handler")
-	}
-	close(release)
-}
-
-func TestAsyncMonitorKeepsPerUserQueueSerialized(t *testing.T) {
+func TestEnqueueDoesNotBlockOnUserBacklog(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	firstEntered := make(chan struct{})
 	releaseFirst := make(chan struct{})
-	secondHandled := make(chan struct{})
+	handled := make(chan int64, 80)
 	monitor := &Monitor{
 		queues:        make(map[string]*monitorMessageQueue),
 		dispatchAsync: true,
-		handler: func(_ context.Context, _ *Client, msg WeixinMessage) {
-			if msg.ItemList[0].TextItem.Text == "first" {
+		handler: func(_ context.Context, _ *Client, msg WeixinMessage, accept func()) {
+			accept()
+			if msg.MessageID == 1 {
 				close(firstEntered)
 				<-releaseFirst
-				return
 			}
-			close(secondHandled)
+			handled <- msg.MessageID
 		},
 	}
-	monitor.enqueueMessage(ctx, textMonitorMessage("u1", "first"))
-	<-firstEntered
-	monitor.enqueueMessage(ctx, textMonitorMessage("u1", "second"))
-	select {
-	case <-secondHandled:
-		t.Fatal("same-user async messages must remain serialized")
-	case <-time.After(20 * time.Millisecond):
+
+	first := textMonitorMessage("u1", "first")
+	first.MessageID = 1
+	if _, ok := monitor.enqueueQueuedMessage(ctx, first, nil, nil); !ok {
+		t.Fatal("first enqueue failed")
 	}
-	close(releaseFirst)
+	<-firstEntered
+
+	enqueueDone := make(chan struct{})
+	go func() {
+		defer close(enqueueDone)
+		for id := int64(2); id <= 66; id++ {
+			msg := textMonitorMessage("u1", "backlog")
+			msg.MessageID = id
+			if _, ok := monitor.enqueueQueuedMessage(ctx, msg, nil, nil); !ok {
+				return
+			}
+		}
+	}()
 	select {
-	case <-secondHandled:
+	case <-enqueueDone:
 	case <-time.After(time.Second):
-		t.Fatal("second async message was not dispatched after first completed")
+		t.Fatal("backlogged user queue blocked the enqueue path")
+	}
+
+	close(releaseFirst)
+	for id := int64(1); id <= 66; id++ {
+		select {
+		case got := <-handled:
+			if got != id {
+				t.Fatalf("handled id=%d, want %d", got, id)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("message %d was orphaned after the backlog drained", id)
+		}
+	}
+}
+
+func TestProcessUpdateResponseFiltersInvalidMessagesBeforeAggregation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bufPath := filepath.Join(t.TempDir(), "sync.json")
+	handled := make(chan WeixinMessage, 2)
+	monitor := &Monitor{
+		bufPath:       bufPath,
+		queues:        make(map[string]*monitorMessageQueue),
+		dispatchAsync: true,
+	}
+	monitor.SetMessageFilter(func(msg WeixinMessage) bool {
+		return msg.MessageType == MessageTypeUser &&
+			msg.MessageState == MessageStateFinish &&
+			!strings.HasPrefix(msg.ClientID, "weclaw:")
+	})
+	monitor.handler = func(_ context.Context, _ *Client, msg WeixinMessage, accept func()) {
+		accept()
+		handled <- msg
+	}
+	monitor.SetAggregationWindow(time.Hour)
+
+	first := textMonitorMessage("u1", "first")
+	first.MessageID = 1
+	first.ContextToken = "ctx-1"
+	generating := textMonitorMessage("u1", "generating")
+	generating.MessageID = 2
+	generating.MessageState = MessageStateGenerating
+	generating.ContextToken = "ctx-generating"
+	second := textMonitorMessage("u1", "second")
+	second.MessageID = 3
+	second.ContextToken = "ctx-3"
+	echo := textMonitorMessage("u1", "echo")
+	echo.MessageID = 4
+	echo.ClientID = "weclaw:echo"
+	bot := textMonitorMessage("u1", "bot")
+	bot.MessageID = 5
+	bot.MessageType = MessageTypeBot
+	command := textMonitorMessage("u1", "/status")
+	command.MessageID = 6
+	command.ContextToken = "ctx-command"
+
+	if err := monitor.processUpdateResponse(ctx, &GetUpdatesResponse{
+		GetUpdatesBuf: "batch-1",
+		Msgs:          []WeixinMessage{first, generating, second, echo, bot, command},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	firstHandled := <-handled
+	secondHandled := <-handled
+	var aggregated, commandMessage WeixinMessage
+	for _, msg := range []WeixinMessage{firstHandled, secondHandled} {
+		if len(msg.ItemList) > 0 && msg.ItemList[0].TextItem != nil && msg.ItemList[0].TextItem.Text == "first\nsecond" {
+			aggregated = msg
+		} else {
+			commandMessage = msg
+		}
+	}
+	if aggregated.MessageID != second.MessageID || aggregated.ContextToken != second.ContextToken {
+		t.Fatalf("aggregated identity=(%d,%q), want last valid (%d,%q)",
+			aggregated.MessageID, aggregated.ContextToken, second.MessageID, second.ContextToken)
+	}
+	if aggregated.ItemList[0].TextItem == nil || aggregated.ItemList[0].TextItem.Text != "first\nsecond" {
+		t.Fatalf("aggregated text=%#v, want only valid messages", aggregated.ItemList[0].TextItem)
+	}
+	if commandMessage.MessageID != command.MessageID {
+		t.Fatalf("command id=%d, want %d", commandMessage.MessageID, command.MessageID)
+	}
+	if got := monitor.fetchCursor(); got != "batch-1" {
+		t.Fatalf("fetch cursor=%q, want batch-1", got)
+	}
+	if got := monitor.committedCursor(); got != "batch-1" {
+		t.Fatalf("committed cursor=%q, want batch-1", got)
+	}
+}
+
+func TestProcessUpdateResponseAllInvalidBatchAdvancesCursor(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bufPath := filepath.Join(t.TempDir(), "sync.json")
+	handlerCalled := make(chan struct{}, 1)
+	monitor := &Monitor{
+		bufPath:       bufPath,
+		queues:        make(map[string]*monitorMessageQueue),
+		dispatchAsync: true,
+		handler: func(context.Context, *Client, WeixinMessage, func()) {
+			handlerCalled <- struct{}{}
+		},
+	}
+	monitor.SetMessageFilter(func(WeixinMessage) bool { return false })
+
+	msg := textMonitorMessage("u1", "ignored")
+	msg.MessageID = 9
+	if err := monitor.processUpdateResponse(ctx, &GetUpdatesResponse{
+		GetUpdatesBuf: "all-invalid", Msgs: []WeixinMessage{msg},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-handlerCalled:
+		t.Fatal("filtered message must not reach the handler")
+	default:
+	}
+	if got := monitor.fetchCursor(); got != "all-invalid" {
+		t.Fatalf("fetch cursor=%q, want all-invalid", got)
+	}
+	if got := monitor.committedCursor(); got != "all-invalid" {
+		t.Fatalf("committed cursor=%q, want all-invalid", got)
+	}
+	assertSyncCursor(t, bufPath, "all-invalid")
+}
+
+func TestStopDoesNotWaitForSlowMediaOrOtherUsers(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bufPath := filepath.Join(t.TempDir(), "sync.json")
+	if err := writeSyncData(bufPath, []byte(`{"get_updates_buf":"old"}`)); err != nil {
+		t.Fatal(err)
+	}
+	mediaEntered := make(chan struct{})
+	releaseMedia := make(chan struct{})
+	mediaAccepted := make(chan struct{})
+	stopHandled := make(chan struct{})
+	bodyHandled := make(chan struct{})
+
+	var persistedMu sync.Mutex
+	var persisted []string
+	monitor := &Monitor{
+		bufPath:       bufPath,
+		queues:        make(map[string]*monitorMessageQueue),
+		dispatchAsync: true,
+	}
+	monitor.handler = func(_ context.Context, _ *Client, msg WeixinMessage, accept func()) {
+		switch weixinMessageText(msg) {
+		case "media":
+			close(mediaEntered)
+			<-releaseMedia
+			accept()
+			close(mediaAccepted)
+		case "/stop":
+			accept()
+			close(stopHandled)
+		case "body":
+			accept()
+			close(bodyHandled)
+		default:
+			accept()
+		}
+	}
+	monitor.persistHook = func(buf string) error {
+		persistedMu.Lock()
+		persisted = append(persisted, buf)
+		persistedMu.Unlock()
+		return writeSyncData(bufPath, []byte(fmt.Sprintf(`{"get_updates_buf":%q}`, buf)))
+	}
+	monitor.loadBuf()
+
+	requests := make(chan string, 8)
+	responses := make(chan *GetUpdatesResponse)
+	monitor.getUpdates = func(ctx context.Context, buf string) (*GetUpdatesResponse, error) {
+		select {
+		case requests <- buf:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		select {
+		case resp := <-responses:
+			return resp, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	runDone := make(chan error, 1)
+	go func() { runDone <- monitor.Run(ctx) }()
+
+	if got := <-requests; got != "old" {
+		t.Fatalf("initial fetch cursor=%q, want old", got)
+	}
+	responses <- &GetUpdatesResponse{
+		GetUpdatesBuf: "c1",
+		Msgs:          []WeixinMessage{withMessageText("media", "u1", 1)},
+	}
+	<-mediaEntered
+	if got := <-requests; got != "c1" {
+		t.Fatalf("next fetch cursor=%q, want c1 while media download is blocked", got)
+	}
+	assertSyncCursor(t, bufPath, "old")
+
+	responses <- &GetUpdatesResponse{
+		GetUpdatesBuf: "c2",
+		Msgs:          []WeixinMessage{withMessageText("/stop", "u1", 2)},
+	}
+	select {
+	case <-stopHandled:
+	case <-time.After(time.Second):
+		t.Fatal("/stop was blocked behind the same user's slow media")
+	}
+	if got := <-requests; got != "c2" {
+		t.Fatalf("next fetch cursor=%q, want c2", got)
+	}
+
+	responses <- &GetUpdatesResponse{
+		GetUpdatesBuf: "c3",
+		Msgs:          []WeixinMessage{withMessageText("body", "u2", 3)},
+	}
+	select {
+	case <-bodyHandled:
+	case <-time.After(time.Second):
+		t.Fatal("another user's message was blocked behind the slow media")
+	}
+	if got := <-requests; got != "c3" {
+		t.Fatalf("next fetch cursor=%q, want c3", got)
+	}
+	assertSyncCursor(t, bufPath, "old")
+	if got := monitor.committedCursor(); got != "old" {
+		t.Fatalf("committed cursor=%q, want old before the prefix is accepted", got)
+	}
+
+	close(releaseMedia)
+	<-mediaAccepted
+	assertSyncCursor(t, bufPath, "c3")
+	if got := monitor.committedCursor(); got != "c3" {
+		t.Fatalf("committed cursor=%q, want c3", got)
+	}
+	persistedMu.Lock()
+	gotPersisted := append([]string(nil), persisted...)
+	persistedMu.Unlock()
+	if want := []string{"c1", "c2", "c3"}; !reflect.DeepEqual(gotPersisted, want) {
+		t.Fatalf("committed sequence=%v, want %v", gotPersisted, want)
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run error=%v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run did not stop after cancellation")
+	}
+}
+
+func TestSameBatchTextStartsBeforeStopAndStopBypassesSlowHandler(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	textStarted := make(chan struct{})
+	releaseText := make(chan struct{})
+	textFinished := make(chan struct{})
+	stopHandled := make(chan struct{})
+	monitor := &Monitor{
+		bufPath:         filepath.Join(t.TempDir(), "sync.json"),
+		queues:          make(map[string]*monitorMessageQueue),
+		dispatchAsync:   true,
+		aggregateWindow: time.Hour,
+	}
+	monitor.handler = func(_ context.Context, _ *Client, msg WeixinMessage, accept func()) {
+		if weixinMessageText(msg) == "/stop" {
+			accept()
+			close(stopHandled)
+			return
+		}
+		close(textStarted)
+		<-releaseText
+		accept()
+		close(textFinished)
+	}
+
+	text := withMessageText("body", "u1", 1)
+	stop := withMessageText("/stop", "u1", 2)
+	if err := monitor.processUpdateResponse(ctx, &GetUpdatesResponse{
+		GetUpdatesBuf: "batch-stop", Msgs: []WeixinMessage{text, stop},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-textStarted:
+	case <-time.After(time.Second):
+		t.Fatal("text before /stop was not flushed when the control command arrived")
+	}
+	select {
+	case <-stopHandled:
+	case <-time.After(time.Second):
+		t.Fatal("/stop waited for the same-batch text handler to finish")
+	}
+	select {
+	case <-textFinished:
+		t.Fatal("test expected the text handler to still be blocked")
+	default:
+	}
+	close(releaseText)
+	select {
+	case <-textFinished:
+	case <-time.After(time.Second):
+		t.Fatal("text handler did not finish after release")
 	}
 }
 
 func TestMonitorRemovesIdleUserQueue(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	entered := make(chan struct{})
+	release := make(chan struct{})
 	handled := make(chan struct{})
 	monitor := &Monitor{
-		queues: make(map[string]*monitorMessageQueue),
-		handler: func(context.Context, *Client, WeixinMessage) {
+		queues:        make(map[string]*monitorMessageQueue),
+		dispatchAsync: true,
+		handler: func(context.Context, *Client, WeixinMessage, func()) {
+			close(entered)
+			<-release
 			close(handled)
 		},
 	}
 
-	monitor.enqueueMessage(ctx, textMonitorMessage("u1", "hello"))
-	<-handled
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		monitor.queuesMu.Lock()
-		count := len(monitor.queues)
-		monitor.queuesMu.Unlock()
-		if count == 0 {
-			return
-		}
-		time.Sleep(time.Millisecond)
+	if _, ok := monitor.enqueueQueuedMessage(ctx, textMonitorMessage("u1", "hello"), nil, nil); !ok {
+		t.Fatal("enqueue failed")
 	}
-	t.Fatal("handled user queue was not removed")
+	<-entered
+	monitor.queuesMu.Lock()
+	entry := monitor.queues["u1"]
+	monitor.queuesMu.Unlock()
+	if entry == nil {
+		t.Fatal("user queue was not created")
+	}
+	close(release)
+	<-handled
+	select {
+	case <-entry.done:
+	case <-time.After(time.Second):
+		t.Fatal("handled user queue was not removed")
+	}
+}
+
+func TestProcessUpdateResponseReportsCommitFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	commitFailure := errors.New("disk unavailable")
+	handled := make(chan struct{})
+	monitor := &Monitor{
+		bufPath:       filepath.Join(t.TempDir(), "sync.json"),
+		queues:        make(map[string]*monitorMessageQueue),
+		dispatchAsync: true,
+		persistHook:   func(string) error { return commitFailure },
+		handler: func(_ context.Context, _ *Client, _ WeixinMessage, accept func()) {
+			accept()
+			close(handled)
+		},
+	}
+	if err := monitor.processUpdateResponse(ctx, &GetUpdatesResponse{
+		GetUpdatesBuf: "batch-fail",
+		Msgs:          []WeixinMessage{textMonitorMessage("u1", "hello")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-handled
+	if err := monitor.commitError(); !errors.Is(err, commitFailure) {
+		t.Fatalf("commit error=%v, want %v", err, commitFailure)
+	}
 }
 
 func TestAggregateWeixinMessagesMergesTextAndAttachments(t *testing.T) {
@@ -307,6 +563,7 @@ func TestAggregateWeixinMessagesMergesTextAndAttachments(t *testing.T) {
 	first.MessageID = 1
 	second := textMonitorMessage("u1", "第二句")
 	second.MessageID = 2
+	second.ContextToken = "ctx-2"
 	second.ItemList = append(second.ItemList, MessageItem{
 		Type:      ItemTypeImage,
 		ImageItem: &ImageItem{URL: "https://example.com/a.png"},
@@ -314,8 +571,8 @@ func TestAggregateWeixinMessagesMergesTextAndAttachments(t *testing.T) {
 
 	got := aggregateWeixinMessages([]WeixinMessage{first, second})
 
-	if got.MessageID != 2 {
-		t.Fatalf("MessageID=%d, want latest message id 2", got.MessageID)
+	if got.MessageID != 2 || got.ContextToken != "ctx-2" {
+		t.Fatalf("identity=(%d,%q), want latest message identity (2,ctx-2)", got.MessageID, got.ContextToken)
 	}
 	if len(got.ItemList) != 2 {
 		t.Fatalf("items=%#v, want text plus image", got.ItemList)
@@ -325,32 +582,6 @@ func TestAggregateWeixinMessagesMergesTextAndAttachments(t *testing.T) {
 	}
 	if got.ItemList[1].ImageItem == nil {
 		t.Fatalf("second item=%#v, want image attachment", got.ItemList[1])
-	}
-}
-
-func TestRunMessageQueueFlushesBeforeCommand(t *testing.T) {
-	queue := make(chan queuedWeixinMessage, 4)
-	entry := &monitorMessageQueue{ch: queue}
-	got := make(chan WeixinMessage, 2)
-	monitor := &Monitor{
-		client:          &Client{},
-		handler:         func(ctx context.Context, client *Client, msg WeixinMessage) { got <- msg },
-		aggregateWindow: time.Second,
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go monitor.runMessageQueue(ctx, "u1", entry)
-
-	queue <- queuedWeixinMessage{message: textMonitorMessage("u1", "第一句")}
-	queue <- queuedWeixinMessage{message: textMonitorMessage("u1", "/status")}
-
-	first := <-got
-	second := <-got
-	if first.ItemList[0].TextItem.Text != "第一句" {
-		t.Fatalf("first text=%q, want aggregated text before command", first.ItemList[0].TextItem.Text)
-	}
-	if second.ItemList[0].TextItem.Text != "/status" {
-		t.Fatalf("second text=%q, want command flushed immediately", second.ItemList[0].TextItem.Text)
 	}
 }
 
@@ -414,8 +645,8 @@ func TestMonitorBusinessErrorsUseOrSemanticsAndBackoff(t *testing.T) {
 
 func TestRecoverSessionExpiredWithCursorUsesShortBackoff(t *testing.T) {
 	monitor := &Monitor{
-		getUpdatesBuf: "stale-cursor",
-		bufPath:       filepath.Join(t.TempDir(), "sync.json"),
+		fetchBuf: "stale-cursor",
+		bufPath:  filepath.Join(t.TempDir(), "sync.json"),
 	}
 
 	backoff := monitor.recoverExpiredSession()
@@ -423,8 +654,8 @@ func TestRecoverSessionExpiredWithCursorUsesShortBackoff(t *testing.T) {
 	if backoff != sessionExpiredBackoff {
 		t.Fatalf("backoff=%s, want %s", backoff, sessionExpiredBackoff)
 	}
-	if monitor.getUpdatesBuf != "" {
-		t.Fatalf("cursor=%q, want empty", monitor.getUpdatesBuf)
+	if monitor.fetchCursor() != "" {
+		t.Fatalf("cursor=%q, want empty", monitor.fetchCursor())
 	}
 	data, err := os.ReadFile(monitor.bufPath)
 	if err != nil {
@@ -445,95 +676,25 @@ func TestRecoverSessionExpiredWithoutCursorUsesFatalBackoff(t *testing.T) {
 	}
 }
 
-func TestFullQueueWaiterIsNotOrphanedOnIdleDrain(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	firstEntered := make(chan struct{})
-	releaseFirst := make(chan struct{})
-	var handledCount atomic.Int32
-	allDone := make(chan struct{})
-	monitor := &Monitor{
-		queues: make(map[string]*monitorMessageQueue),
-		handler: func(_ context.Context, _ *Client, msg WeixinMessage) {
-			if msg.MessageID == 1 {
-				close(firstEntered)
-				<-releaseFirst
-			}
-			if handledCount.Add(1) == 66 {
-				close(allDone)
-			}
-		},
+func assertSyncCursor(t *testing.T, path string, want string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read sync cursor: %v", err)
 	}
-	msgWithID := func(id int64) WeixinMessage {
-		msg := textMonitorMessage("u1", "msg")
-		msg.MessageID = id
-		return msg
+	var state syncData
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatalf("decode sync cursor %q: %v", data, err)
 	}
+	if state.GetUpdatesBuf != want {
+		t.Fatalf("persisted cursor=%q, want %q", state.GetUpdatesBuf, want)
+	}
+}
 
-	firstAck, ok := monitor.enqueueMessageWithAck(ctx, msgWithID(1))
-	if !ok {
-		t.Fatal("first enqueue failed")
-	}
-	<-firstEntered
-
-	acks := make([]<-chan struct{}, 0, 65)
-	acks = append(acks, firstAck)
-	for i := int64(2); i <= 65; i++ {
-		ack, ok := monitor.enqueueMessageWithAck(ctx, msgWithID(i))
-		if !ok {
-			t.Fatalf("enqueue %d failed", i)
-		}
-		acks = append(acks, ack)
-	}
-
-	lastAckCh := make(chan (<-chan struct{}), 1)
-	go func() {
-		ack, ok := monitor.enqueueMessageWithAck(ctx, msgWithID(66))
-		if ok {
-			lastAckCh <- ack
-		}
-	}()
-
-	// 等待第 66 条消息确定已进入 pendingSenders 并阻塞在满通道上，再放行前 65 条排空。
-	deadline := time.Now().Add(time.Second)
-	for {
-		monitor.queuesMu.Lock()
-		entry := monitor.queues["u1"]
-		pending := 0
-		if entry != nil {
-			pending = entry.pendingSenders
-		}
-		monitor.queuesMu.Unlock()
-		if pending == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			close(releaseFirst)
-			t.Fatal("66th message did not register as pending sender")
-		}
-		time.Sleep(time.Millisecond)
-	}
-
-	close(releaseFirst)
-	var lastAck <-chan struct{}
-	select {
-	case lastAck = <-lastAckCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("66th message blocked or failed after queue drained")
-	}
-	acks = append(acks, lastAck)
-	for i, ack := range acks {
-		select {
-		case <-ack:
-		case <-time.After(2 * time.Second):
-			t.Fatalf("message %d ack was orphaned", i+1)
-		}
-	}
-	select {
-	case <-allDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("not all 66 messages were handled")
-	}
+func withMessageText(text string, userID string, messageID int64) WeixinMessage {
+	msg := textMonitorMessage(userID, text)
+	msg.MessageID = messageID
+	return msg
 }
 
 func textMonitorMessage(userID string, text string) WeixinMessage {
@@ -545,5 +706,69 @@ func textMonitorMessage(userID string, text string) WeixinMessage {
 			Type:     ItemTypeText,
 			TextItem: &TextItem{Text: text},
 		}},
+	}
+}
+
+// TestSameBatchNormalCommandWaitsForPrecedingTextStarted 验证同批正文后的普通命令
+// 必须等待正文进入 handler（started 信号）后才启动，不能与正文并发抢跑。
+func TestSameBatchNormalCommandWaitsForPrecedingTextStarted(t *testing.T) {
+	textStarted := make(chan struct{})
+	commandStarted := make(chan struct{})
+	m := &Monitor{
+		handler: func(_ context.Context, _ *Client, msg WeixinMessage, _ func()) {
+			switch weixinMessageText(msg) {
+			case "正文":
+				close(textStarted)
+			case "/guide 继续":
+				close(commandStarted)
+			}
+		},
+		dispatchAsync:   true,
+		aggregateWindow: time.Hour,
+	}
+	entry := newMonitorMessageQueue()
+	first := queuedWeixinMessage{
+		message: WeixinMessage{ItemList: []MessageItem{{Type: ItemTypeText, TextItem: &TextItem{Text: "正文"}}}},
+		started: make(chan struct{}),
+		accept:  func() {},
+	}
+	after := make(chan struct{})
+	command := queuedWeixinMessage{
+		message: WeixinMessage{ItemList: []MessageItem{{Type: ItemTypeText, TextItem: &TextItem{Text: "/guide 继续"}}}},
+		started: make(chan struct{}),
+		after:   after,
+		accept:  func() {},
+	}
+	entry.normal = append(entry.normal, command)
+	signalQueue(entry.normalReady)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		m.processNormalMessages(ctx, entry, first)
+		close(done)
+	}()
+
+	select {
+	case <-textStarted:
+	case <-time.After(time.Second):
+		t.Fatal("preceding text did not start")
+	}
+	select {
+	case <-commandStarted:
+		t.Fatal("normal command started before the preceding text started signal")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(after)
+	select {
+	case <-commandStarted:
+	case <-time.After(time.Second):
+		t.Fatal("normal command did not start after the preceding text started signal")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("queue processing did not finish")
 	}
 }

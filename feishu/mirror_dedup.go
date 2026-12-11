@@ -4,6 +4,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
@@ -11,14 +12,30 @@ import (
 
 const feishuMirrorDedupWindow = time.Second
 
+type mirrorPendingOutcome int
+
+const (
+	mirrorPendingMatched mirrorPendingOutcome = iota
+	mirrorPendingReleased
+)
+
+// pendingGroupMirror 表示一条等待 thread 判定结果的群消息。
+// result 只承载一次最终结果；queued、match 与 resolved 由 feishuEventDeduper.mu 保护。
 type pendingGroupMirror struct {
 	base     string
 	eventAt  time.Time
-	timer    *time.Timer
-	canceled bool
-	dispatch func()
-	consume  func() error
-	cleanup  func()
+	result   chan mirrorPendingOutcome
+	queued   bool
+	match    *threadMirrorMatch
+	resolved bool
+}
+
+// threadMirrorMatch 持有一次 thread 事件的镜像判定权，业务准入完成后才允许确认或释放。
+// pending 只由 feishuEventDeduper.mu 修改，最终结果在锁外发送。
+type threadMirrorMatch struct {
+	deduper *feishuEventDeduper
+	pending []*pendingGroupMirror
+	once    sync.Once
 }
 
 type feishuMirrorFingerprint struct {
@@ -27,12 +44,31 @@ type feishuMirrorFingerprint struct {
 }
 
 type feishuMirrorStamp struct {
-	eventAt time.Time
-	seenAt  time.Time
+	eventAt   time.Time
+	seenAt    time.Time
+	admission *threadMirrorMatch
 }
 
-// recordThreadMirrorFingerprint 记录 thread 消息，并取消同一意图的群聊镜像 pending。
-func (d *feishuEventDeduper) recordThreadMirrorFingerprint(event *larkim.P2MessageReceiveV1, scope FeishuSessionScope, content string) error {
+type feishuMirrorTimer interface {
+	C() <-chan time.Time
+	Stop()
+}
+
+type feishuMirrorRealTimer struct {
+	timer *time.Timer
+}
+
+func (t *feishuMirrorRealTimer) C() <-chan time.Time { return t.timer.C }
+func (t *feishuMirrorRealTimer) Stop()               { t.timer.Stop() }
+
+// newFeishuMirrorTimer 创建镜像窗口计时器；测试可以替换为手动计时器。
+var newFeishuMirrorTimer = func(window time.Duration) feishuMirrorTimer {
+	return &feishuMirrorRealTimer{timer: time.NewTimer(window)}
+}
+
+// beginThreadMirrorMatch 记录 thread 指纹，并取得同一意图群镜像的判定权。
+// 调用方必须在业务准入成功后调用 confirm，失败则调用 release。
+func (d *feishuEventDeduper) beginThreadMirrorMatch(event *larkim.P2MessageReceiveV1, scope FeishuSessionScope, content string) *threadMirrorMatch {
 	if d == nil || !hasThreadFields(scope) {
 		return nil
 	}
@@ -41,29 +77,71 @@ func (d *feishuEventDeduper) recordThreadMirrorFingerprint(event *larkim.P2Messa
 		return nil
 	}
 	now := d.now()
-	var canceled []*pendingGroupMirror
+	match := &threadMirrorMatch{deduper: d}
 	d.mu.Lock()
 	d.cleanupMirrorLocked(now)
-	d.mirrorThreadSeen[fp.base] = append(d.mirrorThreadSeen[fp.base], feishuMirrorStamp{eventAt: fp.eventAt, seenAt: now})
-	canceled = d.cancelMatchingPendingMirrorsLocked(fp)
+	match.pending = d.claimMatchingPendingMirrorsLocked(fp)
+	d.mirrorThreadSeen[fp.base] = append(d.mirrorThreadSeen[fp.base], feishuMirrorStamp{
+		eventAt:   fp.eventAt,
+		seenAt:    now,
+		admission: match,
+	})
 	d.mu.Unlock()
-	for _, pending := range canceled {
-		if pending.timer != nil {
-			pending.timer.Stop()
-		}
-		if err := pending.consume(); err != nil {
-			pending.cleanup()
-			log.Printf("[feishu] failed to consume canceled group mirror: %v", err)
-			continue
-		}
-		pending.cleanup()
-		log.Printf("[feishu] dropped group mirror after thread event")
-	}
-	return nil
+	return match
 }
 
-// deferPossibleGroupMirror 将疑似群聊镜像延迟一个短窗口；若窗口内未出现 thread，则正常分发。
-func (d *feishuEventDeduper) deferPossibleGroupMirror(event *larkim.P2MessageReceiveV1, scope FeishuSessionScope, content string, dispatch func(), consume func() error, cleanup func()) (bool, error) {
+// confirm 在 thread 业务准入成功后提交指纹，并通知等待中的群回调丢弃镜像。
+func (m *threadMirrorMatch) confirm() {
+	m.resolve(mirrorPendingMatched)
+}
+
+// release 在 thread 业务准入失败后撤销指纹，并通知等待中的群回调继续自己的准入。
+func (m *threadMirrorMatch) release() {
+	m.resolve(mirrorPendingReleased)
+}
+
+func (m *threadMirrorMatch) resolve(outcome mirrorPendingOutcome) {
+	if m == nil || m.deduper == nil {
+		return
+	}
+	m.once.Do(func() {
+		d := m.deduper
+		d.mu.Lock()
+		for base, stamps := range d.mirrorThreadSeen {
+			kept := stamps[:0]
+			for _, stamp := range stamps {
+				if stamp.admission != m {
+					kept = append(kept, stamp)
+					continue
+				}
+				if outcome != mirrorPendingMatched {
+					continue
+				}
+				stamp.admission = nil
+				kept = append(kept, stamp)
+			}
+			if len(kept) == 0 {
+				delete(d.mirrorThreadSeen, base)
+			} else {
+				d.mirrorThreadSeen[base] = kept
+			}
+		}
+		pending := m.pending
+		m.pending = nil
+		for _, item := range pending {
+			item.match = nil
+			item.resolved = true
+		}
+		d.mu.Unlock()
+		for _, item := range pending {
+			item.result <- outcome
+		}
+	})
+}
+
+// deferPossibleGroupMirror 在短窗口内等待 thread 判定，窗口到期后放行原群消息准入。
+// 等待、消费与附件清理都在 deduper.mu 之外执行；匹配成功时 cleanup 只调用一次。
+func (d *feishuEventDeduper) deferPossibleGroupMirror(event *larkim.P2MessageReceiveV1, scope FeishuSessionScope, content string, consume func() error, cleanup func()) (bool, error) {
 	if d == nil || !isPossibleGroupMirror(scope, content) {
 		return false, nil
 	}
@@ -76,60 +154,104 @@ func (d *feishuEventDeduper) deferPossibleGroupMirror(event *larkim.P2MessageRec
 	d.cleanupMirrorLocked(now)
 	if d.hasMatchingThreadLocked(fp) {
 		d.mu.Unlock()
-		if err := consume(); err != nil {
-			cleanup()
-			return true, err
-		}
-		cleanup()
-		log.Printf("[feishu] dropped group mirror after thread event")
-		return true, nil
+		return consumeMirror(consume, cleanup)
 	}
-	pending := &pendingGroupMirror{base: fp.base, eventAt: fp.eventAt, dispatch: dispatch, consume: consume, cleanup: cleanup}
-	pending.timer = time.AfterFunc(d.mirrorWindow, func() {
-		if d.releasePendingMirror(pending) {
-			log.Printf("[feishu] dispatching pending group message")
-			pending.dispatch()
-		}
-	})
-	d.pendingMirrors[fp.base] = append(d.pendingMirrors[fp.base], pending)
+	pending := &pendingGroupMirror{
+		base:    fp.base,
+		eventAt: fp.eventAt,
+		result:  make(chan mirrorPendingOutcome, 1),
+	}
+	if waiting := d.pendingThreadMatchLocked(fp); waiting != nil {
+		pending.match = waiting
+		waiting.pending = append(waiting.pending, pending)
+	} else {
+		d.pendingMirrors[fp.base] = append(d.pendingMirrors[fp.base], pending)
+		pending.queued = true
+	}
 	d.mu.Unlock()
 	log.Printf("[feishu] pending possible group mirror")
-	return true, nil
+
+	timer := newFeishuMirrorTimer(d.mirrorWindow)
+	defer timer.Stop()
+	select {
+	case outcome := <-pending.result:
+		return consumeMirrorOutcome(outcome, consume, cleanup)
+	case <-timer.C():
+		if d.claimPendingMirrorForTimeout(pending) {
+			log.Printf("[feishu] dispatching pending group message")
+			return false, nil
+		}
+		return consumeMirrorOutcome(<-pending.result, consume, cleanup)
+	}
 }
 
-// releasePendingMirror 在等待窗口结束后释放未被 thread 取消的群消息。
-func (d *feishuEventDeduper) releasePendingMirror(pending *pendingGroupMirror) bool {
+// claimPendingMirrorForTimeout 在窗口到期时取得群消息的处理权。
+// 返回 false 表示 thread 已先取得判定权，调用方必须等待其最终结果。
+func (d *feishuEventDeduper) claimPendingMirrorForTimeout(pending *pendingGroupMirror) bool {
 	if d == nil || pending == nil {
 		return false
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	items := d.pendingMirrors[pending.base]
-	for i, item := range items {
-		if item != pending {
-			continue
-		}
-		d.pendingMirrors[pending.base] = append(items[:i], items[i+1:]...)
-		if len(d.pendingMirrors[pending.base]) == 0 {
-			delete(d.pendingMirrors, pending.base)
-		}
-		return !pending.canceled
+	if pending.resolved {
+		return false
 	}
-	return false
+	if pending.match != nil {
+		// 已匹配的群消息只能等待 topic 的最终判定，计时器不得放行。
+		return false
+	}
+	if !pending.queued {
+		return false
+	}
+	pending.queued = false
+	d.removePendingMirrorLocked(pending)
+	return true
 }
 
-// cancelMatchingPendingMirrorsLocked 取消同一用户、同一群、同一内容、短时间内的群镜像。
-func (d *feishuEventDeduper) cancelMatchingPendingMirrorsLocked(fp feishuMirrorFingerprint) []*pendingGroupMirror {
+func (d *feishuEventDeduper) removePendingMirrorLocked(pending *pendingGroupMirror) {
+	items := d.pendingMirrors[pending.base]
+	kept := items[:0]
+	for _, item := range items {
+		if item != pending {
+			kept = append(kept, item)
+		}
+	}
+	if len(kept) == 0 {
+		delete(d.pendingMirrors, pending.base)
+	} else {
+		d.pendingMirrors[pending.base] = kept
+	}
+}
+
+func consumeMirrorOutcome(outcome mirrorPendingOutcome, consume func() error, cleanup func()) (bool, error) {
+	if outcome != mirrorPendingMatched {
+		return false, nil
+	}
+	return consumeMirror(consume, cleanup)
+}
+
+func consumeMirror(consume func() error, cleanup func()) (bool, error) {
+	if err := consume(); err != nil {
+		cleanup()
+		return true, err
+	}
+	cleanup()
+	log.Printf("[feishu] dropped group mirror after thread event")
+	return true, nil
+}
+
+// claimMatchingPendingMirrorsLocked 取得同一意图、短窗口内群镜像的判定权。
+func (d *feishuEventDeduper) claimMatchingPendingMirrorsLocked(fp feishuMirrorFingerprint) []*pendingGroupMirror {
 	items := d.pendingMirrors[fp.base]
 	if len(items) == 0 {
 		return nil
 	}
 	kept := items[:0]
-	canceled := make([]*pendingGroupMirror, 0, len(items))
+	claimed := make([]*pendingGroupMirror, 0, len(items))
 	for _, pending := range items {
 		if withinFeishuMirrorWindow(fp.eventAt, pending.eventAt, d.mirrorWindow) {
-			pending.canceled = true
-			canceled = append(canceled, pending)
+			pending.queued = false
+			claimed = append(claimed, pending)
 			continue
 		}
 		kept = append(kept, pending)
@@ -139,17 +261,27 @@ func (d *feishuEventDeduper) cancelMatchingPendingMirrorsLocked(fp feishuMirrorF
 	} else {
 		d.pendingMirrors[fp.base] = kept
 	}
-	return canceled
+	return claimed
 }
 
-// hasMatchingThreadLocked 判断是否已经见过同一意图的 thread 消息。
+// hasMatchingThreadLocked 判断是否已有完成业务准入的同一意图 thread 消息。
 func (d *feishuEventDeduper) hasMatchingThreadLocked(fp feishuMirrorFingerprint) bool {
 	for _, stamp := range d.mirrorThreadSeen[fp.base] {
-		if withinFeishuMirrorWindow(fp.eventAt, stamp.eventAt, d.mirrorWindow) {
+		if stamp.admission == nil && withinFeishuMirrorWindow(fp.eventAt, stamp.eventAt, d.mirrorWindow) {
 			return true
 		}
 	}
 	return false
+}
+
+// pendingThreadMatchLocked 返回仍在等待业务准入的同一意图 thread 判定权。
+func (d *feishuEventDeduper) pendingThreadMatchLocked(fp feishuMirrorFingerprint) *threadMirrorMatch {
+	for _, stamp := range d.mirrorThreadSeen[fp.base] {
+		if stamp.admission != nil && withinFeishuMirrorWindow(fp.eventAt, stamp.eventAt, d.mirrorWindow) {
+			return stamp.admission
+		}
+	}
+	return nil
 }
 
 // cleanupMirrorLocked 清理短窗口外的 thread 指纹。

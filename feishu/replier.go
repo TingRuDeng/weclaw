@@ -281,7 +281,7 @@ func (r *Replier) askApprovalPanel(ctx context.Context, req approvalPanelRequest
 			return nil
 		}
 		if snapshot.CardID == "" {
-			handled, resultErr = r.createApprovalPanel(ctx, req.TaskCard, targetOpenID, cardJSON)
+			handled, resultErr = r.createApprovalPanel(ctx, req.TaskCard, item.Key, targetOpenID, cardJSON)
 			return nil
 		}
 		if err := r.withCardOperation(snapshot.CardID, func() error {
@@ -301,15 +301,23 @@ func (r *Replier) askApprovalPanel(ctx context.Context, req approvalPanelRequest
 	return handled, nil
 }
 
-func (r *Replier) createApprovalPanel(ctx context.Context, taskCardID string, targetOpenID string, cardJSON string) (bool, error) {
+// createApprovalPanel 在任务卡操作锁内按 create → send → bind 顺序创建多审批面板。
+// 创建或发送失败时撤回本次新增行并透传错误；发送成功后绑定失败必须显式报错，
+// 阻止上层补发独立审批卡造成同一审批出现两张卡。
+func (r *Replier) createApprovalPanel(ctx context.Context, taskCardID string, itemKey string, targetOpenID string, cardJSON string) (bool, error) {
 	cardID, err := r.cardKit.CreateCard(ctx, cardJSON)
 	if err != nil {
+		r.taskCards.removeApprovalPanelItem(taskCardID, itemKey)
 		return false, nil
+	}
+	if err := r.sendCard(ctx, targetOpenID, cardID); err != nil {
+		r.taskCards.removeApprovalPanelItem(taskCardID, itemKey)
+		return false, err
 	}
 	if _, ok := r.taskCards.bindApprovalPanelCard(taskCardID, cardID); !ok {
-		return false, nil
+		return false, fmt.Errorf("bind approval panel card: task card state is unavailable")
 	}
-	return true, r.sendCard(ctx, targetOpenID, cardID)
+	return true, nil
 }
 
 func (r *Replier) sendCard(ctx context.Context, targetOpenID string, cardID string) error {

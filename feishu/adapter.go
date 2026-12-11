@@ -20,11 +20,22 @@ type wsRunner interface {
 	Close()
 }
 
+// feishuWSRawConnection 是长连接 SDK 在本包内使用的启动与关闭接口。
+type feishuWSRawConnection interface {
+	Start(ctx context.Context) error
+	Close()
+}
+
+var errFeishuWSDisconnected = errors.New("feishu websocket disconnected")
+
 type feishuWSClient struct {
-	raw      *larkws.Client
-	fatalCh  chan error
-	stopOnce sync.Once
-	stopped  chan struct{}
+	raw          feishuWSRawConnection
+	fatalCh      chan error
+	disconnected chan struct{}
+	stopOnce     sync.Once
+	stopped      chan struct{}
+	// autoReconnect 记录传给 SDK 的自动重连选项值。
+	autoReconnect bool
 }
 
 func (c *feishuWSClient) Start(ctx context.Context) error {
@@ -39,11 +50,31 @@ func (c *feishuWSClient) Start(ctx context.Context) error {
 	case err := <-c.fatalCh:
 		c.Close()
 		return err
+	case <-c.disconnected:
+		// SDK 已关闭底层连接；本代在此退出，重连由 Adapter.Run 统一负责。
+		c.Close()
+		return errFeishuWSDisconnected
 	case <-c.stopped:
 		return nil
 	case <-ctx.Done():
 		c.Close()
 		return ctx.Err()
+	}
+}
+
+// notifyFatal 只投递一次致命错误信号，不因重复回调阻塞 SDK。
+func (c *feishuWSClient) notifyFatal(err error) {
+	select {
+	case c.fatalCh <- err:
+	default:
+	}
+}
+
+// notifyDisconnected 只在 SDK 回调内做非阻塞通知；Close 必须由 Start 在回调外执行。
+func (c *feishuWSClient) notifyDisconnected() {
+	select {
+	case c.disconnected <- struct{}{}:
+	default:
 	}
 }
 
@@ -97,6 +128,7 @@ type Adapter struct {
 	cardInlineTimeout   time.Duration
 	dispatchWait        time.Duration
 	dispatchNoticeDelay time.Duration
+	messageAgeMu        sync.RWMutex
 	maxMessageAge       time.Duration
 	messageAcceptAfter  time.Time
 	reconnectWait       func(context.Context, time.Duration) error
@@ -139,13 +171,16 @@ func NewAdapter(creds Credentials) *Adapter {
 
 func newFeishuWSClient(creds Credentials, eventDispatcher *dispatcher.EventDispatcher, extraOpts ...larkws.ClientOption) *feishuWSClient {
 	client := &feishuWSClient{
-		fatalCh: make(chan error, 1),
-		stopped: make(chan struct{}),
+		fatalCh:       make(chan error, 1),
+		disconnected:  make(chan struct{}, 1),
+		stopped:       make(chan struct{}),
+		autoReconnect: false,
 	}
 	opts := []larkws.ClientOption{
 		larkws.WithEventHandler(eventDispatcher),
 		larkws.WithLogger(silentFeishuSDKLogger{}),
-		larkws.WithAutoReconnect(true),
+		// 单代生命周期由本文件的 Start 管理，SDK 不得在底层自行重连。
+		larkws.WithAutoReconnect(false),
 		larkws.WithOnReady(func() {
 			log.Printf("[feishu] websocket connected account=%s", creds.AppID)
 		}),
@@ -156,7 +191,9 @@ func newFeishuWSClient(creds Credentials, eventDispatcher *dispatcher.EventDispa
 			log.Printf("[feishu] websocket reconnected account=%s", creds.AppID)
 		}),
 		larkws.WithOnDisconnected(func() {
+			// SDK 在持锁路径内调用该回调；这里只发信号，避免同步 Close 造成自锁。
 			log.Printf("[feishu] websocket disconnected account=%s", creds.AppID)
+			client.notifyDisconnected()
 		}),
 		larkws.WithOnError(func(err error) {
 			if err == nil {
@@ -165,10 +202,7 @@ func newFeishuWSClient(creds Credentials, eventDispatcher *dispatcher.EventDispa
 			log.Printf("[feishu] websocket error account=%s: %s", creds.AppID, observability.SanitizeText(err.Error()))
 			var clientErr *larkws.ClientError
 			if errors.As(err, &clientErr) {
-				select {
-				case client.fatalCh <- err:
-				default:
-				}
+				client.notifyFatal(err)
 			}
 		}),
 	}
@@ -298,20 +332,22 @@ func (a *Adapter) Run(ctx context.Context, dispatch platform.DispatchFunc) error
 				delay = nextFeishuReconnectDelay(delay)
 				continue
 			}
-			a.beginMessageAcceptance()
 		}
 		eventDispatcher := a.newEventDispatcher(dispatch)
 		wsClient := a.wsFactory(eventDispatcher)
+		attemptCtx, cancelAttempt := context.WithCancel(ctx)
 		startedAt := a.now()
 		errCh := make(chan error, 1)
 		go func() {
-			errCh <- wsClient.Start(ctx)
+			errCh <- wsClient.Start(attemptCtx)
 		}()
 		select {
 		case <-ctx.Done():
+			cancelAttempt()
 			wsClient.Close()
 			return nil
 		case runErr := <-errCh:
+			cancelAttempt()
 			wsClient.Close()
 			if ctx.Err() != nil {
 				return nil

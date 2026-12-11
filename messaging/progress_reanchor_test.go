@@ -27,6 +27,7 @@ type reanchorTestReplier struct {
 	openEvent   string
 	events      *reanchorEventRecorder
 	onBind      func(string)
+	askedCardID string
 }
 
 func newReanchorTestReplier() *reanchorTestReplier {
@@ -42,6 +43,9 @@ func (r *reanchorTestReplier) SendImage(context.Context, string) error { return 
 func (r *reanchorTestReplier) SendFile(context.Context, string) error  { return nil }
 func (r *reanchorTestReplier) Typing(context.Context, bool) error      { return nil }
 func (r *reanchorTestReplier) AskChoices(context.Context, string, []platform.Choice) error {
+	r.mu.Lock()
+	r.askedCardID = r.cardID
+	r.mu.Unlock()
 	return nil
 }
 

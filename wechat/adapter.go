@@ -21,6 +21,7 @@ type monitorRunner interface {
 	Run(ctx context.Context) error
 	LastActivity() time.Time
 	SetAggregationWindow(window time.Duration)
+	SetMessageFilter(filter func(ilink.WeixinMessage) bool)
 }
 
 // Adapter 将现有 iLink 微信传输封装为统一平台接口。
@@ -108,6 +109,9 @@ func (a *Adapter) Run(ctx context.Context, dispatch platform.DispatchFunc) error
 		return err
 	}
 	monitor.SetAggregationWindow(a.aggregationWindow)
+	monitor.SetMessageFilter(func(msg ilink.WeixinMessage) bool {
+		return ShouldDispatchWeixinMessage(a.client.BotID(), msg)
+	})
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go a.runWatchdog(runCtx, monitor, cancel)
@@ -124,8 +128,20 @@ func (a *Adapter) SetAggregationWindow(window time.Duration) {
 }
 
 func (a *Adapter) handleWeixinMessage(dispatch platform.DispatchFunc) ilink.MessageHandler {
-	return func(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage) {
+	return func(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, acceptDone func()) {
+		if acceptDone == nil {
+			acceptDone = func() {}
+		}
+		var accepted sync.Once
+		// 取消后的消息不得伪造接管回执；过滤、授权拒绝或进入 Registry 分发都只通知一次。
+		accept := func() {
+			if ctx.Err() != nil {
+				return
+			}
+			accepted.Do(acceptDone)
+		}
 		if !ShouldDispatchWeixinMessage(client.BotID(), msg) {
+			accept()
 			return
 		}
 		if a.tokenStore != nil && a.contextTokenPersistenceAllowed(msg.FromUserID) {
@@ -145,7 +161,13 @@ func (a *Adapter) handleWeixinMessage(dispatch platform.DispatchFunc) ilink.Mess
 		}
 		defer cleanupTemporaryAttachments(incoming.Attachments)
 		reply := NewReplier(client, msg.FromUserID, msg.ContextToken, "")
-		dispatch(ctx, incoming, reply)
+		if ctx.Err() != nil {
+			return
+		}
+		dispatchContext := platform.WithAcceptanceNotifier(ctx, accept)
+		dispatch(dispatchContext, incoming, reply)
+		// Registry 在准入边界通知 accept；直接调用 dispatch 的受控入口在返回后补发。
+		accept()
 	}
 }
 

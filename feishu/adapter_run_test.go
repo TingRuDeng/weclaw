@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -390,20 +391,218 @@ func TestAdapterRunClosesWSRunnerOnErrorAndResetsBackoffAfterStableUptime(t *tes
 
 func TestFeishuWSClientExitsOnFatalClientError(t *testing.T) {
 	wrapper := newFeishuWSClient(Credentials{AppID: "cli_a", AppSecret: "secret"}, dispatcher.NewEventDispatcher("", ""))
-	wrapper.fatalCh <- larkws.NewClientError(99991663, "invalid app secret")
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	err := func() error {
-		select {
-		case fatalErr := <-wrapper.fatalCh:
-			wrapper.Close()
-			return fatalErr
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	raw := newFakeFeishuWSRawConnection()
+	wrapper.raw = raw
+	wrapper.notifyFatal(larkws.NewClientError(99991663, "invalid app secret"))
+	done := make(chan error, 1)
+	go func() {
+		done <- wrapper.Start(context.Background())
 	}()
-	var clientErr *larkws.ClientError
-	if !errors.As(err, &clientErr) {
-		t.Fatalf("expected *larkws.ClientError, got %v", err)
+	select {
+	case err := <-done:
+		var clientErr *larkws.ClientError
+		if !errors.As(err, &clientErr) {
+			t.Fatalf("expected *larkws.ClientError, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("websocket wrapper did not exit on fatal error")
+	}
+	<-raw.closed
+	if got := raw.closeCount.Load(); got != 1 {
+		t.Fatalf("raw close count=%d, want 1", got)
+	}
+}
+
+func TestFeishuWSClientDisablesSDKAutoReconnect(t *testing.T) {
+	wrapper := newFeishuWSClient(Credentials{AppID: "cli_a", AppSecret: "secret"}, dispatcher.NewEventDispatcher("", ""))
+
+	if wrapper.autoReconnect {
+		t.Fatal("SDK auto reconnect must stay disabled; Adapter.Run owns reconnect generations")
+	}
+}
+
+// TestFeishuWSClientClosesOnceAfterDisconnectSignal 验证断线回调只发信号，关闭发生在 Start 内且只执行一次。
+func TestFeishuWSClientClosesOnceAfterDisconnectSignal(t *testing.T) {
+	wrapper := newFeishuWSClient(Credentials{AppID: "cli_a", AppSecret: "secret"}, dispatcher.NewEventDispatcher("", ""))
+	raw := newFakeFeishuWSRawConnection()
+	wrapper.raw = raw
+	wrapper.notifyDisconnected()
+	wrapper.notifyDisconnected()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- wrapper.Start(context.Background())
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errFeishuWSDisconnected) {
+			t.Fatalf("err=%v, want %v", err, errFeishuWSDisconnected)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("websocket wrapper did not exit after disconnect signal")
+	}
+	<-raw.closed
+	select {
+	case <-wrapper.stopped:
+	default:
+		t.Fatal("wrapper stopped channel should be closed")
+	}
+	wrapper.Close()
+	if got := raw.closeCount.Load(); got != 1 {
+		t.Fatalf("raw close count=%d, want 1 after repeated Close", got)
+	}
+}
+
+// TestFeishuWSClientClosesOnceOnContextCancel 验证取消当前代时及时关闭底层连接并返回取消原因。
+func TestFeishuWSClientClosesOnceOnContextCancel(t *testing.T) {
+	wrapper := newFeishuWSClient(Credentials{AppID: "cli_a", AppSecret: "secret"}, dispatcher.NewEventDispatcher("", ""))
+	raw := newFakeFeishuWSRawConnection()
+	wrapper.raw = raw
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- wrapper.Start(ctx)
+	}()
+	<-raw.started
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err=%v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("websocket wrapper did not exit on context cancellation")
+	}
+	<-raw.closed
+	if got := raw.closeCount.Load(); got != 1 {
+		t.Fatalf("raw close count=%d, want 1", got)
+	}
+}
+
+type fakeFeishuWSRawConnection struct {
+	started    chan struct{}
+	release    chan struct{}
+	closed     chan struct{}
+	err        error
+	closeCount atomic.Int32
+}
+
+func newFakeFeishuWSRawConnection() *fakeFeishuWSRawConnection {
+	return &fakeFeishuWSRawConnection{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		closed:  make(chan struct{}),
+	}
+}
+
+func (f *fakeFeishuWSRawConnection) Start(ctx context.Context) error {
+	close(f.started)
+	select {
+	case <-f.release:
+		return f.err
+	case <-f.closed:
+		return errors.New("raw connection closed")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (f *fakeFeishuWSRawConnection) Close() {
+	f.closeCount.Add(1)
+	select {
+	case <-f.closed:
+	default:
+		close(f.closed)
+	}
+}
+
+type generationWSRunner struct {
+	started    chan struct{}
+	disconnect chan struct{}
+	done       chan struct{}
+	attemptCtx context.Context
+	closeCount atomic.Int32
+}
+
+func newGenerationWSRunner() *generationWSRunner {
+	return &generationWSRunner{
+		started:    make(chan struct{}),
+		disconnect: make(chan struct{}),
+		done:       make(chan struct{}),
+	}
+}
+
+func (r *generationWSRunner) Start(ctx context.Context) error {
+	r.attemptCtx = ctx
+	close(r.started)
+	defer close(r.done)
+	select {
+	case <-r.disconnect:
+		return errors.New("websocket generation disconnected")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *generationWSRunner) Close() {
+	r.closeCount.Add(1)
+}
+
+// TestAdapterRunClosesEachWSGeneration 验证退避重连的每一代都独立关闭并退出，最终取消不等待顽固连接。
+func TestAdapterRunClosesEachWSGeneration(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	created := make(chan *generationWSRunner, 3)
+	adapter := NewAdapter(Credentials{AppID: "cli_a", AppSecret: "secret"})
+	adapter.validate = func(context.Context, Credentials) error { return nil }
+	adapter.reconnectWait = func(context.Context, time.Duration) error { return nil }
+	adapter.wsFactory = func(*dispatcher.EventDispatcher) wsRunner {
+		runner := newGenerationWSRunner()
+		created <- runner
+		return runner
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- adapter.Run(ctx, func(context.Context, platform.IncomingMessage, platform.Replier) {})
+	}()
+
+	first := <-created
+	<-first.started
+	close(first.disconnect)
+	<-first.done
+
+	second := <-created
+	<-second.started
+	if got := first.closeCount.Load(); got != 1 {
+		t.Fatalf("first generation close count=%d, want 1", got)
+	}
+	select {
+	case <-first.attemptCtx.Done():
+	default:
+		t.Fatal("first attempt context should be canceled before the next generation starts")
+	}
+
+	close(second.disconnect)
+	<-second.done
+
+	third := <-created
+	<-third.started
+	if got := second.closeCount.Load(); got != 1 {
+		t.Fatalf("second generation close count=%d, want 1", got)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run error=%v, want nil after cancellation", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run did not return after cancellation")
+	}
+	<-third.done
+	if got := third.closeCount.Load(); got != 1 {
+		t.Fatalf("third generation close count=%d, want 1", got)
 	}
 }

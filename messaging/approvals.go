@@ -50,10 +50,16 @@ type approvalStateRecorder interface {
 }
 
 type pendingApprovalDisplay struct {
-	recorder automaticApprovalRecorder
-	prompt   string
-	choice   platform.Choice
+	recorder      automaticApprovalRecorder
+	prompt        string
+	choice        platform.Choice
+	stateProbe    agent.ApprovalRequestStateProbe
+	stateChoices  []platform.Choice
+	stateRecorder approvalStateRecorder
 }
+
+// pendingApprovalRegistrationHook 是测试在审批发布后注入的确定性同步点；生产路径保持 nil。
+var pendingApprovalRegistrationHook func()
 
 const automaticApprovalDisplayTimeout = 10 * time.Second
 
@@ -102,7 +108,8 @@ func (h *Handler) approvalHandlerForRoute(opts agentInteractionContextOptions) a
 		prompt := approvalPrompt(req, opts.agentName)
 		yoloDecision := autoApproveApprovalOption(req.Options)
 		modeKey := approvalModeKey(opts.actorUserID, opts.routeUserID)
-		if h.isYoloMode(modeKey) {
+		// 没有显式 allow 选项时不能把空决策当作同意；继续走人工审批。
+		if yoloDecision != "" && h.isYoloMode(modeKey) {
 			log.Printf("[handler] yolo mode auto-approving sensitive operation for %s -> %q", opts.actorUserID, yoloDecision)
 			h.auditRecord(auditEntry{User: opts.actorUserID, Action: "approval_auto_yolo", Summary: yoloDecision})
 			if choice, ok := approvalChoiceForDecision(choices, yoloDecision); ok {
@@ -110,10 +117,16 @@ func (h *Handler) approvalHandlerForRoute(opts agentInteractionContextOptions) a
 			}
 			return yoloDecision, nil
 		}
-		display := pendingApprovalDisplay{prompt: prompt}
+		display := pendingApprovalDisplay{
+			prompt: prompt, stateProbe: req.StateProbe,
+			stateChoices: append([]platform.Choice(nil), choices...),
+		}
 		if recorder, ok := optionalAutomaticApprovalRecorder(opts.reply); ok {
 			display.recorder = recorder
 			display.choice, _ = approvalChoiceForDecision(choices, yoloDecision)
+		}
+		if recorder, ok := optionalApprovalStateRecorder(opts.reply); ok {
+			display.stateRecorder = recorder
 		}
 		pending, err := h.registerPendingApprovalForRouteWithDisplay(
 			opts.actorUserID, opts.routeUserID, approvalKey, req.Options,
@@ -122,17 +135,12 @@ func (h *Handler) approvalHandlerForRoute(opts agentInteractionContextOptions) a
 		if err != nil {
 			return "", err
 		}
-		h.pendingApprovalsMu.Lock()
-		pending.stateProbe = req.StateProbe
-		pending.stateChoices = append([]platform.Choice(nil), choices...)
-		pending.automaticPrompt = prompt
-		if recorder, ok := optionalApprovalStateRecorder(opts.reply); ok {
-			pending.stateRecorder = recorder
-		}
-		h.pendingApprovalsMu.Unlock()
 		defer h.clearPendingApproval(opts.actorUserID, pending)
+		if pendingApprovalRegistrationHook != nil {
+			pendingApprovalRegistrationHook()
+		}
 		// 关闭“初次检查 default、注册前恰好切到 yolo”的窗口；此时尚未发卡。
-		if h.isYoloMode(modeKey) {
+		if yoloDecision != "" && h.isYoloMode(modeKey) {
 			resolvedHere := deliverPendingApprovalChoice(pending, yoloDecision)
 			pending.markDisplayReady()
 			if resolvedHere {
@@ -141,8 +149,10 @@ func (h *Handler) approvalHandlerForRoute(opts agentInteractionContextOptions) a
 				if choice, ok := approvalChoiceForDecision(choices, yoloDecision); ok {
 					h.recordAutomaticApprovalAsync(ctx, opts.reply, prompt, choice, opts.actorUserID, yoloDecision)
 				}
+				return yoloDecision, nil
 			}
-			return yoloDecision, nil
+			// 已被用户或状态探针抢先解决时，沿正常消费路径读取真实结果，绝不强行返回 allow。
+			return h.waitForPendingApproval(ctx, opts, req, pending)
 		}
 		prompt = approvalPromptWithTextFallback(prompt, pending)
 		askErr := opts.reply.AskChoices(ctx, prompt, choices)
@@ -293,10 +303,12 @@ func (h *Handler) registerPendingApprovalForRouteWithDisplay(userID string, rout
 		yolo:              strings.TrimSpace(yoloDecision),
 		deny:              defaultDenyApprovalOption(options),
 		expiresAt:         time.Now().Add(pendingApprovalTimeout),
-		stateProbe:        nil,
+		stateProbe:        display.stateProbe,
+		stateChoices:      append([]platform.Choice(nil), display.stateChoices...),
 		automaticRecorder: display.recorder,
 		automaticPrompt:   strings.TrimSpace(display.prompt),
 		automaticChoice:   display.choice,
+		stateRecorder:     display.stateRecorder,
 	}
 	if pending.automaticRecorder != nil && strings.TrimSpace(pending.automaticChoice.ID) != "" {
 		pending.displayReady = make(chan struct{})

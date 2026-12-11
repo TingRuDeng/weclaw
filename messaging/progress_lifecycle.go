@@ -14,6 +14,75 @@ import (
 	"github.com/google/uuid"
 )
 
+// durableStreamSupersedeHandoffPreparer 是 adapter stream 的可选能力：在候选新卡
+// 创建成功后、写入 outbox 前冻结旧流，并基于最新真实序号生成最终 checkpoint。
+type durableStreamSupersedeHandoffPreparer interface {
+	PrepareSupersedeAtHandoff(notice string, operationID string) (platform.SupersedeCheckpoint, error)
+}
+
+// durableStreamDetachHandoffPreparer 用同一交接冻结逻辑生成解除窗口同步的 checkpoint。
+type durableStreamDetachHandoffPreparer interface {
+	PrepareDetachAtHandoff(notice string, operationID string) (platform.SupersedeCheckpoint, error)
+}
+
+// durableStreamSupersedeHandoffCommitter 在旧卡操作锁内完成冻结、序号分配、审批路由切换
+// 与 outbox 提交。commit 返回错误时实现方必须自行回滚冻结状态，调用方随后清理候选新卡。
+type durableStreamSupersedeHandoffCommitter interface {
+	CommitSupersedeAtHandoff(notice string, operationID string, successorCardID string, commit func(platform.SupersedeCheckpoint) error) error
+}
+
+// durableStreamDetachHandoffCommitter 与 supersede 共用原子交接边界。
+type durableStreamDetachHandoffCommitter interface {
+	CommitDetachAtHandoff(notice string, operationID string, commit func(platform.SupersedeCheckpoint) error) error
+}
+
+// durableStreamHandoffAborter 允许 outbox 持久化失败后恢复旧流可更新状态。
+type durableStreamHandoffAborter interface {
+	AbortHandoffFreeze()
+}
+
+func prepareStreamHandoffCheckpoint(stream platform.Stream, detach bool, notice string, operationID string) (platform.SupersedeCheckpoint, bool, error) {
+	if stream == nil {
+		return platform.SupersedeCheckpoint{}, false, nil
+	}
+	if detach {
+		if preparer, ok := stream.(durableStreamDetachHandoffPreparer); ok {
+			checkpoint, err := preparer.PrepareDetachAtHandoff(notice, operationID)
+			return checkpoint, true, err
+		}
+	}
+	if preparer, ok := stream.(durableStreamSupersedeHandoffPreparer); ok {
+		checkpoint, err := preparer.PrepareSupersedeAtHandoff(notice, operationID)
+		return checkpoint, true, err
+	}
+	return platform.SupersedeCheckpoint{}, false, nil
+}
+
+func abortStreamHandoffFreeze(stream platform.Stream) {
+	if aborter, ok := stream.(durableStreamHandoffAborter); ok {
+		aborter.AbortHandoffFreeze()
+	}
+}
+
+// commitStreamHandoffCheckpoint 优先使用 adapter 的原子提交能力：commit 在旧卡
+// 操作锁内执行，旧流进度与审批无法在 checkpoint 和 outbox 落盘之间插入新序号。
+// successorCardID 非空时审批写入在同一临界区切换到后继卡，空值表示冻结旧卡审批。
+// 返回 false 表示该 stream 不支持交接提交，调用方应回退到引用式准备路径。
+func commitStreamHandoffCheckpoint(stream platform.Stream, detach bool, notice string, operationID string, successorCardID string, commit func(platform.SupersedeCheckpoint) error) (bool, error) {
+	if stream == nil {
+		return false, nil
+	}
+	if detach {
+		if committer, ok := stream.(durableStreamDetachHandoffCommitter); ok {
+			return true, committer.CommitDetachAtHandoff(notice, operationID, commit)
+		}
+	}
+	if committer, ok := stream.(durableStreamSupersedeHandoffCommitter); ok {
+		return true, committer.CommitSupersedeAtHandoff(notice, operationID, successorCardID, commit)
+	}
+	return false, nil
+}
+
 // discardDetachedWithoutTerminal 停止已被投递栅栏撤销的进度会话，并清除其
 // durable recovery；它不再更新原卡片，供账号撤权等禁止继续出站的路径使用。
 func (s *progressSession) discardDetachedWithoutTerminal() {
@@ -79,35 +148,78 @@ func (s *progressSession) detachWithoutTerminal(ctx context.Context, notice stri
 		detachPreparer, detachPrepareOK := optionalDurableStreamDetachPreparer(reply)
 		supersedePreparer, supersedePrepareOK := optionalDurableStreamSupersedePreparer(reply)
 		prepared, deliverOK := stream.(platform.PreparedSupersedableStream)
-		prepareOK := detachPrepareOK || supersedePrepareOK
-		if outbox != nil && routeOK && reporter.DeliveryRoute().Valid() && exportOK && prepareOK && deliverOK {
-			reference, err := exporter.DurableReference()
-			if err != nil {
-				s.ioMu.Unlock()
-				return fmt.Errorf("export released progress card: %w", err)
-			}
+		_, detachHandoffOK := stream.(durableStreamDetachHandoffPreparer)
+		_, supersedeHandoffOK := stream.(durableStreamSupersedeHandoffPreparer)
+		_, detachCommitOK := stream.(durableStreamDetachHandoffCommitter)
+		_, supersedeCommitOK := stream.(durableStreamSupersedeHandoffCommitter)
+		handoffOK := detachHandoffOK || supersedeHandoffOK
+		commitOK := detachCommitOK || supersedeCommitOK
+		legacyPrepareOK := exportOK && (detachPrepareOK || supersedePrepareOK)
+		if outbox != nil && routeOK && reporter.DeliveryRoute().Valid() && (commitOK || handoffOK || legacyPrepareOK) && deliverOK {
 			transitionID := uuid.NewString()
 			var checkpoint platform.SupersedeCheckpoint
-			if detachPrepareOK {
-				checkpoint, err = detachPreparer.PrepareDetachFromReference(reference, notice, transitionID)
+			if commitOK {
+				// 交接点在旧卡操作锁内完成冻结、定序与 outbox 持久化。
+				if err := outbox.beginStreamReanchor(reservationID); err != nil {
+					s.ioMu.Unlock()
+					return fmt.Errorf("reserve released progress card freeze: %w", err)
+				}
+				used, commitErr := commitStreamHandoffCheckpoint(stream, true, notice, transitionID, "", func(cp platform.SupersedeCheckpoint) error {
+					checkpoint = cp
+					return outbox.detachStreamReservation(reservationID, pendingStreamSupersede{
+						ID: transitionID, Route: reporter.DeliveryRoute(), Checkpoint: cp,
+					})
+				})
+				if !used || commitErr != nil {
+					outbox.endStreamReanchor(reservationID)
+					s.ioMu.Unlock()
+					if !used {
+						return fmt.Errorf("prepare released progress card freeze: %w", platform.ErrUnsupported)
+					}
+					return fmt.Errorf("freeze released progress card at handoff: %w", commitErr)
+				}
 			} else {
-				checkpoint, err = supersedePreparer.PrepareSupersedeFromReference(reference, notice, transitionID)
-			}
-			if err != nil {
-				s.ioMu.Unlock()
-				return fmt.Errorf("prepare released progress card freeze: %w", err)
-			}
-			if err := outbox.beginStreamReanchor(reservationID); err != nil {
-				s.ioMu.Unlock()
-				return fmt.Errorf("reserve released progress card freeze: %w", err)
-			}
-			pending := pendingStreamSupersede{
-				ID: transitionID, Route: reporter.DeliveryRoute(), Checkpoint: checkpoint,
-			}
-			if err := outbox.detachStreamReservation(reservationID, pending); err != nil {
-				outbox.endStreamReanchor(reservationID)
-				s.ioMu.Unlock()
-				return fmt.Errorf("persist released progress card freeze: %w", err)
+				var err error
+				handoffUsed := false
+				if handoffOK {
+					checkpoint, handoffUsed, err = prepareStreamHandoffCheckpoint(stream, true, notice, transitionID)
+				} else {
+					reference, refErr := exporter.DurableReference()
+					if refErr != nil {
+						s.ioMu.Unlock()
+						return fmt.Errorf("export released progress card: %w", refErr)
+					}
+					if detachPrepareOK {
+						checkpoint, err = detachPreparer.PrepareDetachFromReference(reference, notice, transitionID)
+					} else {
+						checkpoint, err = supersedePreparer.PrepareSupersedeFromReference(reference, notice, transitionID)
+					}
+				}
+				if err != nil {
+					if handoffUsed {
+						abortStreamHandoffFreeze(stream)
+					}
+					s.ioMu.Unlock()
+					return fmt.Errorf("prepare released progress card freeze: %w", err)
+				}
+				if err := outbox.beginStreamReanchor(reservationID); err != nil {
+					if handoffUsed {
+						abortStreamHandoffFreeze(stream)
+					}
+					s.ioMu.Unlock()
+					return fmt.Errorf("reserve released progress card freeze: %w", err)
+				}
+				pending := pendingStreamSupersede{
+					ID: transitionID, Route: reporter.DeliveryRoute(), Checkpoint: checkpoint,
+				}
+				if err := outbox.detachStreamReservation(reservationID, pending); err != nil {
+					outbox.endStreamReanchor(reservationID)
+					if handoffUsed {
+						abortStreamHandoffFreeze(stream)
+					}
+					s.ioMu.Unlock()
+					return fmt.Errorf("persist released progress card freeze: %w", err)
+				}
 			}
 			durable = &durableDetach{
 				outbox: outbox, reservation: reservationID,
@@ -472,6 +584,7 @@ func (s *progressSession) reanchorStreamLocked(request progressReanchorRequest) 
 	}
 	currentStream := s.stream
 	currentReply := s.reply
+	previousCardID := progressTaskCardID(currentReply)
 	reservationID := s.recoveryReservation
 	latestSnapshot := s.latestTaskSnapshot
 
@@ -531,6 +644,8 @@ func (s *progressSession) reanchorStreamLocked(request progressReanchorRequest) 
 		checkpoint   platform.SupersedeCheckpoint
 		prepared     platform.PreparedSupersedableStream
 		transitionID string
+		handoff      bool
+		commit       bool
 	}
 	var durable *durableReanchor
 	var outbox *terminalOutbox
@@ -542,7 +657,11 @@ func (s *progressSession) reanchorStreamLocked(request progressReanchorRequest) 
 	oldExporter, oldExportOK := currentStream.(platform.DurableStreamReferenceExporter)
 	preparer, prepareOK := optionalDurableStreamSupersedePreparer(currentReply)
 	preparedStream, preparedOK := currentStream.(platform.PreparedSupersedableStream)
-	if outbox != nil && reservationID != "" && oldRouteOK && newRouteOK && oldExportOK && prepareOK && preparedOK {
+	_, handoffOK := currentStream.(durableStreamSupersedeHandoffPreparer)
+	_, handoffCommitOK := currentStream.(durableStreamSupersedeHandoffCommitter)
+	handoffOK = handoffOK || handoffCommitOK
+	prepareOK = handoffOK || (oldExportOK && prepareOK)
+	if outbox != nil && reservationID != "" && oldRouteOK && newRouteOK && prepareOK && preparedOK {
 		oldRoute := oldRouteReporter.DeliveryRoute()
 		newRoute := newRouteReporter.DeliveryRoute()
 		if oldRoute.Valid() && newRoute.Valid() {
@@ -554,18 +673,22 @@ func (s *progressSession) reanchorStreamLocked(request progressReanchorRequest) 
 				return progressReanchorResult{}, fmt.Errorf("reserve progress reanchor delivery: %w", err)
 			}
 			defer outbox.endStreamReanchor(reservationID)
-			oldReference, err := oldExporter.DurableReference()
-			if err != nil {
-				return progressReanchorResult{}, fmt.Errorf("export previous progress card: %w", err)
-			}
-			checkpoint, err := preparer.PrepareSupersedeFromReference(oldReference, notice, transitionID)
-			if err != nil {
-				return progressReanchorResult{}, fmt.Errorf("prepare previous progress card supersede: %w", err)
-			}
 			durable = &durableReanchor{
 				outbox: outbox, reservation: reservationID,
-				oldRoute: oldRoute, newRoute: newRoute, checkpoint: checkpoint,
+				oldRoute: oldRoute, newRoute: newRoute,
 				prepared: preparedStream, transitionID: transitionID,
+				handoff: handoffOK, commit: handoffCommitOK,
+			}
+			if !handoffOK {
+				oldReference, err := oldExporter.DurableReference()
+				if err != nil {
+					return progressReanchorResult{}, fmt.Errorf("export previous progress card: %w", err)
+				}
+				checkpoint, err := preparer.PrepareSupersedeFromReference(oldReference, notice, transitionID)
+				if err != nil {
+					return progressReanchorResult{}, fmt.Errorf("prepare previous progress card supersede: %w", err)
+				}
+				durable.checkpoint = checkpoint
 			}
 		}
 	}
@@ -581,6 +704,7 @@ func (s *progressSession) reanchorStreamLocked(request progressReanchorRequest) 
 	if stream == nil {
 		return progressReanchorResult{}, fmt.Errorf("progress reanchor returned nil stream")
 	}
+	candidateCardID := progressTaskCardID(reply)
 	if durable != nil {
 		newExporter, ok := stream.(platform.DurableStreamReferenceExporter)
 		if !ok {
@@ -588,24 +712,61 @@ func (s *progressSession) reanchorStreamLocked(request progressReanchorRequest) 
 		} else {
 			newReference, exportErr := newExporter.DurableReference()
 			if exportErr != nil {
+				abortStreamHandoffFreeze(currentStream)
 				s.cleanupFailedReanchorStream(ctx, stream)
+				restoreProgressTaskCardID(reply, previousCardID)
 				return progressReanchorResult{}, fmt.Errorf("export reanchored progress card: %w", exportErr)
 			}
-			pending := pendingStreamSupersede{
-				ID: durable.transitionID, Route: durable.oldRoute,
-				Checkpoint: durable.checkpoint,
+			persist := func(checkpoint platform.SupersedeCheckpoint) error {
+				return durable.outbox.reanchorStreamReservation(
+					durable.reservation, durable.newRoute, newReference, pendingStreamSupersede{
+						ID: durable.transitionID, Route: durable.oldRoute, Checkpoint: checkpoint,
+					},
+				)
 			}
-			if persistErr := durable.outbox.reanchorStreamReservation(
-				durable.reservation, durable.newRoute, newReference, pending,
-			); persistErr != nil {
-				s.cleanupFailedReanchorStream(ctx, stream)
-				return progressReanchorResult{}, fmt.Errorf("persist reanchored progress card recovery: %w", persistErr)
+			if durable.handoff && durable.commit {
+				// 新卡已创建成功；冻结、定序、审批路由切换与 outbox 持久化在旧卡操作锁内一次完成。
+				var checkpoint platform.SupersedeCheckpoint
+				used, commitErr := commitStreamHandoffCheckpoint(currentStream, false, notice, durable.transitionID, candidateCardID, func(cp platform.SupersedeCheckpoint) error {
+					checkpoint = cp
+					return persist(cp)
+				})
+				if !used || commitErr != nil {
+					s.cleanupFailedReanchorStream(ctx, stream)
+					restoreProgressTaskCardID(reply, previousCardID)
+					if !used {
+						return progressReanchorResult{}, fmt.Errorf("freeze previous progress card at handoff: %w", platform.ErrUnsupported)
+					}
+					return progressReanchorResult{}, fmt.Errorf("persist reanchored progress card recovery: %w", commitErr)
+				}
+				durable.checkpoint = checkpoint
+			} else {
+				if durable.handoff {
+					handoffPreparer := currentStream.(durableStreamSupersedeHandoffPreparer)
+					checkpoint, handoffErr := handoffPreparer.PrepareSupersedeAtHandoff(notice, durable.transitionID)
+					if handoffErr != nil {
+						abortStreamHandoffFreeze(currentStream)
+						s.cleanupFailedReanchorStream(ctx, stream)
+						restoreProgressTaskCardID(reply, previousCardID)
+						return progressReanchorResult{}, fmt.Errorf("freeze previous progress card at handoff: %w", handoffErr)
+					}
+					durable.checkpoint = checkpoint
+				}
+				if persistErr := persist(durable.checkpoint); persistErr != nil {
+					if durable.handoff {
+						abortStreamHandoffFreeze(currentStream)
+					}
+					s.cleanupFailedReanchorStream(ctx, stream)
+					restoreProgressTaskCardID(reply, previousCardID)
+					return progressReanchorResult{}, fmt.Errorf("persist reanchored progress card recovery: %w", persistErr)
+				}
 			}
 		}
 	}
 	if durable == nil {
 		if err := s.persistActiveStreamRecoveryLocked(stream, reply); err != nil {
 			s.cleanupFailedReanchorStream(ctx, stream)
+			restoreProgressTaskCardID(reply, previousCardID)
 			return progressReanchorResult{}, fmt.Errorf("persist reanchored progress card recovery: %w", err)
 		}
 	}
@@ -658,6 +819,27 @@ func rebindProgressTaskCard(previous platform.Replier, current platform.Replier)
 	if binder, ok := previous.(platform.TaskCardBinder); ok {
 		binder.BindTaskCard(cardID)
 	}
+}
+
+// progressTaskCardID 返回回复器当前绑定的任务卡 ID。
+func progressTaskCardID(reply platform.Replier) string {
+	reporter, ok := reply.(platform.TaskCardReporter)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(reporter.CurrentTaskCardID())
+}
+
+// restoreProgressTaskCardID 在候选新卡回滚后把回复器恢复到原任务卡。
+func restoreProgressTaskCardID(reply platform.Replier, cardID string) {
+	if reply == nil || strings.TrimSpace(cardID) == "" {
+		return
+	}
+	binder, ok := reply.(platform.TaskCardBinder)
+	if !ok {
+		return
+	}
+	binder.BindTaskCard(cardID)
 }
 
 func (s *progressSession) finishStream(parentCanceled bool, finalText string, failed bool, stopped bool) bool {

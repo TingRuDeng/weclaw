@@ -1,12 +1,16 @@
 package cmd
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -174,9 +178,15 @@ for argument do
   previous="$argument"
   url="$argument"
 done
-if [ -z "$header_file" ] || [ "$(cat "$header_file")" != "Authorization: token $GITEE_TOKEN" ]; then
-  echo 'missing Gitee authorization header' >&2
-  exit 93
+is_download=false
+case "$url" in
+  https://gitee.com/download/*) is_download=true ;;
+esac
+if [ "$is_download" != true ]; then
+  if [ -z "$header_file" ] || [ "$(cat "$header_file")" != "Authorization: token $GITEE_TOKEN" ]; then
+    echo 'missing Gitee authorization header' >&2
+    exit 93
+  fi
 fi
 printf '%s\n' "$*" >>"$TEST_CURL_CALLS"
 case "$url" in
@@ -343,8 +353,8 @@ printf 'Darwin\n'
 		!strings.Contains(string(curlOutput), "upload-checksums.txt.json") {
 		t.Fatalf("Gitee mirror did not upload the expected assets: %s", curlOutput)
 	}
-	if strings.Contains(string(curlOutput), "https://gitee.com/download/") {
-		t.Fatalf("Gitee mirror must not re-download uploaded assets: %s", curlOutput)
+	if strings.Contains(string(curlOutput), "https://gitee.com/download/weclaw_") {
+		t.Fatalf("Gitee mirror must not re-download uploaded binary assets: %s", curlOutput)
 	}
 	for _, unsupported := range []string{"weclaw_darwin_amd64.gz", "weclaw_linux_arm64.gz"} {
 		if strings.Contains(string(curlOutput), "upload-"+unsupported+".json") {
@@ -1118,4 +1128,742 @@ func releaseVerifyCommandForInvocation(script string, fixture releaseVerifyFixtu
 		`case "$*" in *"?per_page=100"*) echo 42 ;; *".assets | length"*) echo ` + fmt.Sprint(assetCount) + ` ;; *".assets[].name"*) printf '%b\n' "` + fixture.assets + `" ;; ` +
 		`*"@tsv"*) printf '%s\t%s\t%s\n' "` + fixture.tag + `" "` + draft + `" "` + prerelease + `" ;; *"--json tagName"*) echo "` + fixture.tag + `" ;; esac; } && ` +
 		`RELEASE_ID=42 && ` + invocation
+}
+
+type giteeMirrorAttachment struct {
+	id   int
+	name string
+	size int
+}
+
+type giteeMirrorHarness struct {
+	script      string
+	assetsDir   string
+	stateDir    string
+	binDir      string
+	callsPath   string
+	checksums   []byte
+	attachments []giteeMirrorAttachment
+}
+
+func newGiteeMirrorHarness(t *testing.T) *giteeMirrorHarness {
+	t.Helper()
+	root := t.TempDir()
+	harness := &giteeMirrorHarness{
+		assetsDir: filepath.Join(root, "assets"),
+		stateDir:  filepath.Join(root, "state"),
+		binDir:    filepath.Join(root, "bin"),
+	}
+	for _, dir := range []string{harness.assetsDir, harness.stateDir, harness.binDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	harness.callsPath = filepath.Join(harness.stateDir, "calls")
+	harness.checksums, harness.attachments = writeGiteeMirrorAssetFixture(t, harness.assetsDir)
+	script, err := filepath.Abs(filepath.Join("..", "scripts", "mirror_gitee_release.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	harness.script = script
+
+	writeTestExecutable(t, filepath.Join(harness.binDir, "git"), fakeMirrorGit)
+	writeTestExecutable(t, filepath.Join(harness.binDir, "gh"), fakeMirrorGH)
+	writeTestExecutable(t, filepath.Join(harness.binDir, "curl"), fakeMirrorCurl)
+	return harness
+}
+
+func (h *giteeMirrorHarness) writeStateFile(t *testing.T, name string, content []byte) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(h.stateDir, name), content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (h *giteeMirrorHarness) seedInventory(t *testing.T, initial, final []giteeMirrorAttachment) {
+	t.Helper()
+	h.writeStateFile(t, "initial-inventory.json", []byte(giteeMirrorInventoryJSON(initial)))
+	h.writeStateFile(t, "final-inventory.json", []byte(giteeMirrorInventoryJSON(final)))
+}
+
+func (h *giteeMirrorHarness) run(t *testing.T, extraEnv ...string) (string, error) {
+	t.Helper()
+	cmd := exec.Command(h.script, "v9.9.9", h.assetsDir)
+	cmd.Env = envWithOverrides(append([]string{
+		"PATH=" + h.binDir + ":" + os.Getenv("PATH"),
+		"GITEE_TOKEN=" + giteeMirrorTestToken,
+		"TEST_ASSET_DIR=" + h.assetsDir,
+		"TEST_STATE=" + h.stateDir,
+	}, extraEnv...))
+	output, err := cmd.CombinedOutput()
+	return string(output), err
+}
+
+func (h *giteeMirrorHarness) calls(t *testing.T) string {
+	t.Helper()
+	content, err := os.ReadFile(h.callsPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ""
+		}
+		t.Fatal(err)
+	}
+	return string(content)
+}
+
+func writeGiteeMirrorAssetFixture(t *testing.T, assetsDir string) ([]byte, []giteeMirrorAttachment) {
+	t.Helper()
+	names := []string{"weclaw_darwin_arm64", "weclaw_linux_amd64"}
+	var checksums strings.Builder
+	for _, name := range names {
+		content := []byte("verified-" + name + "\n")
+		if err := os.WriteFile(filepath.Join(assetsDir, name), content, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(content)
+		fmt.Fprintf(&checksums, "%x  %s\n", sum, name)
+	}
+	checksumsBytes := []byte(checksums.String())
+	if len(checksumsBytes) != 171 {
+		t.Fatalf("fixture checksums.txt size=%d, want 171", len(checksumsBytes))
+	}
+	if err := os.WriteFile(filepath.Join(assetsDir, "checksums.txt"), checksumsBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	attachments := []giteeMirrorAttachment{
+		{id: 1, name: "checksums.txt", size: len(checksumsBytes)},
+	}
+	for index, name := range names {
+		gzOut, err := exec.Command("gzip", "-n", "-9", "-c", filepath.Join(assetsDir, name)).Output()
+		if err != nil {
+			t.Fatalf("gzip fixture %s: %v", name, err)
+		}
+		attachments = append(attachments, giteeMirrorAttachment{id: index + 2, name: name + ".gz", size: len(gzOut)})
+	}
+	return checksumsBytes, attachments
+}
+
+func corruptGiteeChecksums(checksums []byte) []byte {
+	corrupted := append([]byte(nil), checksums...)
+	if corrupted[0] == 'a' {
+		corrupted[0] = 'b'
+	} else {
+		corrupted[0] = 'a'
+	}
+	return corrupted
+}
+
+func giteeMirrorInventoryJSON(attachments []giteeMirrorAttachment) string {
+	var builder strings.Builder
+	builder.WriteString("[")
+	for index, attachment := range attachments {
+		if index > 0 {
+			builder.WriteByte(',')
+		}
+		fmt.Fprintf(&builder, `{"id":%d,"size":%d,"name":%q,"browser_download_url":"https://gitee.test/download/%s"}`,
+			attachment.id, attachment.size, attachment.name, attachment.name)
+	}
+	builder.WriteString("]")
+	return builder.String()
+}
+
+const giteeMirrorTestToken = "gitee-secret-must-not-leak"
+
+const fakeMirrorGit = `#!/bin/sh
+if [ "$1" = "rev-parse" ]; then printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'; exit 0; fi
+if [ "$1" = "ls-remote" ]; then
+  printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/heads/main\n'
+  printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/tags/v9.9.9\n'
+  exit 0
+fi
+exit 0
+`
+
+const fakeMirrorGH = `#!/bin/sh
+if [ "$*" = "api --paginate --slurp repos/TingRuDeng/weclaw/releases?per_page=100" ]; then
+  printf '[[]]'
+  exit 0
+fi
+exit 95
+`
+
+const fakeMirrorCurl = `#!/bin/sh
+set -e
+output="$TEST_STATE/curl-body"
+body_to_stdout=true
+previous=''
+url=''
+header_file=''
+write_out=''
+form=false
+method=GET
+for argument do
+  if [ "$previous" = "-o" ]; then output="$argument"; body_to_stdout=false; fi
+  [ "$previous" = "--header" ] && header_file="${argument#@}"
+  [ "$previous" = "--request" ] && method="$argument"
+  [ "$previous" = "-X" ] && method="$argument"
+  [ "$argument" = "--form" ] && form=true
+  case "$previous" in -w|--write-out) write_out="$argument" ;; esac
+  case "$argument" in
+    *access_token*) echo 'access_token parameter is forbidden' >&2; exit 92 ;;
+  esac
+  previous="$argument"
+  url="$argument"
+done
+is_download=false
+case "$url" in
+  https://gitee.test/download/*) is_download=true ;;
+esac
+if [ "$is_download" = true ]; then
+  if [ -n "$header_file" ]; then
+    echo 'authorization header sent to public asset download' >&2
+    exit 94
+  fi
+else
+  if [ -z "$header_file" ] || [ "$(cat "$header_file")" != "Authorization: token $GITEE_TOKEN" ]; then
+    echo 'missing Gitee authorization header' >&2
+    exit 93
+  fi
+fi
+printf '%s\n' "$*" >>"$TEST_STATE/calls"
+status=200
+case "$url" in
+  */api/v5/repos/jimdeng891/weclaw)
+    printf '{"full_name":"jimdeng891/weclaw"}' >"$output"
+    ;;
+  */releases/tags/*)
+    printf '{"id":42,"tag_name":"v9.9.9"}' >"$output"
+    ;;
+  */releases/42/attach_files/*)
+    if [ "$method" = DELETE ]; then
+      status=204
+      printf '{}' >"$output"
+    else
+      exit 90
+    fi
+    ;;
+  */attach_files\?*)
+    if [ -f "$TEST_STATE/uploaded" ]; then
+      cp "$TEST_STATE/final-inventory.json" "$output"
+    else
+      cp "$TEST_STATE/initial-inventory.json" "$output"
+    fi
+    ;;
+  */attach_files)
+    if [ "$form" = true ]; then
+      name=''
+      for argument in "$@"; do
+        case "$argument" in
+          file=@*) name="${argument#file=@}"; name="${name##*/}" ;;
+        esac
+      done
+      printf '{"id":99,"name":"%s"}' "$name" >"$output"
+      if [ "$name" = checksums.txt ]; then
+        if [ "${TEST_UPLOAD_CORRUPTS_CHECKSUMS:-0}" = 1 ]; then
+          cp "$TEST_STATE/corrupt-checksums.txt" "$TEST_STATE/remote-checksums.txt"
+        else
+          cp "$TEST_ASSET_DIR/checksums.txt" "$TEST_STATE/remote-checksums.txt"
+        fi
+      fi
+      : >"$TEST_STATE/uploaded"
+      status=201
+    elif [ -f "$TEST_STATE/uploaded" ]; then
+      cp "$TEST_STATE/final-inventory.json" "$output"
+    else
+      cp "$TEST_STATE/initial-inventory.json" "$output"
+    fi
+    ;;
+  */releases\?per_page=100*)
+    printf '[{"id":42,"tag_name":"v9.9.9","prerelease":false}]' >"$output"
+    ;;
+  */releases)
+    printf '{"id":42,"tag_name":"v9.9.9"}' >"$output"
+    ;;
+  https://gitee.test/download/checksums.txt)
+    if [ "${TEST_DOWNLOAD_STATUS:-0}" != 0 ]; then
+      status="$TEST_DOWNLOAD_STATUS"
+    else
+      if [ "${TEST_DOWNLOAD_REDIRECT:-0}" = 1 ]; then
+        follow=false
+        for argument in "$@"; do
+          [ "$argument" = "-sSL" ] && follow=true
+        done
+        if [ "$follow" != true ]; then
+          echo 'missing redirect follow flag' >&2
+          exit 95
+        fi
+      fi
+      cp "$TEST_STATE/remote-checksums.txt" "$output"
+    fi
+    ;;
+  *) exit 91 ;;
+esac
+if [ "$body_to_stdout" = true ]; then cat "$output"; fi
+if [ -n "$write_out" ]; then
+  case "$write_out" in
+    http=*) printf 'http=%s uploaded=100 seconds=0.01' "$status" ;;
+    '%{http_code}') printf '%s' "$status" ;;
+    *) printf '\n%s' "$status" ;;
+  esac
+fi
+`
+
+func TestGiteeMirrorRebuildsChecksumsWhenRemoteDigestDiffers(t *testing.T) {
+	harness := newGiteeMirrorHarness(t)
+	harness.seedInventory(t, harness.attachments, harness.attachments)
+	remoteChecksums := corruptGiteeChecksums(harness.checksums)
+	if len(remoteChecksums) != 171 || len(remoteChecksums) != len(harness.checksums) {
+		t.Fatalf("remote checksums fixture size=%d, want same 171-byte size as local", len(remoteChecksums))
+	}
+	harness.writeStateFile(t, "remote-checksums.txt", remoteChecksums)
+
+	output, err := harness.run(t)
+	if err != nil {
+		t.Fatalf("mirror script failed: %v\n%s", err, output)
+	}
+	calls := harness.calls(t)
+	for _, required := range []string{"--request DELETE", "attach_files/1", "upload-checksums.txt.json"} {
+		if !strings.Contains(calls, required) {
+			t.Fatalf("mirror calls missing %q: %s", required, calls)
+		}
+	}
+	if !strings.Contains(output, "按 ID 删除旧附件后重新上传") {
+		t.Fatalf("mirror output missing checksum rebuild: %s", output)
+	}
+	if !strings.Contains(output, "Gitee 镜像完成") {
+		t.Fatalf("mirror did not complete after checksum rebuild: %s", output)
+	}
+}
+
+func TestGiteeMirrorSkipsChecksumsOnlyWhenRemoteDigestMatches(t *testing.T) {
+	harness := newGiteeMirrorHarness(t)
+	harness.seedInventory(t, harness.attachments, harness.attachments)
+	harness.writeStateFile(t, "remote-checksums.txt", harness.checksums)
+
+	output, err := harness.run(t)
+	if err != nil {
+		t.Fatalf("mirror script failed: %v\n%s", err, output)
+	}
+	calls := harness.calls(t)
+	if strings.Contains(calls, "--request DELETE") {
+		t.Fatalf("matching checksums must not delete the remote attachment: %s", calls)
+	}
+	if strings.Contains(calls, "upload-") {
+		t.Fatalf("matching checksums must not be re-uploaded: %s", calls)
+	}
+	if !strings.Contains(output, "跳过上传：checksums.txt") {
+		t.Fatalf("mirror output missing checksum skip: %s", output)
+	}
+}
+
+func TestGiteeMirrorFailsWhenFinalChecksumsDigestDiffers(t *testing.T) {
+	harness := newGiteeMirrorHarness(t)
+	harness.seedInventory(t, nil, harness.attachments)
+	corrupted := corruptGiteeChecksums(harness.checksums)
+	harness.writeStateFile(t, "remote-checksums.txt", corrupted)
+	harness.writeStateFile(t, "corrupt-checksums.txt", corrupted)
+
+	output, err := harness.run(t, "TEST_UPLOAD_CORRUPTS_CHECKSUMS=1")
+	if err == nil {
+		t.Fatalf("mirror script unexpectedly succeeded with corrupt remote checksums:\n%s", output)
+	}
+	if !strings.Contains(output, "checksums.txt SHA-256 与本地不一致") {
+		t.Fatalf("mirror output missing final checksum rejection: %s", output)
+	}
+	if !strings.Contains(harness.calls(t), "upload-checksums.txt.json") {
+		t.Fatalf("mirror did not exercise checksums upload: %s", harness.calls(t))
+	}
+}
+
+type signalHandshakeResult struct {
+	exitCode int
+	signal   syscall.Signal
+	stdout   string
+	stderr   string
+}
+
+func runSignalHandshake(t *testing.T, name string, args, overrides []string, sig syscall.Signal, ready string) signalHandshakeResult {
+	t.Helper()
+	cmd := exec.Command(name, args...)
+	cmd.Env = envWithOverrides(overrides)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stdoutCh := make(chan []byte, 1)
+	go func() {
+		stdout, _ := io.ReadAll(stdoutPipe)
+		stdoutCh <- stdout
+	}()
+	reader := bufio.NewReader(stderrPipe)
+	var stderr bytes.Buffer
+	for {
+		line, readErr := reader.ReadString('\n')
+		stderr.WriteString(line)
+		if strings.TrimSpace(line) == ready {
+			break
+		}
+		if readErr != nil {
+			stdout := <-stdoutCh
+			_ = cmd.Wait()
+			t.Fatalf("脚本在握手 %q 前退出: %v\nstdout:\n%s\nstderr:\n%s", ready, readErr, stdout, stderr.String())
+		}
+	}
+	if err := syscall.Kill(-cmd.Process.Pid, sig); err != nil {
+		<-stdoutCh
+		_ = cmd.Wait()
+		t.Fatalf("向进程组发送 %v 失败: %v", sig, err)
+	}
+	stderrRestCh := make(chan []byte, 1)
+	go func() {
+		rest, _ := io.ReadAll(stderrPipe)
+		stderrRestCh <- rest
+	}()
+	stdout := <-stdoutCh
+	stderr.Write(<-stderrRestCh)
+	waitErr := cmd.Wait()
+	result := signalHandshakeResult{stdout: string(stdout), stderr: stderr.String()}
+	if waitErr == nil {
+		return result
+	}
+	exitErr, ok := waitErr.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("等待脚本进程失败: %v", waitErr)
+	}
+	status, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok {
+		t.Fatalf("无法读取脚本退出状态: %v", exitErr)
+	}
+	if status.Signaled() {
+		result.exitCode = -1
+		result.signal = status.Signal()
+	} else {
+		result.exitCode = status.ExitStatus()
+	}
+	return result
+}
+
+func TestGiteeMirrorSignalCleanup(t *testing.T) {
+	script, err := filepath.Abs(filepath.Join("..", "scripts", "mirror_gitee_release.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name     string
+		sig      syscall.Signal
+		exitCode int
+	}{
+		{name: "SIGINT", sig: syscall.SIGINT, exitCode: 130},
+		{name: "SIGTERM", sig: syscall.SIGTERM, exitCode: 143},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			assetsDir := filepath.Join(root, "assets")
+			binDir := filepath.Join(root, "bin")
+			tmpRoot := filepath.Join(root, "tmp")
+			for _, dir := range []string{assetsDir, binDir, tmpRoot} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeGiteeMirrorAssetFixture(t, assetsDir)
+			writeTestExecutable(t, filepath.Join(binDir, "curl"), `#!/bin/sh
+previous=''
+for argument do
+  if [ "$previous" = "--header" ]; then printf '%s\n' "${argument#@}" >"$TEST_AUTH_PATH_FILE"; fi
+  previous="$argument"
+done
+printf 'READY\n' >&2
+exec sleep 300
+`)
+			authPathFile := filepath.Join(root, "auth-path")
+			result := runSignalHandshake(t, "bash", []string{script, "v9.9.9", assetsDir}, []string{
+				"PATH=" + binDir + ":" + os.Getenv("PATH"),
+				"GITEE_TOKEN=" + giteeMirrorTestToken,
+				"TMPDIR=" + tmpRoot,
+				"TEST_AUTH_PATH_FILE=" + authPathFile,
+			}, test.sig, "READY")
+			if result.exitCode != test.exitCode {
+				t.Fatalf("signal exit code=%d signal=%v, want %d\nstdout:\n%s\nstderr:\n%s",
+					result.exitCode, result.signal, test.exitCode, result.stdout, result.stderr)
+			}
+			authPathBytes, err := os.ReadFile(authPathFile)
+			if err != nil {
+				t.Fatalf("read recorded auth header path: %v", err)
+			}
+			authPath := strings.TrimSpace(string(authPathBytes))
+			if _, err := os.Stat(authPath); !os.IsNotExist(err) {
+				t.Fatalf("认证头文件在信号清理后仍存在 %s: %v", authPath, err)
+			}
+			if _, err := os.Stat(filepath.Dir(authPath)); !os.IsNotExist(err) {
+				t.Fatalf("临时目录在信号清理后仍存在 %s: %v", filepath.Dir(authPath), err)
+			}
+			matches, err := filepath.Glob(filepath.Join(tmpRoot, "weclaw-gitee-mirror.*"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(matches) != 0 {
+				t.Fatalf("信号清理后残留临时目录: %v", matches)
+			}
+			if strings.Contains(result.stdout+result.stderr, giteeMirrorTestToken) {
+				t.Fatal("Gitee token leaked to signal cleanup output")
+			}
+		})
+	}
+}
+
+const releasePreCommitSignalStubs = `check_dependencies() { :; }
+check_clean_tree() { :; }
+verify_package() { :; }
+check_release_source() { :; }
+check_tag_available() { :; }
+`
+
+const releasePostCommitSignalStubs = releasePreCommitSignalStubs + `stage_release() { RELEASE_TAG_CREATED=1; RELEASE_TAG_PUSHED=1; RELEASE_DRAFT_ATTEMPTED=1; RELEASE_ID=42; }
+verify_release_assets() { :; }
+verify_update_smoke() { :; }
+promote_release() { :; }
+verify_release() { :; }
+mirror_gitee_release() {
+  printf 'COMMITTED\n' >&2
+  kill -s "$TEST_RELEASE_SIGNAL" $$
+  printf 'SIGNAL_IGNORED\n' >&2
+  exit 0
+}
+`
+
+func writeReleaseSignalHarness(t *testing.T, script, path, functions string) {
+	t.Helper()
+	harness := "set -euo pipefail\n" +
+		"export WECLAW_RELEASE_SOURCE_ONLY=1\n" +
+		"source " + shellQuote(script) + "\n" +
+		functions +
+		"main publish v9.9.9\n"
+	if err := os.WriteFile(path, []byte(harness), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReleaseScriptSignalCleanup(t *testing.T) {
+	script := releaseScriptPath(t)
+	tests := []struct {
+		name     string
+		sig      syscall.Signal
+		exitCode int
+	}{
+		{name: "pre-commit SIGINT", sig: syscall.SIGINT, exitCode: 130},
+		{name: "pre-commit SIGTERM", sig: syscall.SIGTERM, exitCode: 143},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			binDir := filepath.Join(root, "bin")
+			if err := os.MkdirAll(binDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			callsPath := filepath.Join(root, "calls")
+			harnessPath := filepath.Join(root, "harness.sh")
+			writeReleaseSignalHarness(t, script, harnessPath, releasePreCommitSignalStubs)
+			writeTestExecutable(t, filepath.Join(binDir, "git"), `#!/bin/sh
+printf 'GIT:%s\n' "$*" >>"$TEST_CALLS"
+exit 0
+`)
+			writeTestExecutable(t, filepath.Join(binDir, "gh"), `#!/bin/sh
+printf 'GH:%s\n' "$*" >>"$TEST_CALLS"
+case "$*" in
+  "release create"*) printf 'READY\n' >&2; exec sleep 300 ;;
+  "api --paginate"*) printf '42\n' ;;
+esac
+exit 0
+`)
+			result := runSignalHandshake(t, "bash", []string{harnessPath}, []string{
+				"PATH=" + binDir + ":" + os.Getenv("PATH"),
+				"TEST_CALLS=" + callsPath,
+			}, test.sig, "READY")
+			if result.exitCode != test.exitCode {
+				t.Fatalf("signal exit code=%d signal=%v, want %d\nstdout:\n%s\nstderr:\n%s",
+					result.exitCode, result.signal, test.exitCode, result.stdout, result.stderr)
+			}
+			calls, err := os.ReadFile(callsPath)
+			if err != nil {
+				t.Fatalf("read rollback calls: %v", err)
+			}
+			for _, required := range []string{
+				"GH:api --method DELETE repos/TingRuDeng/weclaw/releases/42",
+				"GIT:push origin --delete v9.9.9",
+				"GIT:tag -d v9.9.9",
+			} {
+				if !strings.Contains(string(calls), required) {
+					t.Fatalf("signal cleanup missing %q: %s", required, calls)
+				}
+			}
+		})
+	}
+}
+
+func TestReleaseScriptCommittedReleaseIgnoresSignals(t *testing.T) {
+	script := releaseScriptPath(t)
+	tests := []struct {
+		name     string
+		signal   string
+		exitCode int
+		wantSign syscall.Signal
+	}{
+		{name: "SIGINT", signal: "INT", exitCode: 130, wantSign: syscall.SIGINT},
+		{name: "SIGTERM", signal: "TERM", exitCode: 143, wantSign: syscall.SIGTERM},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			binDir := filepath.Join(root, "bin")
+			if err := os.MkdirAll(binDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			callsPath := filepath.Join(root, "calls")
+			harnessPath := filepath.Join(root, "harness.sh")
+			writeReleaseSignalHarness(t, script, harnessPath, releasePostCommitSignalStubs)
+			cmd := exec.Command("bash", harnessPath)
+			cmd.Env = envWithOverrides([]string{
+				"PATH=" + binDir + ":" + os.Getenv("PATH"),
+				"TEST_CALLS=" + callsPath,
+				"TEST_RELEASE_SIGNAL=" + test.signal,
+			})
+			output, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("committed release signal must terminate the process\n%s", output)
+			}
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok {
+				t.Fatalf("等待发布脚本进程失败: %v", err)
+			}
+			status, ok := exitErr.Sys().(syscall.WaitStatus)
+			if !ok {
+				t.Fatalf("无法读取发布脚本退出状态: %v", exitErr)
+			}
+			if !status.Signaled() && status.ExitStatus() != test.exitCode {
+				t.Fatalf("committed release signal exit code=%d, want %d\n%s", status.ExitStatus(), test.exitCode, output)
+			}
+			if status.Signaled() && status.Signal() != test.wantSign {
+				t.Fatalf("committed release terminated by %v, want %v\n%s", status.Signal(), test.wantSign, output)
+			}
+			if !strings.Contains(string(output), "COMMITTED") {
+				t.Fatalf("release did not reach the committed release path before the signal: %s", output)
+			}
+			if strings.Contains(string(output), "SIGNAL_IGNORED") || strings.Contains(string(output), "发布完成") {
+				t.Fatalf("committed release signal must terminate the release script: %s", output)
+			}
+			if calls, err := os.ReadFile(callsPath); err == nil && strings.TrimSpace(string(calls)) != "" {
+				t.Fatalf("committed release must not run rollback commands after signal: %s", calls)
+			}
+			if strings.Contains(string(output), "发布事务失败") {
+				t.Fatalf("committed release must not roll back after signal: %s", output)
+			}
+		})
+	}
+}
+
+func writeTestExecutable(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func envWithOverrides(overrides []string) []string {
+	keys := make(map[string]bool, len(overrides))
+	for _, entry := range overrides {
+		if index := strings.IndexByte(entry, '='); index >= 0 {
+			keys[entry[:index]] = true
+		}
+	}
+	env := make([]string, 0, len(os.Environ())+len(overrides))
+	for _, entry := range os.Environ() {
+		if index := strings.IndexByte(entry, '='); index >= 0 && keys[entry[:index]] {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env, overrides...)
+}
+
+func TestGiteeMirrorChecksumDownloadUsesNoAuthorizationAndFollowsRedirect(t *testing.T) {
+	harness := newGiteeMirrorHarness(t)
+	harness.seedInventory(t, harness.attachments, harness.attachments)
+	harness.writeStateFile(t, "remote-checksums.txt", harness.checksums)
+
+	output, err := harness.run(t, "TEST_DOWNLOAD_REDIRECT=1")
+	if err != nil {
+		t.Fatalf("mirror script failed: %v\n%s", err, output)
+	}
+	calls := harness.calls(t)
+	var downloadLine string
+	for _, line := range strings.Split(calls, "\n") {
+		if strings.Contains(line, "https://gitee.test/download/checksums.txt") {
+			downloadLine = line
+			break
+		}
+	}
+	if downloadLine == "" {
+		t.Fatalf("no public checksums download call: %s", calls)
+	}
+	if strings.Contains(downloadLine, "--header") || strings.Contains(downloadLine, "Authorization") {
+		t.Fatalf("public download leaked authorization header: %s", downloadLine)
+	}
+	if !strings.Contains(downloadLine, "-sSL") {
+		t.Fatalf("public download did not follow redirects: %s", downloadLine)
+	}
+}
+
+func TestGiteeMirrorChecksumDownloadFailureKeepsRemoteAttachment(t *testing.T) {
+	for _, status := range []string{"302", "304", "500"} {
+		status := status
+		t.Run(status, func(t *testing.T) {
+			harness := newGiteeMirrorHarness(t)
+			harness.seedInventory(t, harness.attachments, harness.attachments)
+			harness.writeStateFile(t, "remote-checksums.txt", harness.checksums)
+
+			output, err := harness.run(t, "TEST_DOWNLOAD_STATUS="+status)
+			if err == nil {
+				t.Fatalf("mirror script must fail when checksums download returns HTTP %s:\n%s", status, output)
+			}
+			if !strings.Contains(output, "回拉 Gitee checksums.txt 失败，保留远端附件") ||
+				!strings.Contains(output, "HTTP "+status) {
+				t.Fatalf("mirror output missing HTTP %s download failure: %s", status, output)
+			}
+			if strings.Contains(harness.calls(t), "--request DELETE") {
+				t.Fatalf("download failure must not delete the remote attachment: %s", harness.calls(t))
+			}
+		})
+	}
+}
+
+// TestGiteeMirrorUsesSharedSHA256ToolSelection 验证脚本不再硬依赖 shasum，
+// 且清单校验与单文件摘要共用同一个工具探测 helper。
+func TestGiteeMirrorUsesSharedSHA256ToolSelection(t *testing.T) {
+	content, err := os.ReadFile(filepath.Join("..", "scripts", "mirror_gitee_release.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(content)
+	for _, required := range []string{
+		"sha256_tool()",
+		"sha256sum -c checksums.txt",
+		"sha256_check_manifest \"$ASSET_DIR\"",
+	} {
+		if !strings.Contains(script, required) {
+			t.Fatalf("mirror script missing %q", required)
+		}
+	}
+	if strings.Contains(script, "for command_name in git curl python3 shasum") {
+		t.Fatal("mirror script must not require shasum unconditionally")
+	}
 }

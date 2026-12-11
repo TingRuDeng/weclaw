@@ -259,6 +259,29 @@ func TestHandleCardActionEventKeepsPanelRecordWhenTaskCardUpdateFails(t *testing
 	}
 }
 
+func TestApprovalCardActionPendingPanelResponseOmitsCard(t *testing.T) {
+	adapter := NewAdapter(Credentials{AppID: "cli_a", AppSecret: "secret"})
+	panel := adapter.approvalCardActionResponse(parsedCardAction{
+		Status: approvalStatusPending,
+		Panel:  true,
+		Choice: "allow",
+	})
+	if panel == nil || panel.Toast == nil {
+		t.Fatalf("panel response=%#v, want toast", panel)
+	}
+	if panel.Card != nil {
+		t.Fatalf("panel pending response card=%#v, want omitted card", panel.Card)
+	}
+
+	standalone := adapter.approvalCardActionResponse(parsedCardAction{
+		Status: approvalStatusPending,
+		Choice: "allow",
+	})
+	if standalone == nil || standalone.Card == nil {
+		t.Fatalf("standalone response=%#v, want submitted card", standalone)
+	}
+}
+
 func TestApprovalPanelShowsWarningForUnconfirmedResult(t *testing.T) {
 	snapshot := approvalPanelSnapshot{Items: []approvalPanelItem{{
 		Key: "approval-key-1", Choice: "allow", Label: "允许本次", Status: approvalStatusUnconfirmed,

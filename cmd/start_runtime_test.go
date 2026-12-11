@@ -291,7 +291,11 @@ func TestStopAllWeclawRemovesPidFileAfterProcessExit(t *testing.T) {
 	var signals []syscall.Signal
 
 	err := stopAllWeclawWithOps(stopProcessOps{
-		readPid: func() (int, error) { return 1234, nil },
+		readState: func() (runtimeState, error) { return runtimeState{PID: 1234}, nil },
+		verifyProcessIdentity: func(runtimeState) (processIdentityInfo, error) {
+			return processIdentityInfo{UID: uint32(os.Geteuid()), Exe: "/opt/weclaw/weclaw", StartedAt: time.Now()}, nil
+		},
+		verifyProcessIdentityAfter: func(runtimeState, processIdentityInfo) error { return nil },
 		processExists: func(pid int) bool {
 			if pid != 1234 {
 				t.Fatalf("processExists pid=%d, want 1234", pid)
@@ -334,7 +338,11 @@ func TestStopAllWeclawKillsProcessGroupAfterGracefulTimeout(t *testing.T) {
 	var groupSignals []syscall.Signal
 
 	err := stopAllWeclawWithOps(stopProcessOps{
-		readPid: func() (int, error) { return 1234, nil },
+		readState: func() (runtimeState, error) { return runtimeState{PID: 1234}, nil },
+		verifyProcessIdentity: func(runtimeState) (processIdentityInfo, error) {
+			return processIdentityInfo{UID: uint32(os.Geteuid()), Exe: "/opt/weclaw/weclaw", StartedAt: time.Now()}, nil
+		},
+		verifyProcessIdentityAfter: func(runtimeState, processIdentityInfo) error { return nil },
 		processExists: func(int) bool {
 			existsChecks++
 			return existsChecks <= gracefulStopChecks+1
@@ -370,10 +378,14 @@ func TestStopAllWeclawKillsProcessGroupAfterGracefulTimeout(t *testing.T) {
 
 func TestStopAllWeclawKeepsPidFileWhenProcessSurvivesKill(t *testing.T) {
 	err := stopAllWeclawWithOps(stopProcessOps{
-		readPid:            func() (int, error) { return 1234, nil },
-		processExists:      func(int) bool { return true },
-		signalPID:          func(int, syscall.Signal) error { return nil },
-		signalProcessGroup: func(int, syscall.Signal) error { return nil },
+		readState: func() (runtimeState, error) { return runtimeState{PID: 1234}, nil },
+		verifyProcessIdentity: func(runtimeState) (processIdentityInfo, error) {
+			return processIdentityInfo{UID: uint32(os.Geteuid()), Exe: "/opt/weclaw/weclaw", StartedAt: time.Now()}, nil
+		},
+		verifyProcessIdentityAfter: func(runtimeState, processIdentityInfo) error { return nil },
+		processExists:              func(int) bool { return true },
+		signalPID:                  func(int, syscall.Signal) error { return nil },
+		signalProcessGroup:         func(int, syscall.Signal) error { return nil },
 		removePIDFile: func() error {
 			t.Fatal("进程仍存在时不应删除 pid 文件")
 			return nil
@@ -389,10 +401,14 @@ func TestStopAllWeclawKeepsPidFileWhenProcessSurvivesKill(t *testing.T) {
 func TestStopAllWeclawRemovesStalePidFile(t *testing.T) {
 	removed := false
 	err := stopAllWeclawWithOps(stopProcessOps{
-		readPid:            func() (int, error) { return 1234, nil },
-		processExists:      func(int) bool { return false },
-		signalPID:          func(int, syscall.Signal) error { return errors.New("不应发送信号") },
-		signalProcessGroup: func(int, syscall.Signal) error { return errors.New("不应发送信号") },
+		readState: func() (runtimeState, error) { return runtimeState{PID: 1234}, nil },
+		verifyProcessIdentity: func(runtimeState) (processIdentityInfo, error) {
+			return processIdentityInfo{UID: uint32(os.Geteuid()), Exe: "/opt/weclaw/weclaw", StartedAt: time.Now()}, nil
+		},
+		verifyProcessIdentityAfter: func(runtimeState, processIdentityInfo) error { return nil },
+		processExists:              func(int) bool { return false },
+		signalPID:                  func(int, syscall.Signal) error { return errors.New("不应发送信号") },
+		signalProcessGroup:         func(int, syscall.Signal) error { return errors.New("不应发送信号") },
 		removePIDFile: func() error {
 			removed = true
 			return nil
@@ -426,10 +442,14 @@ func TestStopAllWeclawDoesNotSignalWhenRuntimeLockIsFree(t *testing.T) {
 	removed := false
 	signaled := false
 	err := stopAllWeclawWithOps(stopProcessOps{
-		readPid:         func() (int, error) { return 1234, nil },
-		processExists:   func(int) bool { return true },
-		runtimeLockBusy: func() bool { return false },
-		signalPID:       func(int, syscall.Signal) error { signaled = true; return nil },
+		readState: func() (runtimeState, error) { return runtimeState{PID: 1234}, nil },
+		verifyProcessIdentity: func(runtimeState) (processIdentityInfo, error) {
+			return processIdentityInfo{UID: uint32(os.Geteuid()), Exe: "/opt/weclaw/weclaw", StartedAt: time.Now()}, nil
+		},
+		verifyProcessIdentityAfter: func(runtimeState, processIdentityInfo) error { return nil },
+		processExists:              func(int) bool { return true },
+		runtimeLockBusy:            func() bool { return false },
+		signalPID:                  func(int, syscall.Signal) error { signaled = true; return nil },
 		signalProcessGroup: func(int, syscall.Signal) error {
 			signaled = true
 			return nil
@@ -449,6 +469,271 @@ func TestStopAllWeclawDoesNotSignalWhenRuntimeLockIsFree(t *testing.T) {
 	}
 	if !removed {
 		t.Fatal("runtime lock 已释放时应清理陈旧 pid 文件")
+	}
+}
+
+// TestStopAndDaemonTimeoutBudgetsDoNotInvert 验证等待预算严格覆盖恢复与关闭预算。
+func TestStopAndDaemonTimeoutBudgetsDoNotInvert(t *testing.T) {
+	const recoveryBudget = 2 * time.Minute
+	if daemonReadyTimeout <= recoveryBudget {
+		t.Fatalf("daemonReadyTimeout=%s, want > recovery budget %s", daemonReadyTimeout, recoveryBudget)
+	}
+	if gracefulStopTimeout <= defaultRuntimeShutdownTimeout {
+		t.Fatalf("gracefulStopTimeout=%s, want > shutdown timeout %s", gracefulStopTimeout, defaultRuntimeShutdownTimeout)
+	}
+	if got := time.Duration(gracefulStopChecks) * gracefulStopInterval; got != gracefulStopTimeout {
+		t.Fatalf("graceful stop polling=%s, want %s", got, gracefulStopTimeout)
+	}
+}
+
+// TestInspectProcessIdentityCurrentProcess 验证平台内核读取路径对当前进程可用，
+// 测试不依赖 /bin/ps 或外部命令。
+func TestInspectProcessIdentityCurrentProcess(t *testing.T) {
+	info, err := inspectProcessIdentityByPID(os.Getpid())
+	if err != nil {
+		t.Fatalf("inspectProcessIdentityByPID: %v", err)
+	}
+	if info.UID != uint32(os.Geteuid()) {
+		t.Fatalf("UID=%d, want %d", info.UID, os.Geteuid())
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	if !sameExecutablePath(exe, info.Exe) {
+		t.Fatalf("Exe=%q, want %q", info.Exe, exe)
+	}
+	if info.StartedAt.IsZero() || time.Since(info.StartedAt) < 0 {
+		t.Fatalf("StartedAt=%s, want past process start time", info.StartedAt)
+	}
+}
+
+// TestStopAllWeclawRefusesSignalWhenIdentityMismatch 验证身份核验失败时不发送
+// SIGTERM、保留 pid 文件并返回可诊断错误。
+func TestStopAllWeclawRefusesSignalWhenIdentityMismatch(t *testing.T) {
+	wantErr := errors.New("可执行文件不匹配")
+	signaled := false
+	removed := false
+	verifyCalls := 0
+	err := stopAllWeclawWithOps(stopProcessOps{
+		readState: func() (runtimeState, error) {
+			return runtimeState{PID: 1234, Exe: "/opt/weclaw/weclaw"}, nil
+		},
+		verifyProcessIdentity: func(runtimeState) (processIdentityInfo, error) {
+			verifyCalls++
+			return processIdentityInfo{}, wantErr
+		},
+		processExists: func(int) bool { return true },
+		signalPID: func(int, syscall.Signal) error {
+			signaled = true
+			return nil
+		},
+		signalProcessGroup: func(int, syscall.Signal) error {
+			signaled = true
+			return nil
+		},
+		removePIDFile: func() error {
+			removed = true
+			return nil
+		},
+		sleep: func(time.Duration) {},
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("stopAllWeclawWithOps error=%v, want identity mismatch", err)
+	}
+	if signaled || removed || verifyCalls != 1 {
+		t.Fatalf("signaled=%t removed=%t verifyCalls=%d, want no signal and kept pid file", signaled, removed, verifyCalls)
+	}
+}
+
+// TestStopAllWeclawSecondIdentityCheckBlocksSIGKILL 验证宽限期结束后重新核验身份，
+// 身份变化时不再发送 SIGKILL 且保留 pid 文件。
+func TestStopAllWeclawSecondIdentityCheckBlocksSIGKILL(t *testing.T) {
+	wantErr := errors.New("PID 已复用")
+	verifyCalls := 0
+	var pidSignals []syscall.Signal
+	var groupSignals []syscall.Signal
+	removed := false
+	err := stopAllWeclawWithOps(stopProcessOps{
+		readState: func() (runtimeState, error) {
+			return runtimeState{PID: 1234, Exe: "/opt/weclaw/weclaw"}, nil
+		},
+		verifyProcessIdentity: func(runtimeState) (processIdentityInfo, error) {
+			verifyCalls++
+			return processIdentityInfo{UID: uint32(os.Geteuid()), Exe: "/opt/weclaw/weclaw", StartedAt: time.Now()}, nil
+		},
+		verifyProcessIdentityAfter: func(runtimeState, processIdentityInfo) error {
+			verifyCalls++
+			return wantErr
+		},
+		processExists: func(int) bool { return true },
+		signalPID: func(_ int, sig syscall.Signal) error {
+			pidSignals = append(pidSignals, sig)
+			return nil
+		},
+		signalProcessGroup: func(_ int, sig syscall.Signal) error {
+			groupSignals = append(groupSignals, sig)
+			return nil
+		},
+		removePIDFile: func() error {
+			removed = true
+			return nil
+		},
+		sleep: func(time.Duration) {},
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("stopAllWeclawWithOps error=%v, want second identity failure", err)
+	}
+	if verifyCalls != 2 {
+		t.Fatalf("verifyCalls=%d, want 2", verifyCalls)
+	}
+	if len(pidSignals) != 1 || pidSignals[0] != syscall.SIGTERM {
+		t.Fatalf("pidSignals=%v, want only initial SIGTERM", pidSignals)
+	}
+	if len(groupSignals) != 0 || removed {
+		t.Fatalf("groupSignals=%v removed=%t, want no SIGKILL and kept pid file", groupSignals, removed)
+	}
+}
+
+func TestVerifyProcessIdentityMatchesKernelIdentity(t *testing.T) {
+	uid := uint32(os.Geteuid())
+	now := time.Now()
+	state := runtimeState{PID: 42, Exe: "/opt/weclaw/weclaw", StartedAt: now}
+	info := processIdentityInfo{
+		UID:       uid,
+		Name:      "weclaw",
+		Exe:       "/opt/weclaw/weclaw",
+		StartedAt: now.Add(time.Millisecond),
+	}
+	if err := verifyProcessIdentityWith(state, func(int) (processIdentityInfo, error) {
+		return info, nil
+	}, uid); err != nil {
+		t.Fatalf("verifyProcessIdentityWith error=%v", err)
+	}
+}
+
+// TestVerifyProcessIdentityKeepsLegacyPidCompatibility 验证旧版纯数字 PID 文件
+// 必须读到可信的 weclaw 可执行路径，不能只凭 comm 名称放行。
+func TestVerifyProcessIdentityKeepsLegacyPidCompatibility(t *testing.T) {
+	uid := uint32(os.Geteuid())
+	state := runtimeState{PID: 42}
+	if err := verifyProcessIdentityWith(state, func(int) (processIdentityInfo, error) {
+		return processIdentityInfo{UID: uid, Name: "weclaw", Exe: "/opt/weclaw/weclaw"}, nil
+	}, uid); err != nil {
+		t.Fatalf("legacy weclaw executable rejected: %v", err)
+	}
+	if err := verifyProcessIdentityWith(state, func(int) (processIdentityInfo, error) {
+		return processIdentityInfo{UID: uid, Name: "weclaw-evil", Exe: "/tmp/evil"}, nil
+	}, uid); err == nil {
+		t.Fatal("legacy pid with unmatched executable must be rejected")
+	}
+	if err := verifyProcessIdentityWith(state, func(int) (processIdentityInfo, error) {
+		return processIdentityInfo{UID: uid, Name: "weclaw"}, nil
+	}, uid); err == nil {
+		t.Fatal("legacy pid without readable executable path must be rejected")
+	}
+}
+
+// TestVerifyProcessIdentityRejectsCommLieWithMismatchedExe 验证即使 comm 伪装成
+// weclaw-*，已读到的真实可执行路径不匹配时仍必须拒绝。
+func TestVerifyProcessIdentityRejectsCommLieWithMismatchedExe(t *testing.T) {
+	uid := uint32(os.Geteuid())
+	state := runtimeState{PID: 42, Exe: "/opt/weclaw/weclaw", StartedAt: time.Now()}
+	err := verifyProcessIdentityWith(state, func(int) (processIdentityInfo, error) {
+		return processIdentityInfo{
+			UID: uid, Name: "weclaw-helper", Exe: "/tmp/weclaw-helper", StartedAt: state.StartedAt,
+		}, nil
+	}, uid)
+	if err == nil {
+		t.Fatal("comm prefix must not bypass a mismatched executable path")
+	}
+}
+
+// TestVerifyProcessIdentityAfterGraceRejectsPIDReuse 验证宽限期内 PID 换主时，
+// 第二次强杀核验会因可执行路径或内核启动时间变化而阻断。
+func TestVerifyProcessIdentityAfterGraceRejectsPIDReuse(t *testing.T) {
+	uid := uint32(os.Geteuid())
+	startedAt := time.Now().Add(-time.Minute)
+	state := runtimeState{PID: 42, Exe: "/opt/weclaw/weclaw", KernelStartedAt: startedAt}
+	first := processIdentityInfo{UID: uid, Exe: "/opt/weclaw/weclaw", StartedAt: startedAt}
+
+	err := verifyProcessIdentityAfterGraceWith(state, first, func(int) (processIdentityInfo, error) {
+		return processIdentityInfo{UID: uid, Exe: "/tmp/other", StartedAt: startedAt}, nil
+	}, uid)
+	if err == nil || !strings.Contains(err.Error(), "可执行文件") {
+		t.Fatalf("changed executable error=%v, want rejection", err)
+	}
+	err = verifyProcessIdentityAfterGraceWith(state, first, func(int) (processIdentityInfo, error) {
+		return processIdentityInfo{UID: uid, Exe: "/opt/weclaw/weclaw", StartedAt: startedAt.Add(time.Second)}, nil
+	}, uid)
+	if err == nil || !strings.Contains(err.Error(), "启动时间") {
+		t.Fatalf("changed start time error=%v, want rejection", err)
+	}
+	if err := verifyProcessIdentityAfterGraceWith(state, first, func(int) (processIdentityInfo, error) {
+		return first, nil
+	}, uid); err != nil {
+		t.Fatalf("unchanged identity rejected: %v", err)
+	}
+}
+
+// TestKernelStartTimeLongUptimeDoesNotOverflow 验证长 uptime 的 tick 换算不再溢出 int64。
+func TestKernelStartTimeLongUptimeDoesNotOverflow(t *testing.T) {
+	boot := time.Unix(1700000000, 0)
+	const days = 3 * 365
+	const linuxClockTicks = 100
+	ticks := uint64(days*24*60*60) * linuxClockTicks
+	got := kernelStartTime(boot, ticks, linuxClockTicks)
+	want := boot.Add(days * 24 * time.Hour)
+	if !got.Equal(want) {
+		t.Fatalf("kernel start=%s, want %s", got.Format(time.RFC3339Nano), want.Format(time.RFC3339Nano))
+	}
+}
+
+// TestVerifyProcessIdentityAcceptsSlowPreflight 验证慢预检后写出的 StartedAt
+// 与内核启动时间偏差很大时，同源 KernelStartedAt 仍能让服务正常通过核验。
+func TestVerifyProcessIdentityAcceptsSlowPreflight(t *testing.T) {
+	uid := uint32(os.Geteuid())
+	kernelStartedAt := time.Now().Add(-2 * time.Minute)
+	state := runtimeState{
+		PID: 42, Exe: "/opt/weclaw/weclaw",
+		StartedAt: kernelStartedAt.Add(2 * time.Minute), KernelStartedAt: kernelStartedAt,
+	}
+	if err := verifyProcessIdentityWith(state, func(int) (processIdentityInfo, error) {
+		return processIdentityInfo{UID: uid, Exe: state.Exe, StartedAt: kernelStartedAt}, nil
+	}, uid); err != nil {
+		t.Fatalf("slow preflight identity rejected: %v", err)
+	}
+}
+
+func TestVerifyProcessIdentityRejectsDifferentUserAndStartTime(t *testing.T) {
+	uid := uint32(os.Geteuid())
+	state := runtimeState{PID: 42, Exe: "/opt/weclaw/weclaw", StartedAt: time.Now()}
+	err := verifyProcessIdentityWith(state, func(int) (processIdentityInfo, error) {
+		return processIdentityInfo{UID: uid + 1, Exe: state.Exe, StartedAt: state.StartedAt}, nil
+	}, uid)
+	if err == nil || !strings.Contains(err.Error(), "UID") {
+		t.Fatalf("UID mismatch error=%v, want rejection", err)
+	}
+	err = verifyProcessIdentityWith(state, func(int) (processIdentityInfo, error) {
+		return processIdentityInfo{UID: uid, Exe: state.Exe, StartedAt: state.StartedAt.Add(time.Minute)}, nil
+	}, uid)
+	if err == nil || !strings.Contains(err.Error(), "启动时间") {
+		t.Fatalf("start time mismatch error=%v, want rejection", err)
+	}
+}
+
+func TestVerifyProcessIdentityAcceptsReplacedBinaryDeletedSuffix(t *testing.T) {
+	uid := uint32(os.Geteuid())
+	state := runtimeState{PID: 42, Exe: "/opt/weclaw/weclaw", StartedAt: time.Now()}
+	err := verifyProcessIdentityWith(state, func(int) (processIdentityInfo, error) {
+		return processIdentityInfo{
+			UID:       uid,
+			Exe:       "/opt/weclaw/weclaw (deleted)",
+			StartedAt: state.StartedAt,
+		}, nil
+	}, uid)
+	if err != nil {
+		t.Fatalf("identity after replacement rejected: %v", err)
 	}
 }
 
@@ -1112,5 +1397,168 @@ func TestRunUntilShutdownRecordsHostPolicyFromCoordination(t *testing.T) {
 				t.Fatalf("stopHost=%v, want %v", decision.stopHost, test.wantStop)
 			}
 		})
+	}
+}
+
+// TestWriteCurrentRuntimeStateUsesKernelStartTime 验证运行态写入同源内核启动时间，
+// 慢预检不会让新记录与内核启动时间产生 >5s 偏差。
+func TestWriteCurrentRuntimeStateUsesKernelStartTime(t *testing.T) {
+	t.Setenv("WECLAW_HOME", t.TempDir())
+	kernel := currentProcessKernelStartedAt()
+	if kernel.IsZero() {
+		t.Skip("process kernel start time is unavailable in this environment")
+	}
+	if err := writeCurrentRuntimeState("foreground"); err != nil {
+		t.Fatalf("writeCurrentRuntimeState: %v", err)
+	}
+	state, err := readRuntimeState()
+	if err != nil {
+		t.Fatalf("readRuntimeState: %v", err)
+	}
+	if state.KernelStartedAt.IsZero() {
+		t.Fatal("runtime state must record kernel_started_at")
+	}
+	for name, got := range map[string]time.Time{"started_at": state.StartedAt, "kernel_started_at": state.KernelStartedAt} {
+		delta := got.Sub(kernel)
+		if delta < 0 {
+			delta = -delta
+		}
+		if delta > processKernelStartTimeTolerance {
+			t.Fatalf("%s=%s differs from kernel start %s", name, got.Format(time.RFC3339Nano), kernel.Format(time.RFC3339Nano))
+		}
+	}
+}
+
+// TestIsWeclawExecutablePathStripsDeletedSuffixAndRejectsLookalikes 验证原子替换后的
+// " (deleted)" 路径仍被识别，同时拒绝仅同名开头的无关程序。
+func TestIsWeclawExecutablePathStripsDeletedSuffixAndRejectsLookalikes(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"/usr/local/bin/weclaw", true},
+		{"/usr/local/bin/weclaw (deleted)", true},
+		{"/usr/local/bin/weclaw.exe", true},
+		{"/usr/local/bin/weclaw_darwin_arm64", true},
+		{"/usr/local/bin/weclaw-linux-amd64", true},
+		{"/usr/local/bin/weclaw_darwin_arm64 (deleted)", true},
+		{"/usr/local/bin/weclaw-helper", false},
+		{"/usr/local/bin/weclaw_other", false},
+		{"/usr/local/bin/weclaw_evil_amd64", false},
+		{"/usr/local/bin/weclaw_darwin_riscv64", false},
+	}
+	for _, tc := range cases {
+		if got := isWeclawExecutablePath(tc.path); got != tc.want {
+			t.Fatalf("isWeclawExecutablePath(%q)=%v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+// TestWriteCurrentRuntimeStateLeavesKernelStartZeroWhenUnavailable 验证内核启动时间
+// 读取失败时不把 time.Now() 冒充为 KernelStartedAt。
+func TestWriteCurrentRuntimeStateLeavesKernelStartZeroWhenUnavailable(t *testing.T) {
+	original := inspectProcessIdentity
+	inspectProcessIdentity = func(int) (processIdentityInfo, error) {
+		return processIdentityInfo{}, errors.New("inspect failed")
+	}
+	t.Cleanup(func() { inspectProcessIdentity = original })
+	t.Setenv("WECLAW_HOME", t.TempDir())
+
+	if err := writeCurrentRuntimeState("foreground"); err != nil {
+		t.Fatalf("writeCurrentRuntimeState: %v", err)
+	}
+	state, err := readRuntimeState()
+	if err != nil {
+		t.Fatalf("readRuntimeState: %v", err)
+	}
+	if !state.KernelStartedAt.IsZero() {
+		t.Fatalf("KernelStartedAt=%s, want zero when kernel start is unavailable", state.KernelStartedAt.Format(time.RFC3339Nano))
+	}
+	if state.StartedAt.IsZero() {
+		t.Fatal("StartedAt must fall back to a non-zero timestamp")
+	}
+}
+
+// TestVerifyProcessIdentityAfterGraceRejectsTickDifference 验证 SIGKILL 前复核
+// 要求内核启动时间精确相等，相邻 1 tick 的差异也会被拒绝。
+func TestVerifyProcessIdentityAfterGraceRejectsTickDifference(t *testing.T) {
+	uid := uint32(os.Geteuid())
+	startedAt := time.Now()
+	state := runtimeState{PID: 42, Exe: "/opt/weclaw/weclaw", KernelStartedAt: startedAt}
+	first := processIdentityInfo{UID: uid, Exe: "/opt/weclaw/weclaw", StartedAt: startedAt}
+	err := verifyProcessIdentityAfterGraceWith(state, first, func(int) (processIdentityInfo, error) {
+		return processIdentityInfo{UID: uid, Exe: "/opt/weclaw/weclaw", StartedAt: startedAt.Add(10 * time.Millisecond)}, nil
+	}, uid)
+	if err == nil || !strings.Contains(err.Error(), "启动时间") {
+		t.Fatalf("tick difference error=%v, want rejection", err)
+	}
+}
+
+// TestWaitDaemonReadyPipeReturnsOnSignal 验证就绪等待可被终止信号打断，
+// 而不是一直阻塞到超时。
+func TestWaitDaemonReadyPipeReturnsOnSignal(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	signals := make(chan os.Signal, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- waitDaemonReadyPipeWithSignals(r, 1234, 5*time.Second, signals)
+	}()
+	signals <- syscall.SIGTERM
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), syscall.SIGTERM.String()) {
+			t.Fatalf("wait error=%v, want SIGTERM interruption", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("waitDaemonReadyPipeWithSignals did not return after signal")
+	}
+}
+
+// TestAbortDaemonStartupKillsChildAndRemovesState 验证启动失败清理会终止子进程、
+// 回收等待并删除该 PID 的运行态文件。
+func TestAbortDaemonStartupKillsChildAndRemovesState(t *testing.T) {
+	t.Setenv("WECLAW_HOME", t.TempDir())
+	cmd := exec.Command(os.Args[0], "-test.run=^TestDaemonStartupCleanupHelper$")
+	cmd.Env = append(os.Environ(), "WECLAW_TEST_DAEMON_STARTUP_SLEEP=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper: %v", err)
+	}
+	pid := cmd.Process.Pid
+	if err := writeRuntimeState(runtimeState{PID: pid, Exe: "/tmp/weclaw", StartedAt: time.Now()}); err != nil {
+		t.Fatalf("write runtime state: %v", err)
+	}
+
+	abortDaemonStartup(cmd, pid)
+
+	if cmd.ProcessState == nil {
+		t.Fatal("child process was not waited")
+	}
+	if _, err := readRuntimeState(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("runtime state still present after cleanup: %v", err)
+	}
+}
+
+// TestDaemonStartupCleanupHelper 在设置了环境变量时作为阻塞子进程运行。
+func TestDaemonStartupCleanupHelper(t *testing.T) {
+	if os.Getenv("WECLAW_TEST_DAEMON_STARTUP_SLEEP") != "1" {
+		return
+	}
+	select {}
+}
+
+// TestNewInstalledDaemonCommandConfiguresCancel 验证独立启动器取消时先发 SIGTERM
+// 并保留回收窗口。
+func TestNewInstalledDaemonCommandConfiguresCancel(t *testing.T) {
+	cmd := newInstalledDaemonCommand(context.Background(), "/tmp/weclaw")
+	if cmd.Cancel == nil {
+		t.Fatal("installed daemon command must configure Cancel")
+	}
+	if cmd.WaitDelay != 5*time.Second {
+		t.Fatalf("WaitDelay=%s, want 5s", cmd.WaitDelay)
 	}
 }

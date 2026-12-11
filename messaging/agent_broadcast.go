@@ -142,20 +142,30 @@ func (h *Handler) beginBroadcastRuntime(req broadcastAgentsRequest, name string,
 // beginClaudeBroadcastRuntime 让 Claude ACP 广播与普通消息共享原子任务准入和单条暂存队列。
 func (h *Handler) beginClaudeBroadcastRuntime(req broadcastAgentsRequest, name string, ag agent.Agent, ctx context.Context, reply platform.Replier, results chan<- broadcastAgentResult) (broadcastAgentRuntime, bool) {
 	bindingKey := claudeBindingKey(req.routeUserID, name)
+	// 与普通入口保持 workspaceRegistry -> binding 的锁序；隐藏工作空间必须在建卡或排队前发现。
+	unlockRegistry := h.lockWorkspaceRegistryControl()
 	unlockBinding := h.lockAgentExecution(claudeBindingExecutionKey(bindingKey))
 	binding, bindingErr := h.ensureClaudeSessions().requireWritableBinding(bindingKey)
 	if bindingErr != nil {
 		unlockBinding()
+		unlockRegistry()
 		results <- newBroadcastAgentResult(req, name, renderFinalFailure("["+name+"] ", errors.New(renderClaudeBindingError(bindingErr))), false)
 		return broadcastAgentRuntime{}, false
 	}
 	bindingSnapshot := claudeTaskBindingSnapshot{SessionID: binding.SessionID, Revision: binding.Revision}
+	workspaceRoot := firstNonBlank(binding.WorkspaceRoot, h.claudeWorkspaceRootForUser(req.userID, name, ag))
+	if err := h.hiddenWorkspaceError(name, workspaceRoot, "cc"); err != nil {
+		unlockBinding()
+		unlockRegistry()
+		results <- newBroadcastAgentResult(req, name, err.Error(), false)
+		return broadcastAgentRuntime{}, false
+	}
 	key := h.agentExecutionKeyForRoute(req.userID, req.routeUserID, name, ag)
 	pendingOpts := agentTaskOptions{
 		ctx: req.ctx, platformName: req.platformName, accountID: req.accountID,
-		userID: req.userID, routeUserID: req.routeUserID, reply: reply,
+		userID: req.userID, routeUserID: req.routeUserID, routeIsGroup: req.routeIsGroup, reply: reply,
 		authorizedIdentity: req.authorizedIdentity,
-		agentName:          name, message: req.message, input: req.input, replyPrefix: "[" + name + "] ",
+		agentName:          name, message: req.message, input: cloneAgentMessageInput(req.input), replyPrefix: "[" + name + "] ",
 		agent: ag, progressCfg: h.resolveProgressConfigForAccount(req.platformName, req.accountID, name), trace: req.trace,
 	}
 	retainedForPending := false
@@ -166,10 +176,13 @@ func (h *Handler) beginClaudeBroadcastRuntime(req broadcastAgentsRequest, name s
 		pendingOpts.imageLeaseRetained = true
 	}
 	pending := pendingAgentTask{
-		message: req.message,
-		run:     func() { h.startAgentTask(pendingOpts) },
-		release: pendingOpts.releaseImageLease,
+		message:    req.message,
+		input:      cloneAgentMessageInput(pendingOpts.input),
+		imageLease: pendingOpts.imageLease,
+		run:        func() { h.startAgentTask(pendingOpts) },
+		release:    pendingOpts.releaseImageLease,
 	}
+	// 准入继续沿用普通入口的 registry -> binding 锁序，但在发卡和获取 execution 锁前释放。
 	admission := h.beginOrQueueClaudeTask(ctx, key, activeTaskMeta{
 		owner: req.userID, routeUserID: req.routeUserID, agentName: name, message: req.message,
 		writerPlatform: req.platformName, writerAccountID: req.accountID,
@@ -177,17 +190,19 @@ func (h *Handler) beginClaudeBroadcastRuntime(req broadcastAgentsRequest, name s
 		trace:              req.trace.WithSession(binding.SessionID), sessionID: binding.SessionID,
 	}, pending)
 	if admission.status != activeTaskStarted {
-		unlockBinding()
 		if admission.status != activeTaskQueued && retainedForPending {
 			pendingOpts.releaseImageLease()
 		}
-		h.replyBroadcastAdmission(req, name, admission.status, results)
+		unlockBinding()
+		unlockRegistry()
+		h.replyBroadcastAdmission(req, reply, name, key, admission.status, admission.task, false, results)
 		return broadcastAgentRuntime{}, false
 	}
+	unlockBinding()
+	unlockRegistry()
 	if retainedForPending {
 		pendingOpts.releaseImageLease()
 	}
-	unlockBinding()
 	unlock := h.lockAgentExecution(key)
 	finish := func() {
 		unlock()
@@ -197,7 +212,7 @@ func (h *Handler) beginClaudeBroadcastRuntime(req broadcastAgentsRequest, name s
 	}
 	return broadcastAgentRuntime{
 		ctx: admission.taskCtx, executionKey: key, claudeBinding: bindingSnapshot,
-		workspaceRoot: firstNonBlank(binding.WorkspaceRoot, h.claudeWorkspaceRootForUser(req.userID, name, ag)),
+		workspaceRoot: workspaceRoot,
 		activeTask:    admission.task, finishRuntime: finish,
 	}, true
 }
@@ -237,8 +252,9 @@ func (h *Handler) beginCodexBroadcastRuntimeAttempt(req broadcastAgentsRequest, 
 	defer func() { unlockControl() }()
 	taskOpts := codexAgentTaskOptions{
 		ctx: ctx, platform: req.platformName, accountID: req.accountID,
-		userID: req.userID, routeUserID: req.routeUserID, reply: reply,
-		agentName: name, message: req.message, clientID: req.clientID, messageKey: req.messageKey,
+		userID: req.userID, routeUserID: req.routeUserID, routeIsGroup: req.routeIsGroup, reply: reply,
+		agentName: name, message: req.message, input: cloneAgentMessageInput(req.input),
+		clientID: req.clientID, messageKey: req.messageKey,
 		replyPrefix: "[" + name + "] ", agent: ag,
 		progressCfg: h.resolveProgressConfigForAccount(req.platformName, req.accountID, name), route: route,
 		trace: req.trace.WithConversation(route.conversationID).WithThreadTurn(route.threadID, ""),
@@ -290,7 +306,7 @@ func (h *Handler) beginCodexBroadcastRuntimeAttempt(req broadcastAgentsRequest, 
 		if admission.status != activeTaskQueued && retainedForPending {
 			req.imageLease.release()
 		}
-		h.replyBroadcastAdmission(req, name, admission.status, results)
+		h.replyBroadcastAdmission(req, reply, name, key, admission.status, admission.task, true, results)
 		return broadcastAgentRuntime{}, false
 	}
 	if retainedForPending {
@@ -327,8 +343,8 @@ func (h *Handler) broadcastPendingCodexTask(
 ) pendingAgentTask {
 	return h.pendingCodexTask(codexAgentTaskOptions{
 		ctx: req.ctx, platform: req.platformName, accountID: req.accountID,
-		userID: req.userID, routeUserID: req.routeUserID, reply: reply,
-		agentName: name, message: req.message, input: req.input,
+		userID: req.userID, routeUserID: req.routeUserID, routeIsGroup: req.routeIsGroup, reply: reply,
+		agentName: name, message: req.message, input: cloneAgentMessageInput(req.input),
 		imageLease: req.imageLease, imageLeaseRetained: leaseRetained,
 		clientID: req.clientID, messageKey: req.messageKey,
 		replyPrefix: "[" + name + "] ", agent: ag,
@@ -337,7 +353,18 @@ func (h *Handler) broadcastPendingCodexTask(
 	})
 }
 
-func (h *Handler) replyBroadcastAdmission(req broadcastAgentsRequest, name string, status activeTaskAdmissionStatus, results chan<- broadcastAgentResult) {
+func (h *Handler) replyBroadcastAdmission(req broadcastAgentsRequest, reply platform.Replier, name string, executionKey string, status activeTaskAdmissionStatus, task *activeAgentTask, guideSupported bool, results chan<- broadcastAgentResult) {
+	if status == activeTaskQueued && task != nil {
+		// 广播排队与单任务一样使用会话范围的控制卡，群聊路由随 req.routeIsGroup 透传。
+		if h.sendPendingTaskControlCard(agentTaskAdmissionNotice{
+			ctx: req.ctx, platformName: req.platformName, accountID: req.accountID,
+			reply: reply, userID: req.userID, routeUserID: req.routeUserID, routeIsGroup: req.routeIsGroup,
+			agentName: name, executionKey: executionKey, task: task, guideSupported: guideSupported,
+		}) {
+			results <- newBroadcastAgentResult(req, name, "", true)
+			return
+		}
+	}
 	text := "当前任务已有一条暂存消息，请先处理后再发送。"
 	if status == activeTaskQueued {
 		text = queuedAgentMessage
@@ -451,6 +478,23 @@ func (h *Handler) executeBroadcastAgent(req broadcastAgentsRequest, name string,
 		conversationID: conversationID, onProgress: onProgressEvent,
 	})
 	if err != nil {
+		if errors.Is(err, agent.ErrCodexObserverDetached) {
+			// 观察端脱离只释放本地生命周期，不把共享 turn 标成终态，也不发送失败卡。
+			trace := req.trace
+			if runtime.activeTask != nil {
+				trace = runtime.activeTask.traceSnapshot()
+			}
+			h.recordTraceStage(trace, "task.observer_preserved", "detached", "observer detached without stopping shared Codex turn")
+			if progressSession != nil {
+				progressSession.stopBackground()
+			}
+			// 观察端脱离时撤销本地 pending 槽位，不把已撤权输入提升为下一条任务。
+			if runtime.activeTask != nil {
+				h.finishActiveTask(runtime.executionKey, runtime.activeTask)
+			}
+			results <- newBroadcastAgentResult(req, name, "", true)
+			return
+		}
 		if runtime.activeTask != nil && runtime.activeTask.stoppedByRequest(err) {
 			send(renderFinalStopped("["+name+"] "), false, true)
 			return

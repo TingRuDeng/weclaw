@@ -61,6 +61,14 @@ func (h *Handler) startAgentTask(opts agentTaskOptions) {
 	if strings.TrimSpace(opts.routeUserID) == "" {
 		opts.routeUserID = opts.userID
 	}
+	// 本次调用持有一个图片租约引用；只有成功交给运行任务或新 pending 时才取消 defer 释放。
+	opts.retainImageLease()
+	leaseHandedOff := false
+	defer func() {
+		if !leaseHandedOff {
+			opts.releaseImageLease()
+		}
+	}()
 	bindingKey := claudeBindingKey(opts.routeUserID, opts.agentName)
 	unlockRegistry := h.lockWorkspaceRegistryControl()
 	defer unlockRegistry()
@@ -90,11 +98,13 @@ func (h *Handler) startAgentTask(opts agentTaskOptions) {
 		agentName: opts.agentName, reply: opts.reply,
 	})
 	key := h.agentExecutionKeyForRoute(opts.userID, opts.routeUserID, opts.agentName, opts.agent)
-	opts.retainImageLease()
+	pendingOpts := opts
 	pending := pendingAgentTask{
-		message: opts.message,
-		run:     func() { h.startAgentTask(opts) },
-		release: opts.releaseImageLease,
+		message:    opts.message,
+		input:      cloneAgentMessageInput(opts.input),
+		imageLease: opts.imageLease,
+		run:        func() { h.startAgentTask(pendingOpts) },
+		release:    pendingOpts.releaseImageLease,
 	}
 	admission := h.beginOrQueueClaudeTask(agentCtx, key, activeTaskMeta{
 		owner: opts.userID, routeUserID: opts.routeUserID, agentName: opts.agentName, message: opts.message,
@@ -103,8 +113,8 @@ func (h *Handler) startAgentTask(opts agentTaskOptions) {
 		trace:              opts.trace.WithSession(opts.claudeBinding.SessionID), sessionID: opts.claudeBinding.SessionID,
 	}, pending)
 	if admission.status != activeTaskStarted {
-		if admission.status != activeTaskQueued {
-			opts.releaseImageLease()
+		if admission.status == activeTaskQueued {
+			leaseHandedOff = true
 		}
 		h.recordTaskAdmissionTrace(opts.trace, admission.status)
 		cancel()
@@ -115,6 +125,7 @@ func (h *Handler) startAgentTask(opts agentTaskOptions) {
 		}, admission.status)
 		return
 	}
+	leaseHandedOff = true
 	runtime := agentTaskRuntime{
 		opts: opts,
 		lifecycle: h.startAgentTaskLifecycle(agentTaskLifecycleOptions{

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/fastclaw-ai/weclaw/config"
@@ -229,7 +231,7 @@ func TestFinishUpdateRestartFailureRestoresPreviousVersionAndService(t *testing.
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("finishUpdate error=%v, want %v", err, wantErr)
 	}
-	wantCalls := []string{"apply", "prepare", "safe", "running", "stop", "start-new", "rollback", "running", "start-old"}
+	wantCalls := []string{"prepare", "safe", "apply", "running", "stop", "start-new", "rollback", "running", "start-old"}
 	if !reflect.DeepEqual(calls, wantCalls) {
 		t.Fatalf("calls=%v, want %v", calls, wantCalls)
 	}
@@ -238,8 +240,9 @@ func TestFinishUpdateRestartFailureRestoresPreviousVersionAndService(t *testing.
 	}
 }
 
-func TestFinishUpdatePreflightFailureRestoresPreviousBinary(t *testing.T) {
+func TestFinishUpdatePreflightFailureDoesNotReplaceBinary(t *testing.T) {
 	wantErr := errors.New("preflight failed")
+	applied := false
 	rolledBack := false
 	stopped := false
 	ops := updateCompletionOps{
@@ -256,14 +259,16 @@ func TestFinishUpdatePreflightFailureRestoresPreviousBinary(t *testing.T) {
 	err := finishUpdate(
 		context.Background(), "v0.1.1", "v0.1.2", true, false,
 		func(string) (updateTransaction, error) {
+			applied = true
 			return updateTransaction{rollback: func() error { rolledBack = true; return nil }}, nil
 		},
 		ops,
 		&bytes.Buffer{},
 	)
 
-	if !errors.Is(err, wantErr) || !rolledBack || stopped {
-		t.Fatalf("error=%v rolledBack=%t stopped=%t, want rollback before stop", err, rolledBack, stopped)
+	if !errors.Is(err, wantErr) || applied || rolledBack || stopped {
+		t.Fatalf("error=%v applied=%t rolledBack=%t stopped=%t, want preflight failure before replacement",
+			err, applied, rolledBack, stopped)
 	}
 }
 
@@ -296,5 +301,334 @@ func TestFinishUpdateWithoutRestartStillRollsBackPreflightFailure(t *testing.T) 
 
 	if !errors.Is(err, wantErr) || !rolledBack || committed {
 		t.Fatalf("error=%v rolledBack=%t committed=%t, want rollback without commit", err, rolledBack, committed)
+	}
+}
+
+// TestFinishUpdateRestartPreparesAndDrainsBeforeApplying 验证重启路径先完成启动
+// 预检与排空，再替换二进制，最后由安装目标的新二进制独立启动。
+func TestFinishUpdateRestartPreparesAndDrainsBeforeApplying(t *testing.T) {
+	var calls []string
+	committed := false
+	ops := updateCompletionOps{
+		prepare: func(context.Context) (preparedStart, error) {
+			calls = append(calls, "prepare")
+			return preparedStart{
+				cfg: config.DefaultConfig(),
+				run: func() error { calls = append(calls, "start-legacy"); return nil },
+			}, nil
+		},
+		ensureSafe: func(context.Context, bool, *config.Config) error {
+			calls = append(calls, "drain")
+			return nil
+		},
+		running: func() bool { calls = append(calls, "running"); return true },
+		stop:    func() error { calls = append(calls, "stop"); return nil },
+		out:     &bytes.Buffer{},
+	}
+	err := finishUpdate(
+		context.Background(), "v0.1.1", "v0.1.2", true, false,
+		func(string) (updateTransaction, error) {
+			calls = append(calls, "apply")
+			return updateTransaction{
+				commit: func() { calls = append(calls, "commit"); committed = true },
+				start: func(context.Context) error {
+					calls = append(calls, "start-installed")
+					return nil
+				},
+			}, nil
+		},
+		ops,
+		&bytes.Buffer{},
+	)
+	if err != nil {
+		t.Fatalf("finishUpdate error=%v", err)
+	}
+	want := []string{"prepare", "drain", "apply", "running", "stop", "start-installed", "commit"}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("calls=%v, want %v", calls, want)
+	}
+	if !committed {
+		t.Fatal("independent start success must commit the update")
+	}
+}
+
+// TestFinishUpdateRestartApplyFailureCancelsDrainWithoutStoppingService 验证替换
+// 失败时只恢复排空，不停止仍在运行的旧服务。
+func TestFinishUpdateRestartApplyFailureCancelsDrainWithoutStoppingService(t *testing.T) {
+	wantErr := errors.New("replace failed")
+	var calls []string
+	ops := updateCompletionOps{
+		prepare: func(context.Context) (preparedStart, error) {
+			calls = append(calls, "prepare")
+			return preparedStart{cfg: config.DefaultConfig()}, nil
+		},
+		ensureSafe: func(context.Context, bool, *config.Config) error {
+			calls = append(calls, "drain")
+			return nil
+		},
+		cancelDrain: func(context.Context, *config.Config) error {
+			calls = append(calls, "cancel")
+			return nil
+		},
+		running: func() bool { t.Fatal("apply failure must not inspect service"); return false },
+		stop:    func() error { t.Fatal("apply failure must not stop service"); return nil },
+		out:     &bytes.Buffer{},
+	}
+	err := finishUpdate(
+		context.Background(), "v0.1.1", "v0.1.2", true, false,
+		func(string) (updateTransaction, error) {
+			calls = append(calls, "apply")
+			return updateTransaction{}, wantErr
+		},
+		ops,
+		&bytes.Buffer{},
+	)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("finishUpdate error=%v, want %v", err, wantErr)
+	}
+	want := []string{"prepare", "drain", "apply", "cancel"}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("calls=%v, want %v", calls, want)
+	}
+}
+
+// TestFinishUpdateRestartCancelAfterApplyRollsBackAndCancelsDrain 验证 ctx 在替换后
+// 取消时恢复旧二进制并取消已开始的排空。
+func TestFinishUpdateRestartCancelAfterApplyRollsBackAndCancelsDrain(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var calls []string
+	committed := false
+	ops := updateCompletionOps{
+		prepare: func(context.Context) (preparedStart, error) {
+			calls = append(calls, "prepare")
+			return preparedStart{cfg: config.DefaultConfig()}, nil
+		},
+		ensureSafe: func(context.Context, bool, *config.Config) error {
+			calls = append(calls, "drain")
+			return nil
+		},
+		cancelDrain: func(context.Context, *config.Config) error {
+			calls = append(calls, "cancel")
+			return nil
+		},
+		running: func() bool { t.Fatal("canceled update must not inspect service"); return false },
+		stop:    func() error { t.Fatal("canceled update must not stop service"); return nil },
+		out:     &bytes.Buffer{},
+	}
+	err := finishUpdate(
+		ctx, "v0.1.1", "v0.1.2", true, false,
+		func(string) (updateTransaction, error) {
+			calls = append(calls, "apply")
+			cancel()
+			return updateTransaction{
+				commit:   func() { committed = true },
+				rollback: func() error { calls = append(calls, "rollback"); return nil },
+			}, nil
+		},
+		ops,
+		&bytes.Buffer{},
+	)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("finishUpdate error=%v, want context.Canceled", err)
+	}
+	if committed {
+		t.Fatal("canceled update must not commit the replacement")
+	}
+	want := []string{"prepare", "drain", "apply", "cancel", "rollback"}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("calls=%v, want %v", calls, want)
+	}
+}
+
+// TestFinishUpdateRestartSignalAfterApplyRollsBackAndCancelsDrain 验证 SIGTERM 在
+// 替换后到达时同样恢复旧二进制并取消排空。
+func TestFinishUpdateRestartSignalAfterApplyRollsBackAndCancelsDrain(t *testing.T) {
+	interrupts := make(chan os.Signal, 1)
+	var calls []string
+	committed := false
+	ops := updateCompletionOps{
+		prepare: func(context.Context) (preparedStart, error) {
+			calls = append(calls, "prepare")
+			return preparedStart{cfg: config.DefaultConfig()}, nil
+		},
+		ensureSafe: func(context.Context, bool, *config.Config) error {
+			calls = append(calls, "drain")
+			return nil
+		},
+		cancelDrain: func(context.Context, *config.Config) error {
+			calls = append(calls, "cancel")
+			return nil
+		},
+		interrupts: interrupts,
+		running:    func() bool { return true },
+		stop:       func() error { t.Fatal("signaled update must not stop service"); return nil },
+		out:        &bytes.Buffer{},
+	}
+	err := finishUpdate(
+		context.Background(), "v0.1.1", "v0.1.2", true, false,
+		func(string) (updateTransaction, error) {
+			calls = append(calls, "apply")
+			interrupts <- syscall.SIGTERM
+			return updateTransaction{
+				commit:   func() { committed = true },
+				rollback: func() error { calls = append(calls, "rollback"); return nil },
+			}, nil
+		},
+		ops,
+		&bytes.Buffer{},
+	)
+	if err == nil || !strings.Contains(err.Error(), syscall.SIGTERM.String()) {
+		t.Fatalf("finishUpdate error=%v, want SIGTERM cancellation", err)
+	}
+	if committed {
+		t.Fatal("signaled update must not commit the replacement")
+	}
+	want := []string{"prepare", "drain", "apply", "cancel", "rollback"}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("calls=%v, want %v", calls, want)
+	}
+}
+
+// TestFinishUpdateRestartStartFailureRestoresOldBinaryAndService 验证替换后新二进制
+// 启动失败时恢复旧二进制并重新启动原服务。
+func TestFinishUpdateRestartStartFailureRestoresOldBinaryAndService(t *testing.T) {
+	wantErr := errors.New("new binary cannot start")
+	running := true
+	committed := false
+	var calls []string
+	ops := updateCompletionOps{
+		prepare: func(context.Context) (preparedStart, error) {
+			calls = append(calls, "prepare")
+			return preparedStart{
+				cfg: config.DefaultConfig(),
+				run: func() error { calls = append(calls, "start-old"); running = true; return nil },
+			}, nil
+		},
+		ensureSafe: func(context.Context, bool, *config.Config) error {
+			calls = append(calls, "drain")
+			return nil
+		},
+		cancelDrain: func(context.Context, *config.Config) error {
+			calls = append(calls, "cancel")
+			return nil
+		},
+		running: func() bool { calls = append(calls, "running"); return running },
+		stop: func() error {
+			calls = append(calls, "stop")
+			running = false
+			return nil
+		},
+		out: &bytes.Buffer{},
+	}
+	err := finishUpdate(
+		context.Background(), "v0.1.1", "v0.1.2", true, false,
+		func(string) (updateTransaction, error) {
+			calls = append(calls, "apply")
+			return updateTransaction{
+				commit:   func() { committed = true },
+				rollback: func() error { calls = append(calls, "rollback"); return nil },
+				start: func(context.Context) error {
+					calls = append(calls, "start-installed")
+					return wantErr
+				},
+			}, nil
+		},
+		ops,
+		&bytes.Buffer{},
+	)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("finishUpdate error=%v, want %v", err, wantErr)
+	}
+	if committed || !running {
+		t.Fatalf("committed=%t running=%t, want restored old service", committed, running)
+	}
+	want := []string{
+		"prepare", "drain", "apply", "running", "stop", "start-installed",
+		"cancel", "rollback", "running", "start-old",
+	}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("calls=%v, want %v", calls, want)
+	}
+}
+
+func TestIndependentDaemonEnvironmentStripsOldPreflight(t *testing.T) {
+	base := []string{
+		"PATH=/usr/bin",
+		daemonClaudePreflightEnv + "=sha256:old",
+		daemonChildEnv + "=1",
+		daemonReadyFDEnv + "=3",
+		"HOME=/tmp/home",
+	}
+	got := independentDaemonEnvironment(base)
+	want := []string{"PATH=/usr/bin", "HOME=/tmp/home"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("environment=%v, want %v", got, want)
+	}
+}
+
+// TestFinishUpdateRestartSignalDuringIndependentStartRollsBack 验证独立启动期间
+// 收到 SIGTERM 时不提交替换，先停止新服务再恢复旧二进制与旧服务。
+func TestFinishUpdateRestartSignalDuringIndependentStartRollsBack(t *testing.T) {
+	interrupts := make(chan os.Signal, 1)
+	running := true
+	var calls []string
+	committed := false
+	ops := updateCompletionOps{
+		prepare: func(context.Context) (preparedStart, error) {
+			calls = append(calls, "prepare")
+			return preparedStart{
+				cfg: config.DefaultConfig(),
+				run: func() error {
+					calls = append(calls, "restart-old")
+					running = true
+					return nil
+				},
+			}, nil
+		},
+		ensureSafe: func(context.Context, bool, *config.Config) error {
+			calls = append(calls, "drain")
+			return nil
+		},
+		cancelDrain: func(context.Context, *config.Config) error {
+			calls = append(calls, "cancel")
+			return nil
+		},
+		interrupts: interrupts,
+		running:    func() bool { return running },
+		stop: func() error {
+			calls = append(calls, "stop")
+			running = false
+			return nil
+		},
+		out: &bytes.Buffer{},
+	}
+	err := finishUpdate(
+		context.Background(), "v0.1.1", "v0.1.2", true, false,
+		func(string) (updateTransaction, error) {
+			calls = append(calls, "apply")
+			return updateTransaction{
+				commit:   func() { committed = true },
+				rollback: func() error { calls = append(calls, "rollback"); return nil },
+				start: func(ctx context.Context) error {
+					calls = append(calls, "start")
+					running = true
+					interrupts <- syscall.SIGTERM
+					<-ctx.Done()
+					return ctx.Err()
+				},
+			}, nil
+		},
+		ops,
+		&bytes.Buffer{},
+	)
+	if err == nil || !strings.Contains(err.Error(), syscall.SIGTERM.String()) {
+		t.Fatalf("finishUpdate error=%v, want SIGTERM cancellation", err)
+	}
+	if committed {
+		t.Fatal("interrupted independent start must not commit the replacement")
+	}
+	want := []string{"prepare", "drain", "apply", "stop", "start", "stop", "cancel", "rollback", "restart-old"}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("calls=%v, want %v", calls, want)
 	}
 }

@@ -51,6 +51,59 @@ type feishuStream struct {
 	preservedApprovals      []string
 	terminal                *platform.TerminalCheckpoint
 	terminalDelivered       bool
+	// handoffFrozen 标记旧流已被交接点冻结但尚未落盘；持久化失败时允许回滚。
+	handoffFrozen     bool
+	handoffCheckpoint *platform.SupersedeCheckpoint
+	handoffPending    *handoffPendingSnapshot
+}
+
+// handoffPendingSnapshot 保存交接冻结前尚未刷出的节流内容，持久化失败时原样恢复。
+type handoffPendingSnapshot struct {
+	pendingCtx             context.Context
+	pendingText            string
+	hasPending             bool
+	pendingPresentation    platform.StreamPresentation
+	pendingPresentationCtx context.Context
+	hasPendingPresentation bool
+}
+
+// takeHandoffPendingLocked 冻结并清空待刷新内容；调用方持有 s.mu。
+func (s *feishuStream) takeHandoffPendingLocked() *handoffPendingSnapshot {
+	if !s.hasPending && !s.hasPendingPresentation {
+		return nil
+	}
+	snapshot := &handoffPendingSnapshot{
+		pendingCtx:             s.pendingCtx,
+		pendingText:            s.pendingText,
+		hasPending:             s.hasPending,
+		pendingPresentation:    s.pendingPresentation,
+		pendingPresentationCtx: s.pendingPresentationCtx,
+		hasPendingPresentation: s.hasPendingPresentation,
+	}
+	s.cancelPendingUpdate()
+	s.cancelPendingPresentation()
+	return snapshot
+}
+
+// restoreHandoffPendingLocked 恢复被冻结的节流内容并重新调度刷新；调用方持有 s.mu。
+func (s *feishuStream) restoreHandoffPendingLocked() {
+	snapshot := s.handoffPending
+	s.handoffPending = nil
+	if snapshot == nil {
+		return
+	}
+	if snapshot.hasPending {
+		s.pendingCtx = snapshot.pendingCtx
+		s.pendingText = snapshot.pendingText
+		s.hasPending = true
+		s.schedulePendingUpdate(0)
+	}
+	if snapshot.hasPendingPresentation {
+		s.pendingPresentation = snapshot.pendingPresentation
+		s.pendingPresentationCtx = snapshot.pendingPresentationCtx
+		s.hasPendingPresentation = true
+		s.schedulePendingPresentation(0)
+	}
 }
 
 func (s *feishuStream) withCardOperation(fn func() error) error {
@@ -669,25 +722,9 @@ func (s *feishuStream) DurableReference() (platform.DurableStreamReference, erro
 	if s.cardID == "" || s.title == "" || s.sequence <= 0 {
 		return platform.DurableStreamReference{}, fmt.Errorf("Feishu stream reference is incomplete")
 	}
-	summary := strings.TrimSpace(s.lastSummary)
-	details := trimTaskStreamThinkingIndicator(s.lastContent)
-	approvals := append([]string(nil), s.preservedApprovals...)
-	if s.taskCards != nil {
-		if snapshot, sequence, ok := s.taskCards.snapshotWithSequence(s.cardID); ok {
-			summary = strings.TrimSpace(snapshot.Summary)
-			details = trimTaskStreamThinkingIndicator(snapshot.Content)
-			approvals = append([]string(nil), snapshot.Approvals...)
-			if sequence > s.sequence {
-				s.sequence = sequence
-			}
-		}
-	}
-	if s.hasPending && strings.TrimSpace(s.pendingText) != "" {
-		details = trimTaskStreamThinkingIndicator(s.pendingText)
-	}
-	if s.hasPendingPresentation {
-		summary = strings.TrimSpace(s.pendingPresentation.Summary)
-		details = trimTaskStreamThinkingIndicator(presentationVisibleContent(s.pendingPresentation))
+	summary, details, approvals, ok := s.latestFreezePresentationLocked()
+	if !ok {
+		return platform.DurableStreamReference{}, fmt.Errorf("Feishu stream reference is incomplete")
 	}
 	summary, details = normalizeFeishuReferencePresentation(summary, details, details, "")
 	payload, err := json.Marshal(feishuStreamReferencePayload{
@@ -779,6 +816,166 @@ func (r *Replier) PrepareDetachFromReference(reference platform.DurableStreamRef
 	return prepareFeishuDetachFromReference(reference, notice, operationID)
 }
 
+// PrepareSupersedeAtHandoff 在候选新卡创建成功、准备提交 outbox 的交接点冻结旧流。
+// 它按旧卡操作锁 → ioMu → s.mu → registry 的顺序取最新正文与审批，并用 nextSequence
+// 连续分配 DisableSeq/UpdateSeq，避免使用引用中的过期序号触发 CardKit 300317。
+func (s *feishuStream) PrepareSupersedeAtHandoff(notice string, operationID string) (platform.SupersedeCheckpoint, error) {
+	return s.prepareHandoffFreeze(notice, operationID, cardStatusSuperseded, "", nil)
+}
+
+// PrepareDetachAtHandoff 与 supersede 共用交接冻结逻辑，只改变旧卡最终样式。
+func (s *feishuStream) PrepareDetachAtHandoff(notice string, operationID string) (platform.SupersedeCheckpoint, error) {
+	return s.prepareHandoffFreeze(notice, operationID, cardStatusDetached, "", nil)
+}
+
+// CommitSupersedeAtHandoff 在旧卡操作锁与 ioMu 内冻结旧流、分配最终序号，并在
+// 同一临界区调用 commit 持久化 outbox；成功后立即把审批写入切换到 successorCardID，
+// commit 失败会恢复旧流可更新状态。
+func (s *feishuStream) CommitSupersedeAtHandoff(notice string, operationID string, successorCardID string, commit func(platform.SupersedeCheckpoint) error) error {
+	_, err := s.prepareHandoffFreeze(notice, operationID, cardStatusSuperseded, successorCardID, commit)
+	return err
+}
+
+// CommitDetachAtHandoff 与 supersede 共用同一原子交接边界；没有后继卡时冻结旧卡审批写入。
+func (s *feishuStream) CommitDetachAtHandoff(notice string, operationID string, commit func(platform.SupersedeCheckpoint) error) error {
+	_, err := s.prepareHandoffFreeze(notice, operationID, cardStatusDetached, "", commit)
+	return err
+}
+
+// AbortHandoffFreeze 在 outbox 持久化失败时恢复旧流可更新状态与未刷出的节流内容。
+func (s *feishuStream) AbortHandoffFreeze() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.handoffFrozen {
+		s.handoffFrozen = false
+		s.handoffCheckpoint = nil
+		s.closed = false
+		s.restoreHandoffPendingLocked()
+	}
+	s.mu.Unlock()
+}
+
+func (s *feishuStream) prepareHandoffFreeze(notice string, operationID string, status string, successorCardID string, commit func(platform.SupersedeCheckpoint) error) (platform.SupersedeCheckpoint, error) {
+	operationID = strings.TrimSpace(operationID)
+	if operationID == "" {
+		return platform.SupersedeCheckpoint{}, fmt.Errorf("Feishu supersede operation ID is required")
+	}
+	if s == nil {
+		return platform.SupersedeCheckpoint{}, fmt.Errorf("Feishu stream is unavailable")
+	}
+	var checkpoint platform.SupersedeCheckpoint
+	var resultErr error
+	err := s.withCardOperation(func() error {
+		s.ioMu.Lock()
+		defer s.ioMu.Unlock()
+
+		s.mu.Lock()
+		if s.handoffCheckpoint != nil {
+			checkpoint = *s.handoffCheckpoint
+			s.mu.Unlock()
+			if commit != nil {
+				if commitErr := commit(checkpoint); commitErr != nil {
+					resultErr = commitErr
+					return nil
+				}
+				s.taskCards.freezeApprovalRouting(s.cardID, successorCardID)
+			}
+			return nil
+		}
+		if s.closed || s.terminal != nil || s.terminalDelivered {
+			s.mu.Unlock()
+			resultErr = fmt.Errorf("Feishu stream is already terminal")
+			return nil
+		}
+		summary, details, approvals, ok := s.latestFreezePresentationLocked()
+		if !ok {
+			s.mu.Unlock()
+			resultErr = fmt.Errorf("Feishu stream reference is incomplete")
+			return nil
+		}
+		s.closed = true
+		s.handoffFrozen = true
+		s.handoffPending = s.takeHandoffPendingLocked()
+		disableSeq := s.nextSequence()
+		updateSeq := s.nextSequence()
+		cardID, title := s.cardID, s.title
+		s.mu.Unlock()
+
+		summary, details = normalizeFeishuReferencePresentation(summary, details, details, "")
+		freezeCheckpoint, _, buildErr := buildFeishuFreezeCheckpoint(
+			cardID, title, status, notice, summary, details, approvals, disableSeq, updateSeq, operationID, true,
+		)
+		if buildErr != nil {
+			s.mu.Lock()
+			s.closed = false
+			s.handoffFrozen = false
+			s.restoreHandoffPendingLocked()
+			s.mu.Unlock()
+			resultErr = buildErr
+			return nil
+		}
+		if commit != nil {
+			if commitErr := commit(freezeCheckpoint); commitErr != nil {
+				s.mu.Lock()
+				s.closed = false
+				s.handoffFrozen = false
+				s.restoreHandoffPendingLocked()
+				s.mu.Unlock()
+				resultErr = commitErr
+				return nil
+			}
+			// 释放旧卡操作锁前切换审批写入路径，避免并发审批在 checkpoint 后追加更大序号。
+			s.taskCards.freezeApprovalRouting(cardID, successorCardID)
+			s.mu.Lock()
+			s.handoffPending = nil
+			s.mu.Unlock()
+		}
+		s.mu.Lock()
+		stored := freezeCheckpoint
+		s.handoffCheckpoint = &stored
+		s.mu.Unlock()
+		checkpoint = freezeCheckpoint
+		return nil
+	})
+	if err != nil {
+		return platform.SupersedeCheckpoint{}, err
+	}
+	if resultErr != nil {
+		return platform.SupersedeCheckpoint{}, resultErr
+	}
+	return checkpoint, nil
+}
+
+// latestFreezePresentationLocked 读取旧卡当前真实的进度、审批与序号；调用方持有 s.mu。
+func (s *feishuStream) latestFreezePresentationLocked() (string, string, []string, bool) {
+	if s.cardID == "" || s.title == "" || s.sequence <= 0 {
+		return "", "", nil, false
+	}
+	summary := strings.TrimSpace(s.lastSummary)
+	details := trimTaskStreamThinkingIndicator(s.lastContent)
+	approvals := append([]string(nil), s.preservedApprovals...)
+	if s.taskCards != nil {
+		if snapshot, sequence, ok := s.taskCards.snapshotWithSequence(s.cardID); ok {
+			summary = strings.TrimSpace(snapshot.Summary)
+			details = trimTaskStreamThinkingIndicator(snapshot.Content)
+			approvals = append([]string(nil), snapshot.Approvals...)
+			if sequence > s.sequence {
+				s.sequence = sequence
+			}
+		}
+	}
+	if s.hasPending && strings.TrimSpace(s.pendingText) != "" {
+		details = trimTaskStreamThinkingIndicator(s.pendingText)
+	}
+	if s.hasPendingPresentation {
+		summary = strings.TrimSpace(s.pendingPresentation.Summary)
+		details = trimTaskStreamThinkingIndicator(presentationVisibleContent(s.pendingPresentation))
+	}
+	return summary, details, approvals, true
+}
+
 // Supersede 保留为没有 outbox 编排时的兼容路径，在卡片操作锁内原子冻结并分配单调顺序号。
 func (s *feishuStream) Supersede(ctx context.Context, notice string) error {
 	return s.freezeStream(ctx, notice, cardStatusSuperseded)
@@ -799,29 +996,10 @@ func (s *feishuStream) freezeStream(ctx context.Context, notice string, status s
 			s.mu.Unlock()
 			return nil
 		}
-		if s.cardID == "" || s.title == "" || s.sequence <= 0 {
+		summary, details, approvals, ok := s.latestFreezePresentationLocked()
+		if !ok {
 			s.mu.Unlock()
 			return fmt.Errorf("Feishu stream reference is incomplete")
-		}
-		summary := strings.TrimSpace(s.lastSummary)
-		details := trimTaskStreamThinkingIndicator(s.lastContent)
-		approvals := append([]string(nil), s.preservedApprovals...)
-		if s.taskCards != nil {
-			if snapshot, sequence, ok := s.taskCards.snapshotWithSequence(s.cardID); ok {
-				summary = strings.TrimSpace(snapshot.Summary)
-				details = trimTaskStreamThinkingIndicator(snapshot.Content)
-				approvals = append([]string(nil), snapshot.Approvals...)
-				if sequence > s.sequence {
-					s.sequence = sequence
-				}
-			}
-		}
-		if s.hasPending && strings.TrimSpace(s.pendingText) != "" {
-			details = trimTaskStreamThinkingIndicator(s.pendingText)
-		}
-		if s.hasPendingPresentation {
-			summary = strings.TrimSpace(s.pendingPresentation.Summary)
-			details = trimTaskStreamThinkingIndicator(presentationVisibleContent(s.pendingPresentation))
 		}
 		s.closed = true
 		s.cancelPendingUpdate()
@@ -831,57 +1009,17 @@ func (s *feishuStream) freezeStream(ctx context.Context, notice string, status s
 		cardID, title, taskCards := s.cardID, s.title, s.taskCards
 		s.mu.Unlock()
 
-		notice = strings.TrimSpace(notice)
-		if notice == "" {
-			if status == cardStatusDetached {
-				notice = "已解除当前窗口的会话绑定；本地 Codex 任务继续运行。"
-			} else {
-				notice = defaultSupersededTaskCardNotice
-			}
-		}
 		summary, details = normalizeFeishuReferencePresentation(summary, details, details, "")
-		registryOpts := cardOptions{
-			Status: status, Title: title,
-			Summary: summary, Content: details, Approvals: approvals,
-			taskCardID: cardID,
-		}
-		cardDetails := details
-		if !strings.Contains(cardDetails, notice) {
-			if cardDetails == "" {
-				cardDetails = notice
-			} else {
-				cardDetails += "\n\n---\n\n" + notice
-			}
-		}
-		cardOpts := cardOptions{
-			Status: status, Title: title,
-			Summary: summary, Content: cardDetails, Approvals: approvals,
-			taskCardID: cardID,
-		}
-		cardJSON, err := buildCardV2(cardOpts)
-		if err != nil {
-			return err
-		}
-		op := feishuStreamTerminalOp{
-			CardID:           cardID,
-			Status:           status,
-			DisableSeq:       disableSeq,
-			DisableOperation: uuid.NewString(),
-			UpdateSeq:        updateSeq,
-			UpdateOperation:  uuid.NewString(),
-			CardJSON:         cardJSON,
-			TaskCard:         taskCardCheckpointFromOptions(registryOpts),
-		}
-		checkpointPayload, err := json.Marshal(op)
+		checkpoint, registryOpts, err := buildFeishuFreezeCheckpoint(
+			cardID, title, status, notice, summary, details, approvals, disableSeq, updateSeq, "", false,
+		)
 		if err != nil {
 			return err
 		}
 		if taskCards != nil {
 			taskCards.upsertTerminalWithSequence(cardID, registryOpts, updateSeq)
 		}
-		return deliverFeishuSupersedeCheckpoint(ctx, s.cardKit, platform.SupersedeCheckpoint{
-			Kind: feishuSupersedeCheckpointKind, Payload: checkpointPayload,
-		})
+		return deliverFeishuSupersedeCheckpoint(ctx, s.cardKit, checkpoint)
 	})
 }
 
@@ -897,6 +1035,8 @@ func (s *feishuStream) DeliverPreparedSupersede(ctx context.Context, checkpoint 
 			return nil
 		}
 		s.closed = true
+		s.handoffFrozen = false
+		s.handoffPending = nil
 		s.cancelPendingUpdate()
 		s.cancelPendingPresentation()
 		taskCards, cardID := s.taskCards, s.cardID
@@ -1124,6 +1264,19 @@ func prepareFeishuStreamFreezeFromReference(reference platform.DurableStreamRefe
 	if operationID == "" {
 		return platform.SupersedeCheckpoint{}, fmt.Errorf("Feishu supersede operation ID is required")
 	}
+	summary, details := normalizeFeishuReferencePresentation(payload.Summary, payload.Details, payload.Content, payload.LegacyPreview)
+	checkpoint, _, err := buildFeishuFreezeCheckpoint(
+		payload.CardID, payload.Title, status, notice,
+		summary, details, payload.Approvals,
+		payload.Sequence+1, payload.Sequence+2, operationID, true,
+	)
+	return checkpoint, err
+}
+
+// buildFeishuFreezeCheckpoint 统一生成 supersede/detach 的卡片正文与操作号。
+// operationID 为空时用于非 durable 兼容路径，操作号保持随机；非空时使用确定性
+// 派生，保证内存交接与重启 worker 重放同一 payload 和操作 ID。
+func buildFeishuFreezeCheckpoint(cardID string, title string, status string, notice string, summary string, details string, approvals []string, disableSeq int, updateSeq int, operationID string, includeNoticeInTaskCard bool) (platform.SupersedeCheckpoint, cardOptions, error) {
 	notice = strings.TrimSpace(notice)
 	if notice == "" {
 		if status == cardStatusDetached {
@@ -1132,7 +1285,7 @@ func prepareFeishuStreamFreezeFromReference(reference platform.DurableStreamRefe
 			notice = defaultSupersededTaskCardNotice
 		}
 	}
-	summary, details := normalizeFeishuReferencePresentation(payload.Summary, payload.Details, payload.Content, payload.LegacyPreview)
+	registryDetails := details
 	if !strings.Contains(details, notice) {
 		if details == "" {
 			details = notice
@@ -1140,30 +1293,43 @@ func prepareFeishuStreamFreezeFromReference(reference platform.DurableStreamRefe
 			details += "\n\n---\n\n" + notice
 		}
 	}
-	cardJSON, err := buildCardV2(cardOptions{
-		Status: status, Title: payload.Title,
-		Summary: summary, Content: details, Approvals: payload.Approvals,
-		taskCardID: payload.CardID,
-	})
+	registryOpts := cardOptions{
+		Status: status, Title: title,
+		Summary: summary, Content: registryDetails, Approvals: approvals,
+		taskCardID: cardID,
+	}
+	taskCardOpts := registryOpts
+	if includeNoticeInTaskCard {
+		taskCardOpts.Content = details
+	}
+	cardOpts := registryOpts
+	cardOpts.Content = details
+	cardJSON, err := buildCardV2(cardOpts)
 	if err != nil {
-		return platform.SupersedeCheckpoint{}, err
+		return platform.SupersedeCheckpoint{}, cardOptions{}, err
 	}
 	op := feishuStreamTerminalOp{
-		CardID: payload.CardID, Status: status, DisableSeq: payload.Sequence + 1,
-		DisableOperation: uuid.NewSHA1(uuid.NameSpaceOID, []byte(operationID+":disable")).String(),
-		UpdateSeq:        payload.Sequence + 2,
-		UpdateOperation:  uuid.NewSHA1(uuid.NameSpaceOID, []byte(operationID+":update")).String(),
+		CardID:           cardID,
+		Status:           status,
+		DisableSeq:       disableSeq,
+		DisableOperation: freezeOperationID(operationID, "disable"),
+		UpdateSeq:        updateSeq,
+		UpdateOperation:  freezeOperationID(operationID, "update"),
 		CardJSON:         cardJSON,
-		TaskCard: taskCardCheckpointFromOptions(cardOptions{
-			Status: status, Title: payload.Title, Summary: summary, Content: details,
-			Approvals: payload.Approvals, taskCardID: payload.CardID,
-		}),
+		TaskCard:         taskCardCheckpointFromOptions(taskCardOpts),
 	}
 	checkpointPayload, err := json.Marshal(op)
 	if err != nil {
-		return platform.SupersedeCheckpoint{}, err
+		return platform.SupersedeCheckpoint{}, cardOptions{}, err
 	}
-	return platform.SupersedeCheckpoint{Kind: feishuSupersedeCheckpointKind, Payload: checkpointPayload}, nil
+	return platform.SupersedeCheckpoint{Kind: feishuSupersedeCheckpointKind, Payload: checkpointPayload}, registryOpts, nil
+}
+
+func freezeOperationID(operationID string, phase string) string {
+	if strings.TrimSpace(operationID) == "" {
+		return uuid.NewString()
+	}
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(operationID+":"+phase)).String()
 }
 
 func deliverFeishuSupersedeCheckpoint(ctx context.Context, client cardKitClient, checkpoint platform.SupersedeCheckpoint) error {

@@ -91,10 +91,27 @@ func (t *activeAgentTask) terminalDeliveryGuardSnapshot() terminalDeliveryGuard 
 
 type pendingAgentTask struct {
 	message         string
+	input           agent.MessageInput
+	imageLease      *stagedImageLease
 	run             func()
 	release         func()
 	codexRoute      codexConversationRoute
 	controlRevision string
+}
+
+// cloneAgentMessageInput 冻结图片列表，避免排队任务与调用方后续修改共享底层数组。
+func cloneAgentMessageInput(input agent.MessageInput) agent.MessageInput {
+	input.Images = append([]agent.ImageInput(nil), input.Images...)
+	return input
+}
+
+// pendingTaskInput 返回暂存消息冻结的模型输入；纯图片保留空 Text，仅旧消息回退到展示文案。
+func pendingTaskInput(pending pendingAgentTask) agent.MessageInput {
+	input := cloneAgentMessageInput(pending.input)
+	if !input.HasImages() && strings.TrimSpace(input.Text) == "" {
+		input.Text = pending.message
+	}
+	return input
 }
 
 // discard 释放排队消息持有的资源；只有确认不会执行该 pending 时调用。
@@ -213,40 +230,38 @@ func (h *Handler) storePendingGuide(key string, pending pendingAgentTask) bool {
 	return true
 }
 
-func (h *Handler) detachPendingGuideExpected(key string, actor string, expectation pendingTaskControlExpectation) (string, *activeAgentTask, bool, bool) {
+func (h *Handler) detachPendingGuideExpected(key string, actor string, expectation pendingTaskControlExpectation) (pendingAgentTask, *activeAgentTask, bool, bool) {
 	h.tasks.mu.Lock()
 	task := h.tasks.active[key]
 	if task == nil {
 		h.tasks.mu.Unlock()
-		return "", nil, false, false
+		return pendingAgentTask{}, nil, false, false
 	}
 
 	task.mu.Lock()
 	if task.owner != strings.TrimSpace(actor) {
 		task.mu.Unlock()
 		h.tasks.mu.Unlock()
-		return "", task, false, true
+		return pendingAgentTask{}, task, false, true
 	}
 	if !task.matchesPendingTaskControlLocked(expectation) {
 		task.mu.Unlock()
 		h.tasks.mu.Unlock()
-		return "", task, false, false
+		return pendingAgentTask{}, task, false, false
 	}
 	pending := task.pending
-	message := pending.message
-	if message == "" {
+	if pending.message == "" {
 		task.mu.Unlock()
 		h.tasks.mu.Unlock()
-		return "", nil, false, false
+		return pendingAgentTask{}, nil, false, false
 	}
 	task.pending = pendingAgentTask{}
 	task.detached = true
 	cancel := task.cancel
 	task.mu.Unlock()
 	h.tasks.mu.Unlock()
-	pending.discard()
 	cancel()
-	return message, task, true, false
+	return pending, task, true, false
 }
 
 func (h *Handler) clearPendingGuideExpected(key string, actor string, expectation pendingTaskControlExpectation) (bool, bool) {

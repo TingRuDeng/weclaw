@@ -83,7 +83,7 @@ func (h *Handler) handleGuideCommand(req taskCommandRequest) {
 		}
 		return
 	}
-	message, task, ok, denied := h.detachPendingGuideExpected(target.key, req.actorUserID, req.expectation)
+	pending, task, ok, denied := h.detachPendingGuideExpected(target.key, req.actorUserID, req.expectation)
 	if denied {
 		sendPlatformText(req.ctx, req.reply, req.actorUserID, "只有任务发起人可以发送引导消息。")
 		return
@@ -93,9 +93,13 @@ func (h *Handler) handleGuideCommand(req taskCommandRequest) {
 		return
 	}
 	if !waitForActiveTask(req.ctx, task) {
+		pending.discard()
 		return
 	}
-	h.sendToNamedAgent(agentMessageRequest{ctx: req.ctx, platformName: req.platformName, accountID: req.accountID, userID: req.actorUserID, routeUserID: req.routeUserID, authorizedIdentity: req.authorizedIdentity, reply: req.reply, name: target.name, message: message, clientID: req.clientID, messageKey: req.messageKey})
+	// 原 pending 已从任务槽位移除；新任务在入口 retain 后会持有独立引用，
+	// 因此这里发送完成即可释放本次替换前的租约。
+	h.sendToNamedAgent(agentMessageRequest{ctx: req.ctx, platformName: req.platformName, accountID: req.accountID, userID: req.actorUserID, routeUserID: req.routeUserID, authorizedIdentity: req.authorizedIdentity, reply: req.reply, name: target.name, message: pending.message, input: pendingTaskInput(pending), imageLease: pending.imageLease, clientID: req.clientID, messageKey: req.messageKey})
+	pending.discard()
 
 }
 
@@ -203,7 +207,7 @@ func (h *Handler) steerPendingGuideToExternalCodex(req externalCodexTaskCommand)
 		conversationID: req.key, threadID: target.threadID,
 	}
 	_, err = steeringAg.SteerCodexInput(controlCtx, h.codexSteerInputRequest(
-		route, task, agent.MessageInput{Text: pending.message}, req.messageKey,
+		route, task, pendingTaskInput(pending), req.messageKey,
 	))
 	if err != nil {
 		// Once a guide submission is attempted it must never remain queued: an

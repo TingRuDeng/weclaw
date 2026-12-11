@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -130,14 +131,23 @@ func validateUpdateTargetMatchesRuntime(exePath string) error {
 	return fmt.Errorf("running weclaw uses %s, but update target is %s; please run update from the same installation path", runningPath, exePath)
 }
 
+// replaceBinary 先尝试同目录原子替换；只有权限不足才回退 sudo，
+// 源文件缺失、磁盘错误等失败直接返回，避免不必要地提权。
 func replaceBinary(src, dst string) error {
-	if err := stageAndReplaceBinary(src, dst); err == nil {
+	err := replaceBinaryStage(src, dst)
+	if err == nil {
 		return nil
+	}
+	if !errors.Is(err, os.ErrPermission) {
+		return err
 	}
 
 	fmt.Printf("Installing to %s (requires sudo)...\n", dst)
 	return sudoStageAndReplaceBinary(src, dst)
 }
+
+// replaceBinaryStage 是测试可注入的同目录原子替换入口。
+var replaceBinaryStage = stageAndReplaceBinary
 
 func installBinaryWithRollback(src string, dst string) (updateTransaction, error) {
 	backupPath, err := backupUpdateBinary(dst)
@@ -249,16 +259,75 @@ func copyUpdateBinary(stage *os.File, source io.Reader) error {
 	return stage.Close()
 }
 
-func sudoStageAndReplaceBinary(src string, dst string) error {
-	stage := filepath.Join(filepath.Dir(dst), fmt.Sprintf(".weclaw-update-%d", os.Getpid()))
-	defer exec.Command("sudo", "rm", "-f", stage).Run()
-	for _, args := range [][]string{{"cp", src, stage}, {"chmod", "755", stage}, {"mv", stage, dst}} {
+// sudoMktemp 与 sudoRun 是测试可注入的 sudo 执行入口。
+var (
+	sudoMktemp = func(template string) (string, error) {
+		cmd := exec.Command("sudo", "mktemp", "--", template)
+		cmd.Stdin = os.Stdin
+		cmd.Stderr = os.Stderr
+		output, err := cmd.Output()
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(string(output)), nil
+	}
+	sudoRun = func(args ...string) error {
 		cmd := exec.Command("sudo", args...)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
+		return cmd.Run()
+	}
+)
+
+// validSudoStagePath 校验 sudo mktemp 结果位于目标目录、basename 匹配本次模板
+// 且不等于目标文件，防止越界写入。
+func validSudoStagePath(stage string, targetDir string, dst string) bool {
+	if stage == "" || !filepath.IsAbs(stage) {
+		return false
+	}
+	if filepath.Clean(stage) != stage || filepath.Clean(filepath.Dir(stage)) != filepath.Clean(targetDir) {
+		return false
+	}
+	if filepath.Clean(stage) == filepath.Clean(dst) {
+		return false
+	}
+	base := filepath.Base(stage)
+	const prefix = ".weclaw-update-"
+	return strings.HasPrefix(base, prefix) && len(base) > len(prefix) &&
+		!strings.ContainsAny(base, `/\`) && !strings.Contains(base, "..")
+}
+
+// sudoStageAndReplaceBinary 在目标目录用 sudo mktemp 生成不可预测的临时文件，
+// 所有文件参数都用 -- 分隔；只有创建成功且尚未 mv 时才清理一次临时文件。
+func sudoStageAndReplaceBinary(src string, dst string) error {
+	targetDir := filepath.Dir(dst)
+	template := filepath.Join(targetDir, ".weclaw-update-XXXXXXXX")
+	stage, err := sudoMktemp(template)
+	if err != nil {
+		return fmt.Errorf("创建 sudo 临时文件失败: %w", err)
+	}
+	if !validSudoStagePath(stage, targetDir, dst) {
+		return fmt.Errorf("sudo mktemp 返回无效临时路径 %q", stage)
+	}
+	// stageCreated 只在 mktemp 成功并校验目标目录后置位；moved 成功后不再清理。
+	stageCreated := true
+	moved := false
+	defer func() {
+		if stageCreated && !moved {
+			_ = sudoRun("rm", "-f", "--", stage)
+		}
+	}()
+	for _, args := range [][]string{
+		{"cp", "--", src, stage},
+		{"chmod", "--", "755", stage},
+		{"mv", "--", stage, dst},
+	} {
+		if err := sudoRun(args...); err != nil {
 			return err
+		}
+		if args[0] == "mv" {
+			moved = true
 		}
 	}
 	return nil

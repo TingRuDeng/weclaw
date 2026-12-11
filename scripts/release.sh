@@ -265,7 +265,7 @@ resolve_release_id() {
 
 cleanup_failed_release() {
 	local exit_code=$?
-	trap - EXIT
+	trap - EXIT INT TERM
 	if [[ "$exit_code" -eq 0 || "$DRY_RUN" -eq 1 || "$RELEASE_COMMITTED" -eq 1 ]]; then
 		exit "$exit_code"
 	fi
@@ -296,6 +296,13 @@ cleanup_failed_release() {
 	if [[ "$cleanup_failed" -ne 0 ]]; then
 		printf '自动清理未完全成功，请人工核对远端 Release/tag：%s\n' "$TAG" >&2
 	fi
+	exit "$exit_code"
+}
+
+# 信号退出码保持 128+signal；退出时仍由 EXIT trap 清理未提交的 Release 和 tag。
+release_signal_exit() {
+	local exit_code="$1"
+	trap - INT TERM
 	exit "$exit_code"
 }
 
@@ -435,13 +442,15 @@ main() {
 	check_clean_tree
 	verify_package
 	trap cleanup_failed_release EXIT
+	trap 'release_signal_exit 130' INT
+	trap 'release_signal_exit 143' TERM
 	stage_release
 	verify_release_assets true
 	verify_update_smoke
 	promote_release
 	verify_release
 	RELEASE_COMMITTED=1
-	trap - EXIT
+	trap - EXIT INT TERM
 	mirror_gitee_release
 	log "发布完成：$TAG"
 }

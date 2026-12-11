@@ -7,8 +7,13 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/exec"
+	"os/signal"
 	"runtime"
 	"strings"
+	"sync"
+	"syscall"
+	"time"
 
 	"github.com/fastclaw-ai/weclaw/config"
 	"github.com/spf13/cobra"
@@ -95,8 +100,11 @@ func effectiveReleaseSource(flagValue string, configured string) (releaseSource,
 }
 
 type updateTransaction struct {
-	commit   func()
+	commit func()
+	// rollback 在提交前恢复旧二进制；对已替换的更新必须可重复安全调用。
 	rollback func() error
+	// start 由安装目标的新二进制独立执行 start；nil 时退回当前进程已预检的启动闭包。
+	start func(context.Context) error
 }
 
 func (transaction updateTransaction) Commit() {
@@ -142,15 +150,304 @@ func finishUpdate(
 			return fmt.Errorf("拒绝从 %s 降级到 %s", current, latest)
 		}
 	}
+	if restart {
+		return finishRestartUpdate(ctx, latest, force, apply, completion)
+	}
 	transaction, err := apply(latest)
 	if err != nil {
 		return err
 	}
-	if err := completeUpdateWithRollback(ctx, restart, force, completion, transaction.Rollback); err != nil {
+	if err := completeUpdateWithRollback(ctx, false, force, completion, transaction.Rollback); err != nil {
 		return err
 	}
 	transaction.Commit()
 	return nil
+}
+
+// finishRestartUpdate 把重启路径固定为：启动预检 -> 排空 -> 替换二进制 ->
+// 停止旧服务 -> 由安装目标的新二进制独立启动。替换后任何失败、ctx 取消或
+// SIGINT/SIGTERM 都在提交前恢复旧二进制，并在已排空时取消排空。
+func finishRestartUpdate(
+	ctx context.Context,
+	latest string,
+	force bool,
+	apply func(string) (updateTransaction, error),
+	ops updateCompletionOps,
+) error {
+	signals, stopInterrupts := updateInterruptChannel(ops)
+	defer stopInterrupts()
+	interrupts := newUpdateInterrupts(signals)
+
+	prepared, err := ops.prepare(ctx)
+	if err != nil {
+		return err
+	}
+	if err := interrupts.check(ctx); err != nil {
+		return err
+	}
+	if err := ops.ensureSafe(ctx, force, prepared.cfg); err != nil {
+		if errors.Is(err, errCoordinatedRestartUnsupported) {
+			return err
+		}
+		return compensateRestartDrain(err, ops.cancelDrain, prepared.cfg)
+	}
+	if err := interrupts.check(ctx); err != nil {
+		return compensateRestartDrain(err, ops.cancelDrain, prepared.cfg)
+	}
+	transaction, err := apply(latest)
+	if err != nil {
+		return compensateRestartDrain(err, ops.cancelDrain, prepared.cfg)
+	}
+	if err := interrupts.check(ctx); err != nil {
+		return abortDrainedUpdate(err, prepared, ops, transaction.Rollback)
+	}
+	if !ops.running() {
+		if err := interrupts.check(ctx); err != nil {
+			return abortDrainedUpdate(err, prepared, ops, transaction.Rollback)
+		}
+		transaction.Commit()
+		fmt.Fprintln(ops.out, "更新完成；当前服务未运行，请执行 weclaw start。")
+		return nil
+	}
+	if ops.isSystemd != nil && ops.isSystemd() {
+		fmt.Fprintln(ops.out, "正在通过 systemd 重启新版本...")
+		if ops.restartSystemd == nil {
+			return abortDrainedUpdate(fmt.Errorf("systemd restart is unavailable"), prepared, ops, transaction.Rollback)
+		}
+		if err := ops.restartSystemd(); err != nil {
+			return abortDrainedUpdate(fmt.Errorf("更新完成，但 systemd 重启失败: %w", err), prepared, ops, transaction.Rollback)
+		}
+		if err := interrupts.check(ctx); err != nil {
+			return abortDrainedUpdate(err, prepared, ops, transaction.Rollback)
+		}
+		transaction.Commit()
+		return nil
+	}
+	fmt.Fprintln(ops.out, "正在停止旧服务...")
+	if err := ops.stop(); err != nil {
+		log.Printf("停止旧服务失败：%v", err)
+		cause := compensateRestartDrain(
+			fmt.Errorf("更新完成，但停止旧服务失败: %w", err), ops.cancelDrain, prepared.cfg,
+		)
+		return recoverPreviousUpdate(prepared, ops, cause, transaction.Rollback)
+	}
+	if err := interrupts.check(ctx); err != nil {
+		cause := compensateRestartDrain(err, ops.cancelDrain, prepared.cfg)
+		return recoverPreviousUpdate(prepared, ops, cause, transaction.Rollback)
+	}
+	fmt.Fprintln(ops.out, "正在启动新版本...")
+	startErr := interrupts.run(ctx, func(runCtx context.Context) error {
+		return startUpdatedService(runCtx, prepared, transaction)
+	})
+	if interruptErr := interrupts.check(ctx); interruptErr != nil {
+		if startErr != nil {
+			return abortStartedUpdate(errors.Join(startErr, interruptErr), prepared, ops, transaction.Rollback)
+		}
+		return abortStartedUpdate(interruptErr, prepared, ops, transaction.Rollback)
+	}
+	if startErr != nil {
+		log.Printf("启动新版本失败：%v", startErr)
+		cause := compensateRestartDrain(
+			fmt.Errorf("更新完成，但启动新服务失败: %w", startErr), ops.cancelDrain, prepared.cfg,
+		)
+		return recoverPreviousUpdate(prepared, ops, cause, transaction.Rollback)
+	}
+	transaction.Commit()
+	return nil
+}
+
+// abortStartedUpdate 在独立启动完成后命中中断时先停止新服务，再恢复旧二进制与旧服务。
+func abortStartedUpdate(cause error, prepared preparedStart, ops updateCompletionOps, rollback func() error) error {
+	if ops.stop != nil {
+		if stopErr := ops.stop(); stopErr != nil {
+			cause = errors.Join(cause, fmt.Errorf("停止新启动的服务失败: %w", stopErr))
+		}
+	}
+	cause = compensateRestartDrain(cause, ops.cancelDrain, prepared.cfg)
+	if rollback != nil {
+		if err := rollback(); err != nil {
+			return errors.Join(cause, fmt.Errorf("恢复旧版本失败: %w", err))
+		}
+		fmt.Fprintln(ops.out, "更新未完成；已恢复旧版本。")
+	}
+	if ops.running != nil && ops.running() {
+		return errors.Join(cause, fmt.Errorf("新启动的服务仍在运行，请手动停止后执行 weclaw start"))
+	}
+	if prepared.run != nil {
+		fmt.Fprintln(ops.out, "正在恢复旧版本服务...")
+		if err := prepared.run(); err != nil {
+			return errors.Join(cause, fmt.Errorf("旧版本已恢复，但原服务重新启动失败: %w", err))
+		}
+		fmt.Fprintln(ops.out, "旧版本服务已恢复运行。")
+	}
+	return cause
+}
+
+// abortDrainedUpdate 在旧服务尚未停止时取消排空并恢复旧二进制。
+func abortDrainedUpdate(cause error, prepared preparedStart, ops updateCompletionOps, rollback func() error) error {
+	cause = compensateRestartDrain(cause, ops.cancelDrain, prepared.cfg)
+	return rollbackUpdatedBinary(cause, rollback, ops.out)
+}
+
+// updateInterrupts 保存 Commit 前已到达的终止信号，并在独立启动期间取消 runCtx。
+type updateInterrupts struct {
+	signals    <-chan os.Signal
+	mu         sync.Mutex
+	pending    os.Signal
+	hasPending bool
+}
+
+func newUpdateInterrupts(signals <-chan os.Signal) *updateInterrupts {
+	return &updateInterrupts{signals: signals}
+}
+
+func (u *updateInterrupts) record(sig os.Signal) {
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	if !u.hasPending {
+		u.pending = sig
+		u.hasPending = true
+	}
+	u.mu.Unlock()
+}
+
+// poll 非阻塞读取一个信号并记录，供所有 Commit 前检查复用。
+func (u *updateInterrupts) poll() bool {
+	if u == nil {
+		return false
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.hasPending {
+		return true
+	}
+	if u.signals == nil {
+		return false
+	}
+	select {
+	case sig, ok := <-u.signals:
+		if !ok {
+			return false
+		}
+		u.pending = sig
+		u.hasPending = true
+		return true
+	default:
+		return false
+	}
+}
+
+func (u *updateInterrupts) check(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("更新在提交前被取消: %w", err)
+	}
+	if u.poll() {
+		u.mu.Lock()
+		sig := u.pending
+		u.mu.Unlock()
+		if sig == nil {
+			return fmt.Errorf("更新在提交前被中断")
+		}
+		return fmt.Errorf("更新在提交前收到 %s 信号", sig)
+	}
+	return nil
+}
+
+// run 在独立启动期间监听信号；收到信号时记录、取消 runCtx 并等待启动返回。
+func (u *updateInterrupts) run(ctx context.Context, start func(context.Context) error) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- start(runCtx)
+	}()
+	if u == nil || u.signals == nil {
+		return <-done
+	}
+	select {
+	case err := <-done:
+		return err
+	case sig, ok := <-u.signals:
+		if !ok {
+			return <-done
+		}
+		u.record(sig)
+		cancel()
+		return <-done
+	}
+}
+
+// updateInterruptChannel 只在重启路径监听终止信号；测试可注入固定通道。
+func updateInterruptChannel(ops updateCompletionOps) (<-chan os.Signal, func()) {
+	if ops.interrupts != nil {
+		return ops.interrupts, func() {}
+	}
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	return signals, func() { signal.Stop(signals) }
+}
+
+// startUpdatedService 优先运行安装目标的新二进制，使其重新加载配置并自行计算
+// Claude 预检指纹；没有安装目标时退回当前进程已预检的启动闭包。
+func startUpdatedService(ctx context.Context, prepared preparedStart, transaction updateTransaction) error {
+	if transaction.start != nil {
+		return transaction.start(ctx)
+	}
+	return prepared.run()
+}
+
+// startInstalledDaemon 独立执行安装目标的新二进制 start，不继承旧进程的
+// daemon 子进程标记、就绪管道或已计算的 Claude 预检指纹。
+func startInstalledDaemon(ctx context.Context, executable string) error {
+	cmd := newInstalledDaemonCommand(ctx, executable)
+	cmd.Env = independentDaemonEnvironment(os.Environ())
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("执行 %s start: %w", executable, err)
+	}
+	return nil
+}
+
+// newInstalledDaemonCommand 让取消先发 SIGTERM 给启动器，并保留 5s 回收窗口；
+// 启动器需要机会清理已派生但尚未写 PID 的 start -f 后台子进程。
+func newInstalledDaemonCommand(ctx context.Context, executable string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, executable, "start")
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return os.ErrProcessDone
+		}
+		return cmd.Process.Signal(syscall.SIGTERM)
+	}
+	cmd.WaitDelay = 5 * time.Second
+	return cmd
+}
+
+// independentDaemonEnvironment 剥离旧进程的 daemon 运行态，让新二进制重新完成
+// 预检并向自己的后台子进程传递新指纹。
+func independentDaemonEnvironment(base []string) []string {
+	result := make([]string, 0, len(base))
+	prefixes := []string{
+		daemonClaudePreflightEnv + "=",
+		daemonChildEnv + "=",
+		daemonReadyFDEnv + "=",
+	}
+	for _, entry := range base {
+		skip := false
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(entry, prefix) {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			result = append(result, entry)
+		}
+	}
+	return result
 }
 
 func compareStableReleaseTags(left string, right string) (int, error) {
@@ -221,6 +518,9 @@ func applyUpdateFromSources(latest string, sources []releaseSource) (updateTrans
 	if err != nil {
 		return updateTransaction{}, fmt.Errorf("替换可执行文件失败: %w", err)
 	}
+	transaction.start = func(ctx context.Context) error {
+		return startInstalledDaemon(ctx, exePath)
+	}
 	fmt.Printf("已更新到 %s\n", latest)
 	return transaction, nil
 }
@@ -233,6 +533,7 @@ type updateCompletionOps struct {
 	isSystemd      func() bool
 	restartSystemd func() error
 	cancelDrain    func(context.Context, *config.Config) error
+	interrupts     <-chan os.Signal
 	out            io.Writer
 }
 

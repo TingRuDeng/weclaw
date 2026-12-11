@@ -4,43 +4,87 @@ import (
 	"context"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
+// queuedWeixinMessage 是一条已入队消息。started 在分发开始时关闭，供同批
+// “正文 → 命令”建立开始顺序；accept 幂等标记业务接管；after 是控制命令
+// 在开始前需要等待的同批前一有效消息开始信号。
 type queuedWeixinMessage struct {
 	message WeixinMessage
-	done    chan struct{}
+	control bool
+	started chan struct{}
+	after   <-chan struct{}
+	accept  func()
 }
 
+// monitorMessageQueue 是单用户的无界待处理队列。普通消息进入 normal 并保持 FIFO，
+// /stop 进入 controls 由独立协程调度；normalReady/controlReady 只负责唤醒，
+// controlArrived 用于截断正在等待的聚合窗口。
 type monitorMessageQueue struct {
-	ch             chan queuedWeixinMessage
+	mu             sync.Mutex
+	normal         []queuedWeixinMessage
+	controls       []queuedWeixinMessage
+	processing     int
 	pendingSenders int
 	closed         bool
+	done           chan struct{}
+	normalReady    chan struct{}
+	controlReady   chan struct{}
+	controlArrived chan struct{}
 }
 
-// processUpdateResponse 等待本批消息完成分发后再提交 cursor，避免进程退出时丢失已确认消息。
-func (m *Monitor) processUpdateResponse(ctx context.Context, resp *GetUpdatesResponse) bool {
+func newMonitorMessageQueue() *monitorMessageQueue {
+	return &monitorMessageQueue{
+		done:           make(chan struct{}),
+		normalReady:    make(chan struct{}, 1),
+		controlReady:   make(chan struct{}, 1),
+		controlArrived: make(chan struct{}, 1),
+	}
+}
+
+// processUpdateResponse 先按过滤谓词剔除无效消息，再立即推进内存拉取游标并异步入队。
+// 它不等待业务接管，避免单个用户的慢媒体下载阻塞下一次 GetUpdates；持久化游标
+// 由待提交批次按响应顺序提交。过滤项直接计为已处理，全无效批可立即推进游标。
+func (m *Monitor) processUpdateResponse(ctx context.Context, resp *GetUpdatesResponse) error {
 	sortMessagesForDispatch(resp.Msgs)
-	done := make([]<-chan struct{}, 0, len(resp.Msgs))
+	valid := make([]WeixinMessage, 0, len(resp.Msgs))
 	for _, msg := range resp.Msgs {
-		ack, ok := m.enqueueMessageWithAck(ctx, msg)
+		if m.acceptsMessage(msg) {
+			valid = append(valid, msg)
+		}
+	}
+
+	batch := &pendingCursorBatch{
+		buf:       resp.GetUpdatesBuf,
+		remaining: len(valid),
+		tracked:   resp.GetUpdatesBuf != "",
+	}
+	m.stateMu.Lock()
+	if batch.tracked {
+		m.pendingBatches = append(m.pendingBatches, batch)
+		m.fetchBuf = batch.buf
+	}
+	var commitErr error
+	if batch.tracked && batch.remaining == 0 {
+		commitErr = m.commitReadyLocked()
+	}
+	m.stateMu.Unlock()
+	if commitErr != nil {
+		m.reportCommitError(commitErr)
+		return commitErr
+	}
+
+	var precedingStarted <-chan struct{}
+	for _, msg := range valid {
+		queued, ok := m.enqueueQueuedMessage(ctx, msg, batch, precedingStarted)
 		if !ok {
-			return false
+			return ctx.Err()
 		}
-		done = append(done, ack)
+		precedingStarted = queued.started
 	}
-	for _, ack := range done {
-		select {
-		case <-ack:
-		case <-ctx.Done():
-			return false
-		}
-	}
-	if resp.GetUpdatesBuf != "" {
-		m.getUpdatesBuf = resp.GetUpdatesBuf
-		m.saveBuf()
-	}
-	return true
+	return nil
 }
 
 func sortMessagesForDispatch(messages []WeixinMessage) {
@@ -57,71 +101,102 @@ func sortMessagesForDispatch(messages []WeixinMessage) {
 }
 
 func (m *Monitor) enqueueMessage(ctx context.Context, msg WeixinMessage) {
-	_, _ = m.enqueueQueuedMessage(ctx, msg, nil)
+	_, _ = m.enqueueQueuedMessage(ctx, msg, nil, nil)
 }
 
-func (m *Monitor) enqueueMessageWithAck(ctx context.Context, msg WeixinMessage) (<-chan struct{}, bool) {
-	done := make(chan struct{})
-	return m.enqueueQueuedMessage(ctx, msg, done)
-}
-
-func (m *Monitor) enqueueQueuedMessage(ctx context.Context, msg WeixinMessage, done chan struct{}) (<-chan struct{}, bool) {
+// enqueueQueuedMessage 只在 ctx 已取消时失败。追加本身不阻塞；pendingSenders
+// 覆盖“已取到队列、尚未追加完成”的窗口，使空闲回收不会删除正在接收消息的队列。
+func (m *Monitor) enqueueQueuedMessage(ctx context.Context, msg WeixinMessage, batch *pendingCursorBatch, after <-chan struct{}) (*queuedWeixinMessage, bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	queued := m.newQueuedWeixinMessage(msg, batch, after)
 	key := firstNonEmptyString(msg.FromUserID, msg.ToUserID)
+
 	m.queuesMu.Lock()
 	if m.queues == nil {
 		m.queues = make(map[string]*monitorMessageQueue)
 	}
 	entry := m.queues[key]
 	if entry == nil || entry.closed {
-		entry = &monitorMessageQueue{ch: make(chan queuedWeixinMessage, 64)}
+		entry = newMonitorMessageQueue()
 		m.queues[key] = entry
 		go m.runMessageQueue(ctx, key, entry)
+		go m.runControlMessageQueue(ctx, key, entry)
 	}
-	queued := queuedWeixinMessage{message: msg, done: done}
-	// 快路径在持锁时入队，保持与 idle queue 删除互斥；队列满时先增加等待计数
-	// 再释放全局 map 锁，避免阻塞其他用户队列的同时防止当前队列被空闲淘汰。
-	select {
-	case entry.ch <- queued:
-		m.queuesMu.Unlock()
-		return done, true
-	default:
-		entry.pendingSenders++
-		m.queuesMu.Unlock()
+	entry.pendingSenders++
+	m.queuesMu.Unlock()
+
+	entry.mu.Lock()
+	if queued.control {
+		entry.controls = append(entry.controls, queued)
+	} else {
+		entry.normal = append(entry.normal, queued)
 	}
-	var enqueued bool
-	select {
-	case entry.ch <- queued:
-		enqueued = true
-	case <-ctx.Done():
-	}
+	entry.mu.Unlock()
+
 	m.queuesMu.Lock()
 	entry.pendingSenders--
 	m.queuesMu.Unlock()
-	return done, enqueued
+
+	if queued.control {
+		signalQueue(entry.controlReady)
+		signalQueue(entry.controlArrived)
+	} else {
+		signalQueue(entry.normalReady)
+	}
+	return &queued, true
+}
+
+func (m *Monitor) newQueuedWeixinMessage(msg WeixinMessage, batch *pendingCursorBatch, after <-chan struct{}) queuedWeixinMessage {
+	var once sync.Once
+	queued := queuedWeixinMessage{
+		message: msg,
+		control: isStopWeixinMessage(msg),
+		started: make(chan struct{}),
+		after:   after,
+	}
+	queued.accept = func() {
+		once.Do(func() {
+			if err := m.acceptPendingBatch(batch); err != nil {
+				m.reportCommitError(err)
+			}
+		})
+	}
+	return queued
+}
+
+func signalQueue(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
 }
 
 func (m *Monitor) runMessageQueue(ctx context.Context, key string, entry *monitorMessageQueue) {
 	for {
-		select {
-		case <-ctx.Done():
+		if m.removeIdleMessageQueue(key, entry) {
+			return
+		}
+		first, ok := entry.nextNormal(ctx)
+		if !ok {
 			m.removeMessageQueue(key, entry)
 			return
-		case queued := <-entry.ch:
-			m.dispatchQueuedMessage(ctx, entry.ch, queued)
-			if m.removeIdleMessageQueue(key, entry) {
-				return
-			}
 		}
+		m.processNormalMessages(ctx, entry, first)
+		entry.endProcessing()
 	}
 }
 
-func (m *Monitor) dispatchQueuedMessage(ctx context.Context, queue <-chan queuedWeixinMessage, first queuedWeixinMessage) {
-	if m.aggregateWindow <= 0 || isCommandWeixinMessage(first.message) {
-		finished := m.dispatchMessage(ctx, first.message)
-		completeQueuedMessages([]queuedWeixinMessage{first})
-		<-finished
+// processNormalMessages 串行处理同一用户的普通消息。聚合窗口只合并有效普通消息，
+// 遇到命令或控制命令到达时先截断窗口；每条普通消息的分发返回后才继续下一条。
+func (m *Monitor) processNormalMessages(ctx context.Context, entry *monitorMessageQueue, first queuedWeixinMessage) {
+	if m.aggregateWindow <= 0 || isCommandWeixinMessage(first.message) || entry.hasControl() {
+		finished := m.dispatchQueuedBatch(ctx, []queuedWeixinMessage{first})
+		waitDispatchFinished(ctx, entry, finished)
 		return
 	}
+
 	batch := []queuedWeixinMessage{first}
 	timer := time.NewTimer(m.aggregateWindow)
 	defer timer.Stop()
@@ -129,68 +204,211 @@ func (m *Monitor) dispatchQueuedMessage(ctx context.Context, queue <-chan queued
 		select {
 		case <-ctx.Done():
 			return
-		case queued := <-queue:
-			if isCommandWeixinMessage(queued.message) {
-				m.dispatchQueuedBatch(ctx, batch, &queued)
+		case <-entry.done:
+			return
+		case <-entry.controlArrived:
+			// /stop 到达时先截断聚合窗口，保证其前正文已经开始分发。
+			finished := m.dispatchQueuedBatch(ctx, batch)
+			waitDispatchFinished(ctx, entry, finished)
+			return
+		case <-entry.normalReady:
+			next, ok := entry.popNormal()
+			if !ok {
+				continue
+			}
+			if isCommandWeixinMessage(next.message) {
+				batchFinished := m.dispatchQueuedBatch(ctx, batch)
+				// 同批正文后的普通命令必须等正文进入 handler 后再启动；跨批命令也等待
+				// 当前批最后一个 started，避免命令 goroutine 抢先执行。
+				after := next.after
+				if after == nil && len(batch) > 0 {
+					after = batch[len(batch)-1].started
+				}
+				if !waitQueuedStarted(ctx, entry, after) {
+					return
+				}
+				commandFinished := m.dispatchQueuedBatch(ctx, []queuedWeixinMessage{next})
+				waitDispatchFinished(ctx, entry, batchFinished)
+				waitDispatchFinished(ctx, entry, commandFinished)
 				return
 			}
-			batch = append(batch, queued)
+			batch = append(batch, next)
 		case <-timer.C:
-			m.dispatchQueuedBatch(ctx, batch, nil)
+			finished := m.dispatchQueuedBatch(ctx, batch)
+			waitDispatchFinished(ctx, entry, finished)
 			return
 		}
 	}
 }
 
-func (m *Monitor) dispatchQueuedBatch(ctx context.Context, batch []queuedWeixinMessage, command *queuedWeixinMessage) {
-	finished := []<-chan struct{}{m.dispatchMessage(ctx, aggregateQueuedMessages(batch))}
-	completeQueuedMessages(batch)
-	if command != nil {
-		finished = append(finished, m.dispatchMessage(ctx, command.message))
-		completeQueuedMessages([]queuedWeixinMessage{*command})
+// dispatchQueuedBatch 在分发开始时关闭全部 started 信号，并在 handler 调用 accept
+// 时接管整批消息。finished 只在 handler 返回后关闭，用于普通消息串行与临时附件生命周期。
+func (m *Monitor) dispatchQueuedBatch(ctx context.Context, batch []queuedWeixinMessage) <-chan struct{} {
+	msg := aggregateQueuedMessages(batch)
+	finished := make(chan struct{})
+	dispatch := func() {
+		defer close(finished)
+		for _, queued := range batch {
+			close(queued.started)
+		}
+		m.handler(ctx, m.client, msg, func() {
+			for _, queued := range batch {
+				queued.accept()
+			}
+		})
 	}
-	for _, done := range finished {
-		<-done
-	}
-}
-
-func (m *Monitor) dispatchMessage(ctx context.Context, msg WeixinMessage) <-chan struct{} {
-	done := make(chan struct{})
 	if m.dispatchAsync {
-		go func() {
-			defer close(done)
-			m.handler(ctx, m.client, msg)
-		}()
-		return done
+		go dispatch()
+		return finished
 	}
-	m.handler(ctx, m.client, msg)
-	close(done)
-	return done
+	dispatch()
+	return finished
 }
 
-func aggregateQueuedMessages(batch []queuedWeixinMessage) WeixinMessage {
-	messages := make([]WeixinMessage, 0, len(batch))
-	for _, queued := range batch {
-		messages = append(messages, queued.message)
+func waitDispatchFinished(ctx context.Context, entry *monitorMessageQueue, finished <-chan struct{}) {
+	select {
+	case <-finished:
+	case <-ctx.Done():
+	case <-entry.done:
 	}
-	return aggregateWeixinMessages(messages)
 }
 
-func completeQueuedMessages(batch []queuedWeixinMessage) {
-	for _, queued := range batch {
-		if queued.done != nil {
-			close(queued.done)
+// waitQueuedStarted 等待前序消息进入 handler；started 为 nil 表示没有前序依赖。
+func waitQueuedStarted(ctx context.Context, entry *monitorMessageQueue, started <-chan struct{}) bool {
+	if started == nil {
+		return true
+	}
+	select {
+	case <-started:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-entry.done:
+		return false
+	}
+}
+
+// runControlMessageQueue 独立调度 /stop。它不等待同一用户前面的普通消息完成，
+// 只在 after 指定的同批前一有效消息开始后才调用 handler，从而保留同批因果顺序。
+func (m *Monitor) runControlMessageQueue(ctx context.Context, key string, entry *monitorMessageQueue) {
+	for {
+		if m.removeIdleMessageQueue(key, entry) {
+			return
+		}
+		item, ok := entry.nextControl(ctx)
+		if !ok {
+			m.removeMessageQueue(key, entry)
+			return
+		}
+		m.dispatchControlMessage(ctx, entry, item)
+		entry.endProcessing()
+	}
+}
+
+func (m *Monitor) dispatchControlMessage(ctx context.Context, entry *monitorMessageQueue, item queuedWeixinMessage) {
+	if item.after != nil {
+		select {
+		case <-item.after:
+		case <-ctx.Done():
+			return
+		case <-entry.done:
+			return
 		}
 	}
+	finished := m.dispatchQueuedBatch(ctx, []queuedWeixinMessage{item})
+	waitDispatchFinished(ctx, entry, finished)
+}
+
+func (entry *monitorMessageQueue) nextNormal(ctx context.Context) (queuedWeixinMessage, bool) {
+	for {
+		entry.mu.Lock()
+		if len(entry.normal) > 0 {
+			queued := entry.normal[0]
+			entry.normal = entry.normal[1:]
+			entry.processing++
+			more := len(entry.normal) > 0
+			entry.mu.Unlock()
+			if more {
+				signalQueue(entry.normalReady)
+			}
+			return queued, true
+		}
+		entry.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return queuedWeixinMessage{}, false
+		case <-entry.done:
+			return queuedWeixinMessage{}, false
+		case <-entry.normalReady:
+		}
+	}
+}
+
+func (entry *monitorMessageQueue) nextControl(ctx context.Context) (queuedWeixinMessage, bool) {
+	for {
+		entry.mu.Lock()
+		if len(entry.controls) > 0 {
+			queued := entry.controls[0]
+			entry.controls = entry.controls[1:]
+			entry.processing++
+			more := len(entry.controls) > 0
+			entry.mu.Unlock()
+			if more {
+				signalQueue(entry.controlReady)
+			}
+			return queued, true
+		}
+		entry.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return queuedWeixinMessage{}, false
+		case <-entry.done:
+			return queuedWeixinMessage{}, false
+		case <-entry.controlReady:
+		}
+	}
+}
+
+func (entry *monitorMessageQueue) popNormal() (queuedWeixinMessage, bool) {
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if len(entry.normal) == 0 {
+		return queuedWeixinMessage{}, false
+	}
+	queued := entry.normal[0]
+	entry.normal = entry.normal[1:]
+	if len(entry.normal) > 0 {
+		signalQueue(entry.normalReady)
+	}
+	return queued, true
+}
+
+func (entry *monitorMessageQueue) hasControl() bool {
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	return len(entry.controls) > 0
+}
+
+func (entry *monitorMessageQueue) endProcessing() {
+	entry.mu.Lock()
+	entry.processing--
+	entry.mu.Unlock()
 }
 
 func (m *Monitor) removeIdleMessageQueue(key string, entry *monitorMessageQueue) bool {
 	m.queuesMu.Lock()
 	defer m.queuesMu.Unlock()
-	if entry == nil || len(entry.ch) != 0 || entry.pendingSenders > 0 || m.queues[key] != entry {
+	if entry == nil || entry.closed || entry.pendingSenders > 0 || m.queues[key] != entry {
+		return false
+	}
+	entry.mu.Lock()
+	idle := len(entry.normal) == 0 && len(entry.controls) == 0 && entry.processing == 0
+	entry.mu.Unlock()
+	if !idle {
 		return false
 	}
 	entry.closed = true
+	close(entry.done)
 	delete(m.queues, key)
 	return true
 }
@@ -199,6 +417,7 @@ func (m *Monitor) removeMessageQueue(key string, entry *monitorMessageQueue) {
 	m.queuesMu.Lock()
 	if entry != nil && m.queues[key] == entry {
 		entry.closed = true
+		close(entry.done)
 		delete(m.queues, key)
 	}
 	m.queuesMu.Unlock()
@@ -217,6 +436,20 @@ func (m *Monitor) SetAggregationWindow(window time.Duration) { m.aggregateWindow
 
 func isCommandWeixinMessage(msg WeixinMessage) bool {
 	return strings.HasPrefix(strings.TrimSpace(weixinMessageText(msg)), "/")
+}
+
+// isStopWeixinMessage 只识别独立 /stop 命令；/guide、/cancel 等依赖前条消息
+// 进入普通 FIFO，这里不做旁路。
+func isStopWeixinMessage(msg WeixinMessage) bool {
+	return strings.TrimSpace(weixinMessageText(msg)) == "/stop"
+}
+
+func aggregateQueuedMessages(batch []queuedWeixinMessage) WeixinMessage {
+	messages := make([]WeixinMessage, 0, len(batch))
+	for _, queued := range batch {
+		messages = append(messages, queued.message)
+	}
+	return aggregateWeixinMessages(messages)
 }
 
 func aggregateWeixinMessages(messages []WeixinMessage) WeixinMessage {
