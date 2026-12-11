@@ -33,6 +33,7 @@ type coordinatedShutdownStub struct {
 	drained    *atomic.Bool
 	forced     *atomic.Bool
 	prepareErr error
+	result     messaging.RuntimeRestartResult
 }
 
 func TestStartHandlerStatusShowsWeClawVersion(t *testing.T) {
@@ -118,6 +119,9 @@ func (s coordinatedShutdownStub) PrepareRuntimeRestart(_ context.Context, force 
 	}
 	if s.forced != nil {
 		s.forced.Store(force)
+	}
+	if s.result.Codex || s.result.HostShutdown != "" {
+		return s.result, s.prepareErr
 	}
 	return messaging.RuntimeRestartResult{Codex: true}, s.prepareErr
 }
@@ -1003,5 +1007,110 @@ func TestDaemonReadyNotifierFromEnv(t *testing.T) {
 	waitErr := waitDaemonReadyPipe(rErr, 456, time.Second)
 	if waitErr == nil || !strings.Contains(waitErr.Error(), "bind failed on line 2") {
 		t.Fatalf("waitErr = %v, want single-line piped error", waitErr)
+	}
+}
+
+type countingCodexShutdownAgent struct {
+	stops    atomic.Int32
+	detaches atomic.Int32
+}
+
+func (a *countingCodexShutdownAgent) Chat(context.Context, string, string) (string, error) {
+	return "", nil
+}
+
+func (a *countingCodexShutdownAgent) ResetSession(context.Context, string) (string, error) {
+	return "", nil
+}
+
+func (a *countingCodexShutdownAgent) Info() agent.AgentInfo {
+	return agent.AgentInfo{Name: "codex", Type: "acp", Command: "codex"}
+}
+
+func (a *countingCodexShutdownAgent) SetCwd(string) {}
+
+func (a *countingCodexShutdownAgent) Stop() { a.stops.Add(1) }
+
+func (a *countingCodexShutdownAgent) StopWithHostPolicy(stopHost bool) {
+	if stopHost {
+		a.stops.Add(1)
+		return
+	}
+	a.detaches.Add(1)
+}
+
+func TestRuntimeShutdownDecisionDetachesClientWhenHostIsRetained(t *testing.T) {
+	handler := messaging.NewHandler(nil, nil)
+	codex := &countingCodexShutdownAgent{}
+	handler.SetDefaultAgent("codex", codex)
+
+	decision := &runtimeShutdownDecision{stopHost: false}
+	decision.stop(handler)
+
+	if got := codex.detaches.Load(); got != 1 {
+		t.Fatalf("detach calls=%d, want one client-only detach", got)
+	}
+	if got := codex.stops.Load(); got != 0 {
+		t.Fatalf("stop calls=%d, retained Host must not be stopped", got)
+	}
+}
+
+func TestRuntimeShutdownDecisionStopsManagedHostWhenAuthorized(t *testing.T) {
+	handler := messaging.NewHandler(nil, nil)
+	codex := &countingCodexShutdownAgent{}
+	handler.SetDefaultAgent("codex", codex)
+
+	decision := &runtimeShutdownDecision{stopHost: true}
+	decision.stop(handler)
+
+	if got := codex.stops.Load(); got != 1 {
+		t.Fatalf("stop calls=%d, want the authorized managed Host stop", got)
+	}
+	if got := codex.detaches.Load(); got != 0 {
+		t.Fatalf("detach calls=%d, authorized stop must stop the Host", got)
+	}
+}
+
+func TestRunUntilShutdownRecordsHostPolicyFromCoordination(t *testing.T) {
+	tests := []struct {
+		name       string
+		prepareErr error
+		result     messaging.RuntimeRestartResult
+		wantStop   bool
+	}{
+		{
+			name:     "committed managed stop",
+			result:   messaging.RuntimeRestartResult{HostShutdown: messaging.RuntimeHostShutdownStopManaged},
+			wantStop: true,
+		},
+		{
+			name:     "retained host",
+			result:   messaging.RuntimeRestartResult{HostShutdown: messaging.RuntimeHostShutdownDetachClient},
+			wantStop: false,
+		},
+		{
+			name:       "coordination failure",
+			prepareErr: errors.New("host retained"),
+			wantStop:   false,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			decision := &runtimeShutdownDecision{stopHost: true}
+			runtime := startRuntime{
+				ctx: ctx, cancel: cancel,
+				drain:           coordinatedShutdownStub{prepareErr: test.prepareErr, result: test.result},
+				shutdownTimeout: time.Second,
+				runBridgeFn:     func() error { return nil },
+				shutdown:        decision,
+			}
+			if err := runtime.runUntilShutdown(make(chan os.Signal)); err != nil {
+				t.Fatalf("runUntilShutdown: %v", err)
+			}
+			if decision.stopHost != test.wantStop {
+				t.Fatalf("stopHost=%v, want %v", decision.stopHost, test.wantStop)
+			}
+		})
 	}
 }

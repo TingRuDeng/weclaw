@@ -274,6 +274,25 @@ func (a *ACPAgent) updateCodexHostAccountIdentityLocked(
 	return a.writeCodexHostMetadata(socketPath, metadata)
 }
 
+// clearCodexHostAccountIdentityLocked removes only the account binding fields
+// from Host metadata. Process identity, socket, manager, and generation belong
+// to the lifecycle and stay untouched. The caller holds the host startup lock.
+func (a *ACPAgent) clearCodexHostAccountIdentityLocked(socketPath string) error {
+	metadata, err := a.readCodexHostMetadata(socketPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if metadata.ActiveProfileID == "" && metadata.AccountFingerprint == "" {
+		return nil
+	}
+	metadata.ActiveProfileID = ""
+	metadata.AccountFingerprint = ""
+	return a.writeCodexHostMetadata(socketPath, metadata)
+}
+
 func (a *ACPAgent) validateManagedCodexHost(socketPath string) (codexHostMetadata, error) {
 	metadata, err := a.readCodexHostMetadata(socketPath)
 	if err != nil {

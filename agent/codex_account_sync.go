@@ -499,7 +499,7 @@ func (a *ACPAgent) reconcileExternallyProjectedCodexAccount(
 				// leave the Host stopped so a later turn can retry startup.
 				// Only an inability to stop a partially started target or to
 				// persist this recoverable terminal state is fail-closed.
-				if a.isRuntimeStarted() {
+				if a.codexTargetHostAlive(switchCtx, store.SocketPath()) {
 					if stopErr := a.stopManagedHost(switchCtx, store.SocketPath()); stopErr != nil {
 						tx.SetLastSwitch(codexauth.SwitchRecord{
 							ProfileID: target.ID, Status: "rollback_failed",
@@ -512,6 +512,18 @@ func (a *ACPAgent) reconcileExternallyProjectedCodexAccount(
 							errors.Join(syncErr, stopErr, recordErr),
 						)
 					}
+				}
+				if clearErr := a.clearCodexHostAccountIdentityLocked(store.SocketPath()); clearErr != nil {
+					tx.SetLastSwitch(codexauth.SwitchRecord{
+						ProfileID: target.ID, Status: "rollback_failed",
+						Message: "外部账号同步失败且 Host 账号绑定未能清理", At: time.Now(),
+					})
+					recordErr := tx.Flush()
+					return codexauth.NewError(
+						codexauth.CodeRollbackFailed,
+						"Codex 外部账号同步失败，Host 账号绑定未能清理；当前已禁止继续写入",
+						errors.Join(syncErr, clearErr, recordErr),
+					)
 				}
 				tx.SetLastSwitch(codexauth.SwitchRecord{
 					ProfileID: target.ID, Status: "external_sync_deferred",

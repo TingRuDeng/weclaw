@@ -67,6 +67,18 @@ func (h *Handler) EnsureAgentStarted(ctx context.Context, name string) (agent.Ag
 // It is used at startup and shutdown boundaries where no platform work may
 // continue; stateless HTTP/CLI agents simply do not implement Stop.
 func (h *Handler) StopAgents() {
+	h.stopAgents(true)
+}
+
+// StopAgentsWithHostPolicy stops process-owning Agents while selecting whether
+// a coordinated Codex shared Host is stopped. With stopHost=false, Agents that
+// expose the host policy only release their local client connection so the
+// Host retained by the restart transaction keeps serving other frontends.
+func (h *Handler) StopAgentsWithHostPolicy(stopHost bool) {
+	h.stopAgents(stopHost)
+}
+
+func (h *Handler) stopAgents(stopHost bool) {
 	h.mu.Lock()
 	h.agentsStopping = true
 	names := make([]string, 0, len(h.agents))
@@ -80,6 +92,12 @@ func (h *Handler) StopAgents() {
 	}
 	h.mu.Unlock()
 	for index := len(agents) - 1; index >= 0; index-- {
+		if !stopHost {
+			if policy, ok := agents[index].(interface{ StopWithHostPolicy(bool) }); ok {
+				policy.StopWithHostPolicy(false)
+				continue
+			}
+		}
 		if stopper, ok := agents[index].(interface{ Stop() }); ok {
 			stopper.Stop()
 		}
@@ -197,18 +215,18 @@ func (h *Handler) isKnownAgent(name string) bool {
 
 // agentAliases maps short aliases to agent config names.
 var agentAliases = map[string]string{
-	"cc":  "claude",
-	"cx":  "codex",
-	"oc":  "openclaw",
-	"cs":  "cursor",
-	"km":  "kimi",
+	"cc": "claude",
+	"cx": "codex",
+	"oc": "openclaw",
+	"cs": "cursor",
+	"km": "kimi",
 	"gm": "gemini",
 	"pi": "pi",
-	"cp":  "copilot",
-	"dr":  "droid",
-	"if":  "iflow",
-	"kr":  "kiro",
-	"qw":  "qwen",
+	"cp": "copilot",
+	"dr": "droid",
+	"if": "iflow",
+	"kr": "kiro",
+	"qw": "qwen",
 }
 
 // resolveAlias returns the full agent name for an alias, or the original name if no alias matches.

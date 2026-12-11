@@ -21,6 +21,9 @@ var (
 	ErrCodexDesktopAdoptionDeferred      = errors.New("Codex App Host 接入等待共享 Host 空闲")
 	ErrCodexInputDeliveryUnknown         = errors.New("Codex 输入交付状态未知")
 	ErrCodexInputDeliveryUnconfirmed     = errors.New("Codex 输入是否已接收无法确认")
+
+	errCodexInteractionResponseFailed = errors.New("Codex 交互响应失败")
+	errCodexTurnStartAcceptanceFailed = errors.New("Codex turn 启动确认失败")
 )
 
 const (
@@ -221,6 +224,14 @@ type CodexProviderRuntimeAgent interface {
 // subscription. It does not transfer writer ownership or restart the Host.
 type CodexThreadSubscriptionAgent interface {
 	UnsubscribeCodexThread(context.Context, string) (attempted bool, err error)
+}
+
+// CodexThreadVersionedSubscriptionAgent exposes a monotonic per-thread
+// subscription version. Callers snapshot it before deciding to release an
+// idle observer and pass it back so a subscribe that raced the decision wins.
+type CodexThreadVersionedSubscriptionAgent interface {
+	CodexThreadSubscriptionVersion(string) uint64
+	UnsubscribeCodexThreadAtVersion(context.Context, string, uint64) (attempted bool, err error)
 }
 
 // CodexThreadObserverSubscriptionAgent establishes the current app-server

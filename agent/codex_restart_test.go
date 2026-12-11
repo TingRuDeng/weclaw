@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -816,4 +817,127 @@ func newManagedRestartFixture(t *testing.T, generation uint64) (*ACPAgent, strin
 		_ = command.Wait()
 	}
 	return a, socketPath, cleanup
+}
+
+func TestPrepareCodexRestartKeepsGateFailedAndPendingWhenConflictStopFails(t *testing.T) {
+	dir := newShortCodexHome(t)
+	socketPath := filepath.Join(dir, "codex.sock")
+	a := NewACPAgent(ACPAgentConfig{
+		Command: "codex", Args: []string{"app-server"}, CodexHostMode: codexHostModeManaged,
+		AppServerSocket: socketPath,
+	})
+	const authorityPID = 1 << 30
+	a.mu.Lock()
+	a.started = true
+	a.hostCmd = &exec.Cmd{Process: &os.Process{Pid: authorityPID}}
+	a.mu.Unlock()
+	a.setCodexRuntimeMode(CodexRuntimeWeClaw)
+	a.rpcCall = func(_ context.Context, method string, _ interface{}) (json.RawMessage, error) {
+		if method != "thread/list" {
+			return nil, fmt.Errorf("unexpected rpc: %s", method)
+		}
+		return json.RawMessage(`{"data":[],"nextCursor":null}`), nil
+	}
+	appStopped := false
+	a.codexDesktopPresenceCall = func() (bool, bool) { return !appStopped, !appStopped }
+	uid := uint32(os.Geteuid())
+	processes := []codexHostProcessSnapshot{
+		{
+			PID: authorityPID, PPID: 1, PGID: authorityPID, UID: uid,
+			Executable: "codex", Command: "/opt/weclaw/codex app-server --listen unix:///tmp/weclaw.sock",
+			Args: []string{"/opt/weclaw/codex", "app-server", "--listen", "unix:///tmp/weclaw.sock"},
+		},
+		{
+			PID: 100, PPID: 1, PGID: 100, UID: uid,
+			Executable: "ChatGPT", Command: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+		},
+		{
+			PID: 101, PPID: 100, PGID: 100, UID: uid,
+			Executable: "codex", Command: "/Applications/ChatGPT.app/Contents/Resources/codex app-server --listen unix://",
+			Args: []string{"/Applications/ChatGPT.app/Contents/Resources/codex", "app-server", "--listen", "unix://"},
+		},
+		{
+			PID: 200, PPID: 1, PGID: 200, UID: uid,
+			Executable: "Codex", Command: "/Applications/Codex.app/Contents/MacOS/Codex",
+		},
+		{
+			PID: 201, PPID: 200, PGID: 200, UID: uid,
+			Executable: "codex", Command: "/Applications/Codex.app/Contents/Resources/codex app-server --listen unix://",
+			Args: []string{"/Applications/Codex.app/Contents/Resources/codex", "app-server", "--listen", "unix://"},
+		},
+	}
+	a.codexHostProcessSnapshotCall = func(context.Context, map[uint32]struct{}) ([]codexHostProcessSnapshot, error) {
+		return processes, nil
+	}
+	groupIDs := map[int]int{authorityPID: authorityPID, 100: 100, 101: 100, 200: 200, 201: 200}
+	a.codexHostProcessIdentityCall = func(pid int) (codexProcessIdentity, error) {
+		pgid, ok := groupIDs[pid]
+		if !ok {
+			return codexProcessIdentity{}, fmt.Errorf("unexpected pid %d", pid)
+		}
+		return codexProcessIdentity{uid: uid, pgid: pgid, start: fmt.Sprintf("start-%d", pid), commandHash: fmt.Sprintf("command-%d", pid)}, nil
+	}
+	stoppedGroups := make([]int, 0, 2)
+	a.stopConflictingCodexHostCall = func(_ context.Context, target codexVerifiedHostConflictTarget) error {
+		stoppedGroups = append(stoppedGroups, target.group.PGID)
+		if target.group.PGID == 200 {
+			return errors.New("injected second conflict stop failure")
+		}
+		appStopped = true
+		return nil
+	}
+	persisted := make([]CodexRestartSnapshot, 0, 4)
+	persist := func(snapshot CodexRestartSnapshot) error {
+		persisted = append(persisted, snapshot)
+		return nil
+	}
+
+	if _, err := a.PrepareCodexRestartWithOptions(
+		context.Background(), persist, CodexRestartOptions{StopConflictingCodexHosts: true},
+	); !errors.Is(err, ErrCodexRestartUnsafe) {
+		t.Fatalf("PrepareCodexRestartWithOptions error=%v, want ErrCodexRestartUnsafe", err)
+	}
+	if len(stoppedGroups) != 2 || stoppedGroups[0] != 100 || stoppedGroups[1] != 200 {
+		t.Fatalf("stoppedGroups=%v, want first success then second failure", stoppedGroups)
+	}
+	if state := a.ensureCodexAppServerGate().stateSnapshot(); state != codexAppServerFailed {
+		t.Fatalf("gate state=%s, want failed after partial conflict stop", state)
+	}
+	a.codexRestartMu.Lock()
+	prepared, pending := a.codexRestartPrepared, a.codexRestartPending
+	pendingSnapshot := a.codexRestartSnapshot
+	a.codexRestartMu.Unlock()
+	if prepared || !pending {
+		t.Fatalf("prepared=%v pending=%v, want pending-only transaction", prepared, pending)
+	}
+	if len(pendingSnapshot.ConflictingHosts) != 2 ||
+		!pendingSnapshot.ConflictingHosts[0].Stopped || pendingSnapshot.ConflictingHosts[1].Stopped {
+		t.Fatalf("pending snapshot=%#v, want first stopped and second pending", pendingSnapshot.ConflictingHosts)
+	}
+	persistCallsAfterFailure := len(persisted)
+	if _, err := a.PrepareCodexRestart(context.Background(), persist); err == nil {
+		t.Fatal("ordinary PrepareCodexRestart reported success from a pending transaction")
+	}
+	if len(persisted) != persistCallsAfterFailure {
+		t.Fatalf("ordinary Prepare persisted %d snapshot(s) from pending state", len(persisted)-persistCallsAfterFailure)
+	}
+
+	a.stopCodexConflictProcessGroupCall = func(context.Context, codexVerifiedHostConflictTarget) error { return nil }
+	snapshot, err := a.ForceCompleteCodexRestart(context.Background(), persist)
+	if err != nil {
+		t.Fatalf("ForceCompleteCodexRestart: %v", err)
+	}
+	forceStopped := make(map[int]bool, len(snapshot.ConflictingHosts))
+	for _, conflict := range snapshot.ConflictingHosts {
+		forceStopped[conflict.PGID] = conflict.Stopped
+	}
+	if !forceStopped[100] || !forceStopped[200] {
+		t.Fatalf("force-complete snapshot=%#v, want both conflicts stopped", snapshot.ConflictingHosts)
+	}
+	a.codexRestartMu.Lock()
+	prepared, pending = a.codexRestartPrepared, a.codexRestartPending
+	a.codexRestartMu.Unlock()
+	if !prepared || pending {
+		t.Fatalf("after force completion prepared=%v pending=%v, want prepared-only", prepared, pending)
+	}
 }

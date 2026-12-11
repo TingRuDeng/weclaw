@@ -5,34 +5,72 @@ import (
 	"strings"
 )
 
-// failAppServerActiveTurns 仅中断 app-server 观察流，保留 Desktop watcher；
-// 服务端 turn 是否终态必须由后续 rollout/thread 状态确认。
-func (a *ACPAgent) failAppServerActiveTurns(reason string) {
-	type turnTarget struct {
-		channel chan *codexTurnEvent
-		turnID  string
-	}
+type codexTurnControlTarget struct {
+	channel chan *codexTurnEvent
+	mailbox *codexTurnObserverMailbox
+	turnID  string
+}
+
+// snapshotCodexTurnControlTargets captures the writer owner and every readonly
+// observer under notifyMu, then releases it. Mailbox delivery never nests under
+// notifyMu and observers receive the same control event without writer rights.
+func (a *ACPAgent) snapshotCodexTurnControlTargets(skipDesktop bool) []codexTurnControlTarget {
 	a.notifyMu.Lock()
-	targets := make([]turnTarget, 0, len(a.turnCh))
-	for threadID, channel := range a.turnCh {
+	defer a.notifyMu.Unlock()
+	threadIDs := make(map[string]struct{}, len(a.turnCh)+len(a.turnObservers))
+	for threadID := range a.turnCh {
+		threadIDs[threadID] = struct{}{}
+	}
+	for threadID := range a.turnObservers {
+		threadIDs[threadID] = struct{}{}
+	}
+	sortedThreadIDs := make([]string, 0, len(threadIDs))
+	for threadID := range threadIDs {
+		sortedThreadIDs = append(sortedThreadIDs, threadID)
+	}
+	sort.Strings(sortedThreadIDs)
+	targets := make([]codexTurnControlTarget, 0, len(a.turnCh)+len(a.turnObservers))
+	for _, threadID := range sortedThreadIDs {
 		turnID := ""
 		if a.codexOwners != nil {
 			binding, ok := a.codexOwners.threadBinding(threadID)
-			if ok && binding.Runtime == CodexRuntimeDesktop {
-				continue
-			}
 			if ok {
+				if skipDesktop && binding.Runtime == CodexRuntimeDesktop {
+					continue
+				}
 				turnID = binding.State.ActiveTurnID
 			}
 		}
-		targets = append(targets, turnTarget{channel: channel, turnID: turnID})
+		if channel, ok := a.turnCh[threadID]; ok {
+			targets = append(targets, codexTurnControlTarget{channel: channel, turnID: turnID})
+		}
+		for _, mailbox := range a.turnObserverMailboxesLocked(threadID) {
+			targets = append(targets, codexTurnControlTarget{mailbox: mailbox, turnID: turnID})
+		}
 	}
-	a.notifyMu.Unlock()
-	for _, target := range targets {
-		dispatchCodexTurnControlEvent(target.channel, &codexTurnEvent{
-			Kind: "interrupted", TurnID: target.turnID, Text: reason,
+	return targets
+}
+
+func dispatchCodexTurnControlTarget(target codexTurnControlTarget, evt *codexTurnEvent) {
+	if target.mailbox != nil {
+		target.mailbox.enqueue(evt)
+		return
+	}
+	dispatchCodexTurnControlEvent(target.channel, evt)
+}
+
+func (a *ACPAgent) broadcastActiveTurnControlEvent(skipDesktop bool, reason string, kind string) {
+	for _, target := range a.snapshotCodexTurnControlTargets(skipDesktop) {
+		dispatchCodexTurnControlTarget(target, &codexTurnEvent{
+			Kind: kind, TurnID: target.turnID, Text: reason,
 		})
 	}
+}
+
+// failAppServerActiveTurns 仅中断 app-server 观察流，保留 Desktop watcher；
+// 服务端 turn 是否终态必须由后续 rollout/thread 状态确认。
+func (a *ACPAgent) failAppServerActiveTurns(reason string) {
+	a.broadcastActiveTurnControlEvent(true, reason, "interrupted")
 }
 
 // registerTurnChannel 原子注册 thread/session 的事件所有者，已有任务时拒绝覆盖。

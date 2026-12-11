@@ -89,6 +89,7 @@ func buildACPAgent(cfg ACPAgentConfig, options acpAgentOptions) *ACPAgent {
 		codexThreadLifecycles:      make(map[string]codexThreadLifecycle),
 		threads:                    make(map[string]string),
 		codexThreadSubscriptions:   make(map[string]uint64),
+		codexSubVersions:           make(map[string]uint64),
 		codexThreadConfigs:         make(map[string]CodexThreadConfig),
 		codexThreadConfigRevisions: make(map[string]uint64),
 		codexThreadProviders:       make(map[string]string),

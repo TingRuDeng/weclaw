@@ -22,14 +22,47 @@ func codexTurnIDFromStartResult(result json.RawMessage) string {
 	return strings.TrimSpace(response.Turn.ID)
 }
 
-// interruptCancelledCodexTurn 使用独立 context 中断远端 turn，避免本地取消只停止监听。
-func (a *ACPAgent) interruptCancelledCodexTurn(threadID string, turnID string, turnIDCh <-chan string) error {
+func codexTurnCancelChannelClosed(ch <-chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// interruptCancelledCodexTurn uses an independent context to interrupt the
+// remote turn. When turn/start was already issued without a turn ID, it waits
+// for the start result and reports an unknown delivery instead of blocking on
+// the turn ID channel or claiming a definite rejection.
+func (a *ACPAgent) interruptCancelledCodexTurn(
+	threadID string,
+	turnID string,
+	turnIDCh <-chan string,
+	startIssued <-chan struct{},
+	startResultCh <-chan error,
+) error {
 	if strings.TrimSpace(turnID) == "" {
 		select {
 		case turnID = <-turnIDCh:
-		case <-time.After(codexInterruptTimeout):
-			return fmt.Errorf("turn id unavailable after cancellation")
+		default:
 		}
+	}
+	if strings.TrimSpace(turnID) == "" && codexTurnCancelChannelClosed(startIssued) {
+		select {
+		case turnID = <-turnIDCh:
+		case <-startResultCh:
+		case <-time.After(codexInterruptTimeout):
+		}
+	}
+	if strings.TrimSpace(turnID) == "" {
+		if codexTurnCancelChannelClosed(startIssued) {
+			return fmt.Errorf("%w: turn/start 已发出但取消时仍无 turn ID", ErrCodexInputDeliveryUnknown)
+		}
+		return fmt.Errorf("turn id unavailable after cancellation")
 	}
 	interruptCtx, cancel := context.WithTimeout(context.Background(), codexInterruptTimeout)
 	defer cancel()

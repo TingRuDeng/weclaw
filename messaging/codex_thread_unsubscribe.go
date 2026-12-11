@@ -16,14 +16,19 @@ func (h *Handler) unsubscribeCodexThreadIfUnusedLocked(
 	ctx context.Context,
 	subscriptionAgent agent.CodexThreadSubscriptionAgent,
 	threadID string,
+	expectedVersion uint64,
+	excludeBindingKey string,
 ) (bool, error) {
 	threadID = strings.TrimSpace(threadID)
 	if subscriptionAgent == nil || threadID == "" {
 		return false, nil
 	}
-	if h.ensureCodexSessions().activeFrontendUsesThread(threadID) ||
+	if h.ensureCodexSessions().activeFrontendUsesThreadExcept(threadID, excludeBindingKey) ||
 		h.hasNonterminalCodexTaskForThread(threadID) {
 		return false, nil
+	}
+	if versioned, ok := subscriptionAgent.(agent.CodexThreadVersionedSubscriptionAgent); ok {
+		return versioned.UnsubscribeCodexThreadAtVersion(ctx, threadID, expectedVersion)
 	}
 	return subscriptionAgent.UnsubscribeCodexThread(ctx, threadID)
 }
@@ -45,7 +50,11 @@ func (h *Handler) unsubscribeCodexThreadAfterTask(agentName string, threadID str
 		return
 	}
 	defer unlock()
-	if _, err := h.unsubscribeCodexThreadIfUnusedLocked(ctx, subscriptionAgent, threadID); err != nil {
+	expectedVersion := uint64(0)
+	if versioned, ok := subscriptionAgent.(agent.CodexThreadVersionedSubscriptionAgent); ok {
+		expectedVersion = versioned.CodexThreadSubscriptionVersion(threadID)
+	}
+	if _, err := h.unsubscribeCodexThreadIfUnusedLocked(ctx, subscriptionAgent, threadID, expectedVersion, ""); err != nil {
 		log.Printf("[codex-subscription] 终态退订失败 thread=%q: %v", threadID, err)
 	}
 }

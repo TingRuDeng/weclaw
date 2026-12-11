@@ -67,6 +67,7 @@ func (a *ACPAgent) SteerCodexInput(ctx context.Context, req CodexTurnRequest) (s
 type codexAdmittedTurnContextKey struct{}
 
 func (a *ACPAgent) runCodexTurn(ctx context.Context, req CodexTurnRequest, raceRetries int) (string, error) {
+	baseCtx := ctx
 	a.codexAdmissionMu.Lock()
 	admissionLocked := true
 	defer func() {
@@ -107,7 +108,7 @@ func (a *ACPAgent) runCodexTurn(ctx context.Context, req CodexTurnRequest, raceR
 	if binding.State.Active {
 		a.codexAdmissionMu.Unlock()
 		admissionLocked = false
-		return a.steerAndObserveCodexTurnWithPermit(ctx, req, binding.State, raceRetries, releasePermit)
+		return a.steerAndObserveCodexTurnWithPermit(baseCtx, req, binding.State, raceRetries, releasePermit)
 	}
 	lease, err := a.codexOwners.beginTurn(req.Runtime)
 	if err != nil {
@@ -123,7 +124,7 @@ func (a *ACPAgent) runCodexTurn(ctx context.Context, req CodexTurnRequest, raceR
 				case <-resolved:
 				}
 			}
-			return a.redispatchCodexTurn(ctx, req, raceRetries-1)
+			return a.redispatchCodexTurn(baseCtx, req, raceRetries-1)
 		}
 		return "", err
 	}
@@ -155,31 +156,41 @@ func (a *ACPAgent) runCodexTurn(ctx context.Context, req CodexTurnRequest, raceR
 			if err := notifyCodexInputAttempt(req, baseline, CodexInputAttemptUnconfirmed); err != nil {
 				log.Printf("[codex-input] 保存未知交付状态失败 thread=%q: %v", req.Runtime.Ref.ThreadID, err)
 			}
+			lease.markUncertain()
+			retainLease = true
 			return "", confirmErr
 		}
 		if err := lease.accept(turnID); err != nil {
-			return "", err
+			lease.markUncertain()
+			retainLease = true
+			return "", fmt.Errorf("%w: %v", errCodexTurnStartAcceptanceFailed, err)
 		}
 		if err := notifyCodexInputAttempt(req, baseline, CodexInputAttemptAccepted); err != nil {
 			log.Printf("[codex-input] 保存已确认交付状态失败 thread=%q turn=%q: %v", req.Runtime.Ref.ThreadID, turnID, err)
 		}
 		if req.OnTurnStarted != nil {
 			if err := req.OnTurnStarted(req.Runtime.Ref, turnID); err != nil {
-				return "", err
+				lease.markUncertain()
+				retainLease = true
+				return "", fmt.Errorf("%w: %v", errCodexTurnStartAcceptanceFailed, err)
 			}
 		}
 		releasePermit()
 		reply, runErr = a.WatchCodexThreadEventsForTurn(
-			ctx, req.Runtime.Ref.ConversationID, req.Runtime.Ref.ThreadID, turnID, req.OnProgressEvent,
+			baseCtx, req.Runtime.Ref.ConversationID, req.Runtime.Ref.ThreadID, turnID, req.OnProgressEvent,
 		)
 	}
-	if runErr != nil && raceRetries > 0 && lease.acceptedTurnID() == "" && isCodexRejectedTurnStateRace(runErr) {
+	uncertain := codexTurnExitLacksTerminalProof(runErr)
+	if runErr != nil && !uncertain && raceRetries > 0 && lease.acceptedTurnID() == "" && isCodexRejectedTurnStateRace(runErr) {
 		lease.finish()
 		releasePermit()
-		return a.redispatchCodexTurn(ctx, req, raceRetries-1)
+		return a.redispatchCodexTurn(baseCtx, req, raceRetries-1)
 	}
-	if runErr != nil && lease.acceptedTurnID() == "" {
+	if runErr != nil && !uncertain && lease.acceptedTurnID() == "" {
 		recordCodexRejectedInputAttempt(req, baseline)
+	}
+	if retainCodexTurnLeaseOnUnprovenExit(lease, runErr) {
+		retainLease = true
 	}
 	var interrupted *CodexTurnInterruptedError
 	if errors.As(runErr, &interrupted) {
@@ -188,6 +199,25 @@ func (a *ACPAgent) runCodexTurn(ctx context.Context, req CodexTurnRequest, raceR
 		retainLease = true
 	}
 	return reply, runErr
+}
+
+// codexTurnExitLacksTerminalProof identifies the exits where the client lost
+// the observation or confirmation channel after input may have reached the
+// Host. The writer lease stays uncertain until an authoritative terminal
+// snapshot releases it.
+func retainCodexTurnLeaseOnUnprovenExit(lease *codexWriterLease, runErr error) bool {
+	if !codexTurnExitLacksTerminalProof(runErr) {
+		return false
+	}
+	lease.markUncertain()
+	return true
+}
+
+func codexTurnExitLacksTerminalProof(runErr error) bool {
+	return errors.Is(runErr, ErrCodexObserverDetached) ||
+		errors.Is(runErr, ErrCodexInputDeliveryUnconfirmed) ||
+		errors.Is(runErr, errCodexTurnStartAcceptanceFailed) ||
+		errors.Is(runErr, errCodexInteractionResponseFailed)
 }
 
 func (a *ACPAgent) resolveCodexRuntimeForInputLocked(
@@ -594,13 +624,15 @@ func (a *ACPAgent) runCodexTurnWithLease(ctx context.Context, opts codexLeasedTu
 	req := opts.request
 	onStarted := func(turnID string) error {
 		if err := opts.lease.accept(turnID); err != nil {
-			return err
+			return fmt.Errorf("%w: %v", errCodexTurnStartAcceptanceFailed, err)
 		}
 		if err := notifyCodexInputAttempt(req, opts.baseline, CodexInputAttemptAccepted); err != nil {
 			log.Printf("[codex-input] 保存已确认交付状态失败 thread=%q turn=%q: %v", req.Runtime.Ref.ThreadID, turnID, err)
 		}
 		if req.OnTurnStarted != nil {
-			return req.OnTurnStarted(req.Runtime.Ref, turnID)
+			if err := req.OnTurnStarted(req.Runtime.Ref, turnID); err != nil {
+				return fmt.Errorf("%w: %v", errCodexTurnStartAcceptanceFailed, err)
+			}
 		}
 		return nil
 	}

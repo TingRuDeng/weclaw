@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,6 +33,21 @@ type startRuntime struct {
 	shutdownTimeout time.Duration
 	configModTime   time.Time
 	runBridgeFn     func() error
+	shutdown        *runtimeShutdownDecision
+}
+
+// runtimeShutdownDecision records the coordinated Host policy once and applies
+// it at the single final Agent shutdown boundary.
+type runtimeShutdownDecision struct {
+	once     sync.Once
+	stopHost bool
+}
+
+func (d *runtimeShutdownDecision) stop(handler *messaging.Handler) {
+	if d == nil || handler == nil {
+		return
+	}
+	d.once.Do(func() { handler.StopAgentsWithHostPolicy(d.stopHost) })
 }
 
 type runtimeDrainer interface {
@@ -125,6 +141,10 @@ func runForegroundStartWithNotifier(cfg *config.Config, notifier *daemonReadyNot
 		handler.SetAntigravityClient(agClient)
 	}
 	backgroundStarts := make([]<-chan struct{}, 0, 2)
+	// Early startup failures retain the existing default of stopping every
+	// process-owning Agent. A coordinated shutdown overwrites the policy with
+	// the Host decision carried by PrepareRuntimeRestart.
+	shutdown := &runtimeShutdownDecision{stopHost: true}
 	defer func() {
 		cancel()
 		waitCtx, waitCancel := context.WithTimeout(context.Background(), defaultRuntimeShutdownTimeout)
@@ -143,7 +163,7 @@ func runForegroundStartWithNotifier(cfg *config.Config, notifier *daemonReadyNot
 		if timedOut {
 			log.Printf("Timed out waiting for startup Agent cleanup: %v", waitCtx.Err())
 		}
-		handler.StopAgents()
+		shutdown.stop(handler)
 	}()
 	recoveryCtx, recoveryCancel := context.WithTimeout(ctx, 2*time.Minute)
 	if err := handler.RecoverRuntimeRestart(recoveryCtx); err != nil {
@@ -171,6 +191,7 @@ func runForegroundStartWithNotifier(cfg *config.Config, notifier *daemonReadyNot
 	runtime := startRuntime{
 		ctx: ctx, cancel: cancel, cfg: cfg, handler: handler, registry: registry, trace: traceStore,
 		drain: handler, shutdownTimeout: defaultRuntimeShutdownTimeout, configModTime: configModTime,
+		shutdown: shutdown,
 	}
 	if err := runtime.startServices(); err != nil {
 		return err
@@ -537,6 +558,9 @@ func (runtime startRuntime) runUntilShutdown(signals <-chan os.Signal) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
 		result, err := coordinator.PrepareRuntimeRestart(shutdownCtx, true)
 		cancel()
+		if runtime.shutdown != nil {
+			runtime.shutdown.stopHost = err == nil && result.StopsManagedHost()
+		}
 		if err != nil {
 			log.Printf("Coordinated Codex Host shutdown was not completed; preserving Host: %v", err)
 		} else if result.RemainingTasks > 0 {

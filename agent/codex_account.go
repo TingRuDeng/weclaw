@@ -566,8 +566,28 @@ func (a *ACPAgent) startManagedHost(ctx context.Context, socketPath string) erro
 	return a.startManagedCodexHostLocked(ctx, socketPath)
 }
 
-func (a *ACPAgent) rollbackCodexAccountSwitch(ctx context.Context, store *codexauth.Store, live *codexauth.Snapshot, previous *codexauth.Profile) error {
+// codexTargetHostAlive reports whether the target Host may still be running.
+// It combines the in-process client state with the managed lifecycle metadata
+// and a bounded socket probe so a Host started outside this client is still
+// stopped before old credentials are restored. An unreadable endpoint is
+// treated as alive because absence of proof cannot authorize a credential swap.
+func (a *ACPAgent) codexTargetHostAlive(ctx context.Context, socketPath string) bool {
 	if a.isRuntimeStarted() {
+		return true
+	}
+	if metadata, err := a.readCodexHostMetadata(socketPath); err == nil &&
+		metadata.State == "running" && metadata.PID > 0 && codexHostProcessAlive(metadata.PID) {
+		return true
+	}
+	listening, err := codexHostSocketListening(ctx, socketPath)
+	if err != nil {
+		return true
+	}
+	return listening
+}
+
+func (a *ACPAgent) rollbackCodexAccountSwitch(ctx context.Context, store *codexauth.Store, live *codexauth.Snapshot, previous *codexauth.Profile) error {
+	if a.codexTargetHostAlive(ctx, store.SocketPath()) {
 		if err := a.stopManagedHost(ctx, store.SocketPath()); err != nil {
 			return fmt.Errorf("stop failed target host: %w", err)
 		}
@@ -592,6 +612,8 @@ func (a *ACPAgent) rollbackCodexAccountSwitch(ctx context.Context, store *codexa
 		if err := a.setManagedCodexHostAccountIdentityLocked(store.SocketPath(), nil, *previous); err != nil {
 			return err
 		}
+	} else if err := a.clearCodexHostAccountIdentityLocked(store.SocketPath()); err != nil {
+		return err
 	}
 	a.markAllCodexThreadsResumeOnFirstUse()
 	return nil

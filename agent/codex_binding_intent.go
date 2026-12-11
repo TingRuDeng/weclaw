@@ -210,6 +210,10 @@ func (a *ACPAgent) commitCodexThreadBindingIntent(
 		if a.codexThreadSubscriptions == nil {
 			a.codexThreadSubscriptions = make(map[string]uint64)
 		}
+		if a.codexSubVersions == nil {
+			a.codexSubVersions = make(map[string]uint64)
+		}
+		a.codexSubVersions[intent.ref.ThreadID]++
 		a.codexThreadSubscriptions[intent.ref.ThreadID] = a.wireEpoch
 	}
 	a.mu.Unlock()

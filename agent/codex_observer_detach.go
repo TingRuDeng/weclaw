@@ -27,6 +27,18 @@ func ContextWithCodexObserverDetach(ctx context.Context) (context.Context, func(
 	}
 }
 
+func codexObserverDetachClosed(detach <-chan struct{}) bool {
+	if detach == nil {
+		return false
+	}
+	select {
+	case <-detach:
+		return true
+	default:
+		return false
+	}
+}
+
 func codexObserverDetachFromContext(ctx context.Context) <-chan struct{} {
 	if ctx == nil {
 		return nil

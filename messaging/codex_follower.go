@@ -332,6 +332,13 @@ func (h *Handler) reconcileCodexFollower(ctx context.Context, registry *platform
 		return err
 	}
 	opts.runtimeGeneration = runtimeBinding.RuntimeGeneration
+	// Snapshot the subscription version before reading the idle state. A new
+	// turn that subscribes after this point increments the version and vetoes
+	// the inactive-follower unsubscribe below.
+	subscriptionVersion := uint64(0)
+	if versioned, ok := ag.(agent.CodexThreadVersionedSubscriptionAgent); ok {
+		subscriptionVersion = versioned.CodexThreadSubscriptionVersion(snapshot.Target.ThreadID)
+	}
 	prepared, err := h.prepareExternalCodexTask(opts)
 	if err != nil {
 		return err
@@ -438,12 +445,12 @@ func (h *Handler) reconcileCodexFollower(ctx context.Context, registry *platform
 		if err := h.reconcileInactiveCodexFollower(snapshot, prepared.state); err != nil {
 			return err
 		}
-		if subscriptionAgent, ok := ag.(agent.CodexThreadSubscriptionAgent); ok {
-			if _, err := subscriptionAgent.UnsubscribeCodexThread(ctx, snapshot.Target.ThreadID); err != nil {
-				return fmt.Errorf("释放空闲 Codex observer: %w", err)
-			}
+		if current, ok := h.ensureCodexSessions().followerSnapshot(snapshot.BindingKey); ok {
+			snapshot = current
 		}
-		return nil
+		h.codexFollowerDeliveryMu.RUnlock()
+		deliveryLocked = false
+		return h.releaseInactiveCodexFollowerSubscription(ctx, ag, snapshot, subscriptionVersion)
 	}
 	reservation, err := h.reserveExternalCodexTask(opts, prepared)
 	if err != nil {
@@ -603,6 +610,12 @@ func (h *Handler) reconcileInactiveCodexFollower(snapshot codexFollowerSnapshot,
 	if turnID == "" || turnID == strings.TrimSpace(snapshot.FollowTurnID) && !snapshot.FollowTurnPending {
 		return nil
 	}
+	if isCodexFollowerInterruptedStatus(state.LastTurnStatus) {
+		// The turn is confirmed non-active. No outbox delivery is generated
+		// without local /stop evidence, but the follower cursor must advance so
+		// the same terminal turn is not reconciled forever.
+		return h.ensureCodexSessions().commitFollowerTurnClaim(snapshot, turnID)
+	}
 	draft, terminal := codexFollowerTerminalDraft(snapshot, state)
 	if !terminal {
 		return nil
@@ -652,6 +665,15 @@ func codexFollowerTerminalDraft(snapshot codexFollowerSnapshot, state externalCo
 		Text:             text,
 		IdempotencyKey:   codexFollowerTerminalOutboxID(snapshot, state.LastTurnID),
 	}, true
+}
+
+func isCodexFollowerInterruptedStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "interrupted", "cancelled", "canceled":
+		return true
+	default:
+		return false
+	}
 }
 
 func codexFollowerTerminalOutboxID(snapshot codexFollowerSnapshot, turnID string) string {
@@ -761,11 +783,19 @@ func (h *Handler) finalizeHeldCodexFollowerRecovery(
 	state externalCodexTaskState,
 ) error {
 	status := strings.ToLower(strings.TrimSpace(state.LastTurnStatus))
-	stopped := status == "interrupted" || status == "cancelled" || status == "canceled"
+	interrupted := isCodexFollowerInterruptedStatus(status)
+	stopped := interrupted && entry.Stopped
 	failed := status == "failed" || status == "error"
 	text := strings.TrimSpace(state.LastAgentMessageText)
 	if stopped {
 		text = renderFinalStopped("")
+	} else if interrupted {
+		const externalInterruptText = "Codex 本地任务已中断。"
+		if text == "" {
+			text = externalInterruptText
+		} else {
+			text += "\n\n" + externalInterruptText
+		}
 	} else if failed {
 		text = renderFinalFailure("", fmt.Errorf("Codex 本地任务执行失败"))
 	} else if text == "" {
@@ -786,5 +816,54 @@ func (h *Handler) finalizeHeldCodexFollowerRecovery(
 		return err
 	}
 	outbox.releaseHeldCodexFollowerRecovery(entry.ID)
+	return nil
+}
+
+// releaseInactiveCodexFollowerSubscription releases an idle observer only
+// after revalidating, under the thread control lock, that the follower binding
+// is unchanged, the thread is still idle, and no newer subscription replaced
+// the snapshot version. Any unproven condition keeps the subscription.
+func (h *Handler) releaseInactiveCodexFollowerSubscription(
+	ctx context.Context,
+	ag agent.Agent,
+	snapshot codexFollowerSnapshot,
+	expectedVersion uint64,
+) error {
+	subscriptionAgent, ok := ag.(agent.CodexThreadSubscriptionAgent)
+	if !ok {
+		return nil
+	}
+	runtimeAgent, ok := ag.(agent.CodexThreadRuntimeAgent)
+	if !ok {
+		return nil
+	}
+	controlCtx, cancel := h.codexThreadControlContext(ctx)
+	defer cancel()
+	// The authoritative read is a slow external RPC. Perform it before taking
+	// the thread control lock so a slow Host cannot block /cx release or switch
+	// for the same thread. A subscribe that races this read increments the
+	// subscription version and is still rejected by the final unsubscribe.
+	if !h.ensureCodexSessions().followerMatches(snapshot) {
+		return nil
+	}
+	state, err := runtimeAgent.ReadCodexThreadState(
+		controlCtx, snapshot.ConversationID, snapshot.Target.ThreadID,
+	)
+	if err != nil || state.Active {
+		return nil
+	}
+	unlock, err := h.lockCodexThreadControlContext(controlCtx, snapshot.Target.ThreadID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if !h.ensureCodexSessions().followerMatches(snapshot) {
+		return nil
+	}
+	if _, err := h.unsubscribeCodexThreadIfUnusedLocked(
+		controlCtx, subscriptionAgent, snapshot.Target.ThreadID, expectedVersion, snapshot.BindingKey,
+	); err != nil {
+		return fmt.Errorf("释放空闲 Codex observer: %w", err)
+	}
 	return nil
 }

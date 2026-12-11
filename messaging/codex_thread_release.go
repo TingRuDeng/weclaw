@@ -97,8 +97,12 @@ func (h *Handler) handleCodexReleaseCommand(runtime codexSessionCommandRuntime) 
 	var unsubscribeErr error
 	if lockedThreadID != "" {
 		if subscriptionAgent, ok := runtime.agent.(agent.CodexThreadSubscriptionAgent); ok {
+			expectedVersion := uint64(0)
+			if versioned, ok := subscriptionAgent.(agent.CodexThreadVersionedSubscriptionAgent); ok {
+				expectedVersion = versioned.CodexThreadSubscriptionVersion(lockedThreadID)
+			}
 			_, unsubscribeErr = h.unsubscribeCodexThreadIfUnusedLocked(
-				runtime.ctx, subscriptionAgent, lockedThreadID,
+				runtime.ctx, subscriptionAgent, lockedThreadID, expectedVersion, "",
 			)
 		}
 	}

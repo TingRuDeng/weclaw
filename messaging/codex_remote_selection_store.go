@@ -78,7 +78,15 @@ func codexRemoteSelectionActiveThreadID(snapshot codexRemoteSelectionSnapshot) s
 // activeFrontendUsesThread considers only each frontend's current workspace;
 // historical durable bindings do not keep runtime ownership alive.
 func (s *codexSessionStore) activeFrontendUsesThread(threadID string) bool {
+	return s.activeFrontendUsesThreadExcept(threadID, "")
+}
+
+// activeFrontendUsesThreadExcept ignores one binding that is itself being
+// released or reconciled. Every other frontend that still selects the thread
+// blocks the observer unsubscribe.
+func (s *codexSessionStore) activeFrontendUsesThreadExcept(threadID string, excludeBindingKey string) bool {
 	threadID = strings.TrimSpace(threadID)
+	excludeBindingKey = strings.TrimSpace(excludeBindingKey)
 	if threadID == "" {
 		return false
 	}
@@ -87,7 +95,10 @@ func (s *codexSessionStore) activeFrontendUsesThread(threadID string) bool {
 	if _, archived := s.archived[threadID]; archived {
 		return false
 	}
-	for _, binding := range s.bindings {
+	for bindingKey, binding := range s.bindings {
+		if excludeBindingKey != "" && bindingKey == excludeBindingKey {
+			continue
+		}
 		workspaceRoot := normalizeCodexWorkspaceRoot(binding.ActiveWorkspace)
 		if workspaceRoot == "" {
 			continue

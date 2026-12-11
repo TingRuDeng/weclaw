@@ -233,6 +233,10 @@ type terminalOutbox struct {
 	deliveryDecision func(*terminalOutboxEntry) (bool, string)
 	deliveryBarrier  *sync.RWMutex
 	replayDelivered  func(*terminalOutboxEntry) error
+	deliveryTimeout  time.Duration
+	// attachDeferrals keeps attach_not_ready backoff in memory only so a busy
+	// follower attach never forces a full outbox persist/fsync per wakeup.
+	attachDeferrals map[string]int
 }
 
 // DefaultTerminalOutboxFile 返回终态 outbox 的主机级状态文件。
@@ -321,6 +325,7 @@ func newTerminalOutbox(path string, registry *platform.Registry, traceRecorders 
 		releaseHeld: make(map[string]bool), releaseBusy: make(map[string]bool), processing: make(map[string]bool),
 		wake: make(chan struct{}, 1), now: time.Now, syncDirectory: syncTerminalOutboxDirectory,
 		maxEntries: terminalOutboxMaxEntries, maxAttempts: terminalOutboxMaxAttempts,
+		attachDeferrals: make(map[string]int),
 	}
 	if len(traceRecorders) > 0 {
 		outbox.trace = traceRecorders[0]

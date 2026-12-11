@@ -17,11 +17,37 @@ import (
 
 var ErrRuntimeRestartBlocked = errors.New("运行时重启条件不满足")
 
+// RuntimeHostShutdownPolicy states how the service releases the Codex Host
+// client at process exit. The zero value keeps the Host for other frontends.
+type RuntimeHostShutdownPolicy string
+
+const (
+	RuntimeHostShutdownDetachClient RuntimeHostShutdownPolicy = "detach_client"
+	RuntimeHostShutdownStopManaged  RuntimeHostShutdownPolicy = "stop_managed"
+)
+
 type RuntimeRestartResult struct {
 	ActiveTasks    int                        `json:"active_tasks"`
 	RemainingTasks int                        `json:"remaining_tasks"`
 	Codex          bool                       `json:"codex"`
 	CodexHost      agent.CodexRestartSnapshot `json:"codex_host"`
+	HostShutdown   RuntimeHostShutdownPolicy  `json:"host_shutdown,omitempty"`
+}
+
+// StopsManagedHost reports whether shutdown may stop the managed Codex Host.
+// Every other outcome keeps the Host and releases only this client connection.
+func (r RuntimeRestartResult) StopsManagedHost() bool {
+	return r.HostShutdown == RuntimeHostShutdownStopManaged
+}
+
+func (r RuntimeRestartResult) hostShutdownForOutcome(err error) RuntimeHostShutdownPolicy {
+	if err != nil || r.RemainingTasks > 0 {
+		return RuntimeHostShutdownDetachClient
+	}
+	if r.Codex && r.CodexHost.HostStopped {
+		return RuntimeHostShutdownStopManaged
+	}
+	return RuntimeHostShutdownDetachClient
 }
 
 type runtimeRestartState struct {
@@ -89,7 +115,11 @@ func (h *Handler) PrepareRuntimeRestartWithOptions(
 	forceDrain bool,
 	stopConflictingCodexHosts bool,
 	forceTerminateCodex bool,
-) (RuntimeRestartResult, error) {
+) (result RuntimeRestartResult, retErr error) {
+	// Every exit publishes the Host policy that the outer shutdown uses. A
+	// failed or incomplete coordination keeps the Host and detaches only this
+	// client; only a committed managed stop authorizes stopping the Host.
+	defer func() { result.HostShutdown = result.hostShutdownForOutcome(retErr) }()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -116,7 +146,7 @@ func (h *Handler) PrepareRuntimeRestartWithOptions(
 	}
 
 	drain, err := h.Drain(ctx, forceDrain)
-	result := RuntimeRestartResult{ActiveTasks: drain.ActiveTasks, RemainingTasks: drain.RemainingTasks}
+	result = RuntimeRestartResult{ActiveTasks: drain.ActiveTasks, RemainingTasks: drain.RemainingTasks}
 	if err != nil {
 		_ = h.releaseRuntimeRestartLease()
 		return result, err
@@ -260,6 +290,7 @@ func (h *Handler) forceCompleteUnsafeRuntimeRestart(ctx context.Context) (Runtim
 	}
 	result.Codex = true
 	result.CodexHost = snapshot
+	result.HostShutdown = result.hostShutdownForOutcome(nil)
 	h.runtimeRestartResult = result
 	h.runtimeRestartUnsafe = false
 	return result, nil

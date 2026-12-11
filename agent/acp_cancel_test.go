@@ -248,3 +248,48 @@ func waitForCodexTurnChannel(t *testing.T, a *ACPAgent, threadID string) {
 	}
 	t.Fatalf("thread %s turn channel was not registered", threadID)
 }
+
+func TestChatCodexAppServerCancelDuringTurnStartReportsUnknownDelivery(t *testing.T) {
+	t.Setenv("WECLAW_HOME", t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	a := NewACPAgent(ACPAgentConfig{Command: "codex", Args: []string{"app-server", "--listen", "stdio://"}, Cwd: t.TempDir()})
+	turnStartCalls := 0
+	interruptCalled := make(chan struct{}, 1)
+	turnStartIssued := make(chan struct{})
+	a.rpcCall = func(ctx context.Context, method string, _ interface{}) (json.RawMessage, error) {
+		switch method {
+		case "thread/start":
+			return json.RawMessage(`{"thread":{"id":"thread-1"}}`), nil
+		case "turn/start":
+			turnStartCalls++
+			close(turnStartIssued)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		case "turn/interrupt":
+			interruptCalled <- struct{}{}
+			return json.RawMessage(`{}`), nil
+		default:
+			return nil, fmt.Errorf("unexpected method %s", method)
+		}
+	}
+	createCodexThreadForTest(t, ctx, a, "conversation-1")
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.chatCodexAppServer(codexAppServerTurnOptions{ctx: ctx, conversationID: "conversation-1", message: "hello"})
+		done <- err
+	}()
+	<-turnStartIssued
+	cancel()
+	if err := <-done; !errors.Is(err, ErrCodexInputDeliveryUnknown) {
+		t.Fatalf("chat error=%v, want ErrCodexInputDeliveryUnknown", err)
+	}
+	if turnStartCalls != 1 {
+		t.Fatalf("turn/start calls=%d, want exactly one write", turnStartCalls)
+	}
+	select {
+	case <-interruptCalled:
+		t.Fatal("cancel without a turn ID must not call turn/interrupt")
+	default:
+	}
+}

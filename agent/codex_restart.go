@@ -160,6 +160,10 @@ func (a *ACPAgent) PrepareCodexRestartWithOptions(
 	var snapshot CodexRestartSnapshot
 	var plannedConflicts []codexHostConflictTarget
 	if stopConflictingCodexHosts {
+		// The first external process mutation makes the gate unavailable until
+		// the complete restart commits. A later failure keeps the pending
+		// journal for ForceCompleteCodexRestart and never reopens admission.
+		available = false
 		initialGeneration := uint64(0)
 		if metadata, metadataErr := a.validateManagedCodexHost(socketPath); metadataErr == nil {
 			initialGeneration = metadata.Generation
@@ -193,6 +197,7 @@ func (a *ACPAgent) PrepareCodexRestartWithOptions(
 		a.codexRestartMu.Lock()
 		a.codexRestartSnapshot = snapshot
 		a.codexRestartPrepared = true
+		a.codexRestartPending = false
 		a.codexRestartMu.Unlock()
 		a.detachForceStoppedCodexHostClient()
 		available = false
@@ -264,6 +269,7 @@ func (a *ACPAgent) PrepareCodexRestartWithOptions(
 	a.codexRestartMu.Lock()
 	a.codexRestartSnapshot = snapshot
 	a.codexRestartPrepared = true
+	a.codexRestartPending = false
 	a.codexRestartMu.Unlock()
 
 	available = false
@@ -329,9 +335,13 @@ func (a *ACPAgent) stopExplicitCodexHostConflicts(
 	if err := persistIntent(snapshot); err != nil {
 		return CodexRestartSnapshot{}, nil, fmt.Errorf("持久化冲突 Codex Host 重启意图: %w", err)
 	}
+	// The durable, still-incomplete stop plan is not a prepared transaction.
+	// Only a pending journal is available for ForceCompleteCodexRestart until
+	// every conflicting Host and the final snapshot converge.
 	a.codexRestartMu.Lock()
 	a.codexRestartSnapshot = snapshot
-	a.codexRestartPrepared = true
+	a.codexRestartPrepared = false
+	a.codexRestartPending = true
 	a.codexRestartMu.Unlock()
 
 	stopped := make(map[int]bool, len(verified))
@@ -418,10 +428,10 @@ func (a *ACPAgent) ForceCompleteCodexRestart(
 	a.codexAdmissionMu.Lock()
 	defer a.codexAdmissionMu.Unlock()
 	a.codexRestartMu.Lock()
-	prepared := a.codexRestartPrepared
+	pending := a.codexRestartPrepared || a.codexRestartPending
 	snapshot := a.codexRestartSnapshot
 	a.codexRestartMu.Unlock()
-	if !prepared {
+	if !pending {
 		return CodexRestartSnapshot{}, fmt.Errorf("没有可强制收敛的 Codex Host 重启事务")
 	}
 	if err := a.forceCloseCodexDesktopApp(ctx); err != nil {
@@ -451,6 +461,7 @@ func (a *ACPAgent) ForceCompleteCodexRestart(
 	a.codexRestartMu.Lock()
 	a.codexRestartSnapshot = result
 	a.codexRestartPrepared = true
+	a.codexRestartPending = false
 	a.codexRestartMu.Unlock()
 	a.detachForceStoppedCodexHostClient()
 	return result, nil
@@ -481,7 +492,7 @@ func (a *ACPAgent) CancelCodexRestart(ctx context.Context) error {
 		return nil
 	}
 	a.codexRestartMu.Lock()
-	prepared := a.codexRestartPrepared
+	prepared := a.codexRestartPrepared || a.codexRestartPending
 	previous := a.codexRestartSnapshot
 	a.codexRestartMu.Unlock()
 	if !prepared {
@@ -493,6 +504,7 @@ func (a *ACPAgent) CancelCodexRestart(ctx context.Context) error {
 		a.ensureCodexAppServerGate().finishRestart(true)
 		a.codexRestartMu.Lock()
 		a.codexRestartPrepared = false
+		a.codexRestartPending = false
 		a.codexRestartMu.Unlock()
 		return nil
 	}
@@ -507,6 +519,7 @@ func (a *ACPAgent) CancelCodexRestart(ctx context.Context) error {
 	a.codexRestartMu.Lock()
 	a.codexRestartSnapshot = verified
 	a.codexRestartPrepared = false
+	a.codexRestartPending = false
 	a.codexRestartMu.Unlock()
 	return nil
 }

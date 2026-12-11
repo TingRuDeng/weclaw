@@ -400,3 +400,71 @@ func TestRecoverRuntimeRestartKeepsStateWhenHostVerificationFails(t *testing.T) 
 		t.Fatalf("failed verification removed recovery state: %v", err)
 	}
 }
+
+func TestPrepareRuntimeRestartPublishesStructuredHostShutdownPolicy(t *testing.T) {
+	tests := []struct {
+		name       string
+		snapshot   agent.CodexRestartSnapshot
+		prepareErr error
+		want       RuntimeHostShutdownPolicy
+	}{
+		{
+			name:     "managed host stopped",
+			snapshot: agent.CodexRestartSnapshot{HostGeneration: 7, HostStopped: true},
+			want:     RuntimeHostShutdownStopManaged,
+		},
+		{
+			name:     "native official daemon retained",
+			snapshot: agent.CodexRestartSnapshot{HostGeneration: 7, HostStopped: false},
+			want:     RuntimeHostShutdownDetachClient,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("WECLAW_HOME", t.TempDir())
+			h := NewHandler(nil, nil)
+			h.runtimeRestartStateFile = filepath.Join(t.TempDir(), "runtime-restart.json")
+			controller := newFakeCodexRestartAgent()
+			controller.prepareResult = test.snapshot
+			controller.prepareErr = test.prepareErr
+			h.SetDefaultAgent("codex", controller)
+
+			result, err := h.PrepareRuntimeRestart(context.Background(), false)
+			if err != nil {
+				t.Fatalf("PrepareRuntimeRestart: %v", err)
+			}
+			if result.HostShutdown != test.want || result.StopsManagedHost() != (test.want == RuntimeHostShutdownStopManaged) {
+				t.Fatalf("result=%#v, want HostShutdown=%q", result, test.want)
+			}
+		})
+	}
+}
+
+func TestPrepareRuntimeRestartDetachesClientWhenHostCoordinationFails(t *testing.T) {
+	tests := []struct {
+		name       string
+		prepareErr error
+	}{
+		{name: "unsafe stop outcome", prepareErr: agent.ErrCodexRestartUnsafe},
+		{name: "desktop frontend active", prepareErr: agent.ErrCodexDesktopFrontendActive},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("WECLAW_HOME", t.TempDir())
+			h := NewHandler(nil, nil)
+			h.runtimeRestartStateFile = filepath.Join(t.TempDir(), "runtime-restart.json")
+			controller := newFakeCodexRestartAgent()
+			controller.prepareResult = agent.CodexRestartSnapshot{HostGeneration: 7, HostStopped: true}
+			controller.prepareErr = test.prepareErr
+			h.SetDefaultAgent("codex", controller)
+
+			result, err := h.PrepareRuntimeRestart(context.Background(), false)
+			if err == nil {
+				t.Fatal("PrepareRuntimeRestart error=nil, want coordination failure")
+			}
+			if result.HostShutdown != RuntimeHostShutdownDetachClient || result.StopsManagedHost() {
+				t.Fatalf("result=%#v, want detach-client policy on failure", result)
+			}
+		})
+	}
+}

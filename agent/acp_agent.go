@@ -95,6 +95,7 @@ type ACPAgent struct {
 	codexThreadLifecycleCounter uint64
 	threads                     map[string]string // conversationID -> threadID (codex app-server)
 	codexThreadSubscriptions    map[string]uint64 // threadID -> subscribed wire epoch
+	codexSubVersions            map[string]uint64 // threadID -> monotonic subscribe/unsubscribe version
 	codexThreadConfigs          map[string]CodexThreadConfig
 	codexThreadConfigRevisions  map[string]uint64
 	codexThreadProviders        map[string]string
@@ -168,6 +169,7 @@ type ACPAgent struct {
 	codexRestartMu             sync.Mutex
 	codexRestartSnapshot       CodexRestartSnapshot
 	codexRestartPrepared       bool
+	codexRestartPending        bool
 	codexAccountSafetyOnce     sync.Once
 	codexAccountStoreCall      func() (*codexauth.Store, error)
 	stopManagedHostCall        func(context.Context, string) error

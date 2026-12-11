@@ -392,6 +392,18 @@ func newACPScanner(reader io.Reader) *bufio.Scanner {
 
 // Stop terminates the subprocess and cancels any in-flight Start.
 func (a *ACPAgent) Stop() {
+	a.stop(false)
+}
+
+// StopWithHostPolicy stops this Agent. When stopHost is false and the Agent
+// owns a Codex shared Host client, only the local client connection is
+// released; a Host retained by an outer restart transaction keeps running.
+// Other ACP runtimes always stop because their process is this client's child.
+func (a *ACPAgent) StopWithHostPolicy(stopHost bool) {
+	a.stop(!stopHost)
+}
+
+func (a *ACPAgent) stop(keepCodexHost bool) {
 	a.mu.Lock()
 	a.stopRequested++
 	cancelStart := a.startCancel
@@ -418,7 +430,14 @@ func (a *ACPAgent) Stop() {
 		a.setCodexRuntimeMode(CodexRuntimeUnknown)
 	}
 	if a.usesCodexSharedHost() {
-		connection, cmd, done := a.disconnectCodexHostClient(true)
+		connection, cmd, done := a.disconnectCodexHostClient(!keepCodexHost)
+		if keepCodexHost {
+			if connection != nil {
+				_ = connection.Close()
+			}
+			a.failRuntimeWaiters("Codex app-server client stopped")
+			return
+		}
 		if connection == nil && cmd == nil {
 			a.failRuntimeWaiters("Codex app-server client stopped")
 			return

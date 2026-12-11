@@ -396,6 +396,10 @@ func TestCodexFollowerCatchupDoesNotProjectUnknownInterruptAsUserStop(t *testing
 	if len(f.outbox.entries) != 0 {
 		t.Fatalf("unknown interrupted turn created a terminal delivery: %+v", f.outbox.entries)
 	}
+	updated, ok := f.h.ensureCodexSessions().followerSnapshot(f.bindingKey)
+	if !ok || updated.FollowTurnID != "turn-interrupted" || updated.FollowTurnPending {
+		t.Fatalf("follower after interrupted catchup=%#v ok=%v, want cursor advanced and pending cleared", updated, ok)
+	}
 }
 
 func TestCodexReplayWakesRunningOutboxWorkerImmediately(t *testing.T) {

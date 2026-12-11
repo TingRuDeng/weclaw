@@ -79,6 +79,7 @@ func (o *terminalOutbox) mutateEntryLocked(
 
 // removeEntryLocked 原子删除指定索引条目并在落盘失败时恢复原切片。
 func (o *terminalOutbox) removeEntryLocked(index int) error {
+	removedID := o.entries[index].ID
 	previous := o.entries
 	remaining := make([]*terminalOutboxEntry, 0, len(o.entries)-1)
 	remaining = append(remaining, o.entries[:index]...)
@@ -88,6 +89,7 @@ func (o *terminalOutbox) removeEntryLocked(index int) error {
 		o.entries = previous
 		return err
 	}
+	o.clearAttachDeferralLocked(removedID)
 	return nil
 }
 
@@ -255,7 +257,13 @@ func (o *terminalOutbox) attemptLimit() int {
 func (o *terminalOutbox) oldestEvictableDeadLetterLocked() int {
 	index := -1
 	for candidate, entry := range o.entries {
-		if !entry.DeadLetter || o.preparing[entry.ID] || o.processing[entry.ID] {
+		if o.preparing[entry.ID] || o.processing[entry.ID] {
+			continue
+		}
+		// A delivered parent with only dead-letter supersedes has no executable
+		// work left. It remains observable while capacity allows but must not
+		// permanently consume the bounded outbox.
+		if !entry.DeadLetter && !terminalEntryOnlyDeadLetterSupersedes(entry) {
 			continue
 		}
 		if index < 0 ||
@@ -265,6 +273,18 @@ func (o *terminalOutbox) oldestEvictableDeadLetterLocked() int {
 		}
 	}
 	return index
+}
+
+func terminalEntryOnlyDeadLetterSupersedes(entry *terminalOutboxEntry) bool {
+	if entry == nil || len(entry.PendingSupersedes) == 0 || terminalEntryHasWork(entry) {
+		return false
+	}
+	for _, pending := range entry.PendingSupersedes {
+		if !pending.DeadLetter {
+			return false
+		}
+	}
+	return true
 }
 
 // stageReservationResult 在冻结流之前先持久化真实终态结果；进程若在 checkpoint 准备期间退出，

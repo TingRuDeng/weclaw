@@ -1157,3 +1157,188 @@ func TestReconcileExternallyProjectedCodexAccountSurvivesCallerCancellation(t *t
 		t.Fatalf("result=%#v startCalls=%d", result, fixture.startCalls)
 	}
 }
+
+func TestRollbackCodexAccountSwitchStopsExternallyLiveTargetHost(t *testing.T) {
+	fixture := newAccountSwitchFixture(t)
+	accountReadCalls := 0
+	fixture.accountReadHook = func() (json.RawMessage, error) {
+		accountReadCalls++
+		if accountReadCalls == 2 {
+			return nil, errors.New("handshake account/read failed")
+		}
+		return json.RawMessage(`{"account":{"type":"chatgpt","email":"` + fixture.runtimeMail + `","planType":"plus"},"requiresOpenaiAuth":false}`), nil
+	}
+	socketPath := fixture.store.SocketPath()
+	writeRunningMetadata := func(active bool) error {
+		metadata := codexHostMetadata{
+			Version: codexHostMetadataVersion, Manager: codexHostManagerWeClaw, State: "running",
+			PID: os.Getpid(), ProcessGroupID: os.Getpid(), UID: uint32(os.Geteuid()),
+			ProcessStart: "fixture-start", ObservedCommandHash: "fixture-command",
+			CommandFingerprint: fixture.agent.configuredCodexHostCommandFingerprint(socketPath),
+			SocketPath:         socketPath, Generation: 3, StartedAt: time.Now().UTC(),
+		}
+		if active {
+			metadata.ActiveProfileID = string(fixture.target.ID)
+			metadata.AccountFingerprint = fixture.target.AccountFingerprint
+		}
+		return fixture.agent.writeCodexHostMetadata(socketPath, metadata)
+	}
+	fixture.agent.stopManagedHostCall = func(context.Context, string) error {
+		fixture.stopCalls++
+		fixture.agent.mu.Lock()
+		fixture.agent.started = false
+		fixture.agent.mu.Unlock()
+		metadata, err := fixture.agent.readCodexHostMetadata(socketPath)
+		if err == nil {
+			metadata.State = "stopped"
+			if err := fixture.agent.writeCodexHostMetadata(socketPath, metadata); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	fixture.agent.startManagedHostCall = func(context.Context, string) error {
+		fixture.startCalls++
+		if fixture.startCalls == 1 {
+			// The target Host is alive outside this client: started stays false,
+			// while lifecycle metadata and the socket still prove the process.
+			fixture.agent.mu.Lock()
+			fixture.agent.started = false
+			fixture.agent.mu.Unlock()
+			return writeRunningMetadata(true)
+		}
+		fixture.agent.mu.Lock()
+		fixture.agent.started = true
+		fixture.agent.mu.Unlock()
+		fixture.runtimeMail = "old@example.com"
+		return nil
+	}
+
+	before, _ := fixture.store.Status()
+	_, err := fixture.agent.UseCodexAccount(context.Background(), fixture.target.Label, before.Revision)
+	if codexauth.ErrorCode(err) != codexauth.CodeRuntimeUnavailable {
+		t.Fatalf("UseCodexAccount error=%v, want retryable runtime-unavailable rollback", err)
+	}
+	if fixture.stopCalls != 2 || fixture.startCalls != 2 {
+		t.Fatalf("stop=%d start=%d, want target rollback stop after external Host liveness", fixture.stopCalls, fixture.startCalls)
+	}
+	auth, authErr := codexauth.ReadAuthFile(fixture.store.AuthPath())
+	if authErr != nil || !auth.MatchesEmail("old@example.com") {
+		t.Fatalf("rollback auth error=%v, want old credentials restored", authErr)
+	}
+}
+
+func TestRollbackCodexAccountFirstSwitchClearsAccountBindingMetadata(t *testing.T) {
+	fixture := newAccountSwitchFixture(t)
+	metadata := codexHostMetadata{
+		Version: codexHostMetadataVersion, Manager: codexHostManagerWeClaw, State: "running",
+		PID: os.Getpid(), ProcessGroupID: os.Getpid(), UID: uint32(os.Geteuid()),
+		ProcessStart: "fixture-start", ObservedCommandHash: "fixture-command",
+		CommandFingerprint: fixture.agent.configuredCodexHostCommandFingerprint(fixture.store.SocketPath()),
+		SocketPath:         fixture.store.SocketPath(), Generation: 3, StartedAt: time.Now().UTC(),
+		ActiveProfileID:    string(fixture.oldProfile.ID),
+		AccountFingerprint: fixture.oldProfile.AccountFingerprint,
+	}
+	if err := fixture.agent.writeCodexHostMetadata(fixture.store.SocketPath(), metadata); err != nil {
+		t.Fatal(err)
+	}
+	fixture.agent.codexHostProcessIdentityCall = func(int) (codexProcessIdentity, error) {
+		return codexProcessIdentity{
+			uid: metadata.UID, pgid: metadata.ProcessGroupID,
+			start: metadata.ProcessStart, commandHash: metadata.ObservedCommandHash,
+		}, nil
+	}
+	fixture.agent.mu.Lock()
+	fixture.agent.started = true
+	fixture.agent.mu.Unlock()
+
+	if err := fixture.agent.rollbackCodexAccountSwitch(
+		context.Background(), fixture.store, fixture.oldSnapshot, nil,
+	); err != nil {
+		t.Fatalf("rollbackCodexAccountSwitch: %v", err)
+	}
+	updated, err := fixture.agent.readCodexHostMetadata(fixture.store.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.ActiveProfileID != "" || updated.AccountFingerprint != "" {
+		t.Fatalf("metadata=%#v, want account binding cleared for first switch", updated)
+	}
+	if updated.PID != metadata.PID || updated.ProcessGroupID != metadata.ProcessGroupID ||
+		updated.Generation != metadata.Generation || updated.ProcessStart != metadata.ProcessStart ||
+		updated.ObservedCommandHash != metadata.ObservedCommandHash {
+		t.Fatalf("metadata=%#v, want process identity and generation preserved", updated)
+	}
+}
+
+func TestExternalCodexAccountProjectionWithoutRollbackPointStopsDetachedLiveHost(t *testing.T) {
+	fixture := newAccountSwitchFixture(t)
+	metadata := codexHostMetadata{
+		Version: codexHostMetadataVersion, Manager: codexHostManagerWeClaw, State: "running",
+		PID: os.Getpid(), ProcessGroupID: os.Getpid(), UID: uint32(os.Geteuid()),
+		ProcessStart: "fixture-start", ObservedCommandHash: "fixture-command",
+		CommandFingerprint: fixture.agent.configuredCodexHostCommandFingerprint(fixture.store.SocketPath()),
+		SocketPath:         fixture.store.SocketPath(), Generation: 3, StartedAt: time.Now().UTC(),
+	}
+	if err := fixture.agent.writeCodexHostMetadata(fixture.store.SocketPath(), metadata); err != nil {
+		t.Fatal(err)
+	}
+	fixture.agent.codexHostProcessIdentityCall = func(int) (codexProcessIdentity, error) {
+		return codexProcessIdentity{
+			uid: metadata.UID, pgid: metadata.ProcessGroupID,
+			start: metadata.ProcessStart, commandHash: metadata.ObservedCommandHash,
+		}, nil
+	}
+	fixture.agent.updateHostIdentityCall = nil
+	if err := codexauth.WriteAuthFile(fixture.store.AuthPath(), fixture.newSnapshot); err != nil {
+		t.Fatal(err)
+	}
+	socketPath := fixture.store.SocketPath()
+	fixture.agent.stopManagedHostCall = func(context.Context, string) error {
+		fixture.stopCalls++
+		fixture.agent.mu.Lock()
+		fixture.agent.started = false
+		fixture.agent.mu.Unlock()
+		current, err := fixture.agent.readCodexHostMetadata(socketPath)
+		if err == nil {
+			current.State = "stopped"
+			return fixture.agent.writeCodexHostMetadata(socketPath, current)
+		}
+		return nil
+	}
+	fixture.agent.startManagedHostCall = func(context.Context, string) error {
+		fixture.startCalls++
+		// The target Host is alive outside this client even though the local
+		// client never reached a started state.
+		metadata.State = "running"
+		if err := fixture.agent.writeCodexHostMetadata(socketPath, metadata); err != nil {
+			return err
+		}
+		fixture.agent.mu.Lock()
+		fixture.agent.started = false
+		fixture.agent.mu.Unlock()
+		return nil
+	}
+
+	err := fixture.agent.ensureCodexAccountForTurn(context.Background())
+	if codexauth.ErrorCode(err) != codexauth.CodeRuntimeUnavailable {
+		t.Fatalf("first sync error=%v, want retryable runtime unavailable", err)
+	}
+	if fixture.stopCalls != 2 {
+		t.Fatalf("stopCalls=%d, want initial stop plus external live Host stop", fixture.stopCalls)
+	}
+	status, statusErr := fixture.store.Status()
+	if statusErr != nil {
+		t.Fatal(statusErr)
+	}
+	if status.LastSwitch == nil || status.LastSwitch.Status != "external_sync_deferred" {
+		t.Fatalf("last switch=%#v, want external_sync_deferred", status.LastSwitch)
+	}
+	updated, readErr := fixture.agent.readCodexHostMetadata(socketPath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if updated.ActiveProfileID != "" || updated.AccountFingerprint != "" {
+		t.Fatalf("metadata=%#v, want stale account binding cleared", updated)
+	}
+}

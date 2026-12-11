@@ -206,9 +206,27 @@ func (a *ACPAgent) collectAttachedCodexTurn(ctx context.Context, opts codexThrea
 	assembler, diagnostics := newCodexFinalAssembler(), newCodexTurnDiagnostics(codexTurnDiagnosticsLimit)
 	messageProgress := codexMessageProgressBuffer{}
 	callbacks := progressCallbacks{onText: opts.onProgress, onEvent: opts.onProgressEvent}
+	detach := codexObserverDetachFromContext(ctx)
+	interactionCtx := ctx
+	if detach != nil {
+		var cancel context.CancelFunc
+		interactionCtx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			select {
+			case <-detach:
+				cancel()
+			case <-interactionCtx.Done():
+			}
+		}()
+	}
 	processEvent := func(evt *codexTurnEvent) (string, bool, error) {
 		if evt == nil {
 			return "", false, nil
+		}
+		if codexObserverDetachClosed(detach) {
+			messageProgress.flush(callbacks)
+			return "", true, ErrCodexObserverDetached
 		}
 		if evt.TurnID != "" && opts.targetTurnID != "" && evt.TurnID != opts.targetTurnID {
 			if isCodexTurnInteractionEvent(evt) {
@@ -225,19 +243,27 @@ func (a *ACPAgent) collectAttachedCodexTurn(ctx context.Context, opts codexThrea
 			return "", true, attachedCodexInterruptedError(opts, evt)
 		}
 		if evt.Approval != nil {
-			if err := a.handleAttachedCodexApproval(ctx, evt); err != nil {
+			if err := a.handleAttachedCodexApproval(interactionCtx, evt); err != nil {
 				a.abandonCodexTurnEvent(opts.threadID, evt)
+				if codexObserverDetachClosed(detach) {
+					messageProgress.flush(callbacks)
+					return "", true, ErrCodexObserverDetached
+				}
 				if errors.Is(err, errCodexApprovalResponsePending) {
 					return "", false, nil
 				}
-				return "", true, err
+				return "", true, fmt.Errorf("%w: approval response error: %w", errCodexInteractionResponseFailed, err)
 			}
 			return "", false, nil
 		}
 		if evt.UserInput != nil {
-			if err := a.handleCodexUserInputEvent(ctx, evt); err != nil {
+			if err := a.handleCodexUserInputEvent(interactionCtx, evt); err != nil {
 				a.abandonCodexTurnEvent(opts.threadID, evt)
-				return "", true, fmt.Errorf("user input response error: %w", err)
+				if codexObserverDetachClosed(detach) {
+					messageProgress.flush(callbacks)
+					return "", true, ErrCodexObserverDetached
+				}
+				return "", true, fmt.Errorf("%w: user input response error: %w", errCodexInteractionResponseFailed, err)
 			}
 			return "", false, nil
 		}
@@ -259,6 +285,9 @@ func (a *ACPAgent) collectAttachedCodexTurn(ctx context.Context, opts codexThrea
 	ticksWithoutEvent := 0
 	for {
 		select {
+		case <-detach:
+			messageProgress.flush(callbacks)
+			return "", ErrCodexObserverDetached
 		case <-ctx.Done():
 			messageProgress.flush(callbacks)
 			return "", ctx.Err()

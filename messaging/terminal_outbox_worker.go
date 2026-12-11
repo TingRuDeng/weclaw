@@ -309,6 +309,9 @@ func (o *terminalOutbox) attempt(parent context.Context, id string, preferred pl
 		}
 		return nil
 	}
+	o.mu.Lock()
+	o.clearAttachDeferralLocked(id)
+	o.mu.Unlock()
 	o.recordTrace(entry, "terminal.delivery.attempt", "running", fmt.Sprintf("attempt=%d", entry.Attempts+1))
 	var preparationErr error
 	if entry.Stream != nil && entry.Checkpoint == nil {
@@ -330,12 +333,27 @@ func (o *terminalOutbox) attempt(parent context.Context, id string, preferred pl
 	waitForCheckpoint := entry.Route.Platform == platform.PlatformFeishu &&
 		entry.RichResult && entry.Checkpoint != nil && !entry.CheckpointDelivered
 	checkpointDone := make(chan struct{})
+	deliveryTimeout := o.deliveryTimeout
+	if deliveryTimeout <= 0 {
+		deliveryTimeout = terminalOutboxDeliveryTimeout
+	}
 	startStage := func(stage terminalOutboxStage, deliver func(context.Context, platform.Replier) error) {
 		stageCount++
 		go func() {
+			if stage == terminalOutboxTextStage && waitForCheckpoint {
+				// The text budget starts only after the progress card reaches its
+				// terminal checkpoint. Waiting here keeps a slow checkpoint from
+				// consuming the text delivery timeout.
+				select {
+				case <-checkpointDone:
+				case <-parent.Done():
+					results <- stageResult{stage: stage, err: parent.Err()}
+					return
+				}
+			}
 			reply, err := o.resolveStageReplier(entry.Route, preferred)
 			if err == nil {
-				ctx, cancel := context.WithTimeout(parent, terminalOutboxDeliveryTimeout)
+				ctx, cancel := context.WithTimeout(parent, deliveryTimeout)
 				err = deliver(ctx, reply)
 				cancel()
 			}
@@ -378,9 +396,6 @@ func (o *terminalOutbox) attempt(parent context.Context, id string, preferred pl
 			resultKey = terminalOutboxIdempotencyKey(entry, "result")
 		}
 		startStage(terminalOutboxTextStage, func(ctx context.Context, reply platform.Replier) error {
-			if waitForCheckpoint {
-				<-checkpointDone
-			}
 			return sendOutboxResult(ctx, reply, entry, text, resultKey)
 		})
 	}
@@ -538,22 +553,35 @@ func sendOutboxResult(ctx context.Context, reply platform.Replier, entry *termin
 
 func (o *terminalOutbox) deferDelivery(id string, reason string) error {
 	summary := "delivery deferred: " + strings.TrimSpace(reason)
-	firstDeferral := false
-	deferred, err := o.mutateEntry(id, terminalOutboxTxOptions{}, func(entry *terminalOutboxEntry) error {
-		now := o.now()
-		firstDeferral = entry.LastError != summary
-		entry.UpdatedAt = now
-		entry.NextAttempt = now.Add(terminalOutboxRetryMin)
-		entry.LastError = summary
+	o.mu.Lock()
+	entry := o.entryLocked(id)
+	if entry == nil {
+		o.mu.Unlock()
 		return nil
-	})
-	if err != nil {
-		return err
 	}
-	if deferred != nil && firstDeferral {
+	if o.attachDeferrals == nil {
+		o.attachDeferrals = make(map[string]int)
+	}
+	o.attachDeferrals[id]++
+	attempt := o.attachDeferrals[id]
+	firstDeferral := entry.LastError != summary
+	now := o.now()
+	entry.UpdatedAt = now
+	entry.NextAttempt = now.Add(terminalOutboxBackoff(attempt))
+	entry.LastError = summary
+	deferred := cloneTerminalOutboxEntry(entry)
+	o.mu.Unlock()
+	o.signal()
+	if firstDeferral {
 		o.recordTrace(deferred, "terminal.delivery.deferred", "waiting", reason)
 	}
 	return nil
+}
+
+// clearAttachDeferralLocked drops the in-memory attach-not-ready counter once
+// delivery becomes allowed or the entry stops existing.
+func (o *terminalOutbox) clearAttachDeferralLocked(id string) {
+	delete(o.attachDeferrals, id)
 }
 
 func terminalOutboxResultState(entry *terminalOutboxEntry) platform.StreamTerminalState {

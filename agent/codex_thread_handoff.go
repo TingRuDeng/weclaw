@@ -100,6 +100,34 @@ func (a *ACPAgent) SubscribeCodexThread(ctx context.Context, conversationID stri
 // It never restarts or stops the authoritative Host and therefore cannot
 // invalidate another frontend's active turn.
 func (a *ACPAgent) UnsubscribeCodexThread(ctx context.Context, threadID string) (attempted bool, err error) {
+	return a.unsubscribeCodexThread(ctx, threadID, 0, false)
+}
+
+// UnsubscribeCodexThreadAtVersion releases only when the thread subscription
+// still matches the caller's snapshot version. A subscribe or unsubscribe that
+// landed after the idle snapshot wins and this call is a no-op.
+func (a *ACPAgent) UnsubscribeCodexThreadAtVersion(
+	ctx context.Context,
+	threadID string,
+	version uint64,
+) (attempted bool, err error) {
+	return a.unsubscribeCodexThread(ctx, threadID, version, true)
+}
+
+// CodexThreadSubscriptionVersion returns the current monotonic version for a
+// thread subscription. Versions only increase within one Agent lifetime.
+func (a *ACPAgent) CodexThreadSubscriptionVersion(threadID string) uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.codexSubVersions[strings.TrimSpace(threadID)]
+}
+
+func (a *ACPAgent) unsubscribeCodexThread(
+	ctx context.Context,
+	threadID string,
+	expectedVersion uint64,
+	versioned bool,
+) (attempted bool, err error) {
 	threadID = strings.TrimSpace(threadID)
 	if threadID == "" || a.protocol != protocolCodexAppServer {
 		return false, nil
@@ -121,8 +149,12 @@ func (a *ACPAgent) UnsubscribeCodexThread(ctx context.Context, threadID string) 
 	a.mu.Lock()
 	subscribedEpoch, subscribed := a.codexThreadSubscriptions[threadID]
 	currentEpoch := a.wireEpoch
+	currentVersion := a.codexSubVersions[threadID]
 	a.mu.Unlock()
 	if !subscribed || subscribedEpoch != currentEpoch {
+		return false, nil
+	}
+	if versioned && currentVersion != expectedVersion {
 		return false, nil
 	}
 	_, err = a.rpc(ctx, "thread/unsubscribe", map[string]interface{}{"threadId": threadID})
@@ -144,6 +176,10 @@ func (a *ACPAgent) trackCodexThreadSubscription(threadID string) {
 	if a.codexThreadSubscriptions == nil {
 		a.codexThreadSubscriptions = make(map[string]uint64)
 	}
+	if a.codexSubVersions == nil {
+		a.codexSubVersions = make(map[string]uint64)
+	}
+	a.codexSubVersions[threadID]++
 	a.codexThreadSubscriptions[threadID] = a.wireEpoch
 	for candidate, selected := range a.threads {
 		if strings.TrimSpace(selected) == threadID {
@@ -157,6 +193,10 @@ func (a *ACPAgent) markCodexThreadUnsubscribed(threadID string) {
 	threadID = strings.TrimSpace(threadID)
 	a.mu.Lock()
 	delete(a.codexThreadSubscriptions, threadID)
+	if a.codexSubVersions == nil {
+		a.codexSubVersions = make(map[string]uint64)
+	}
+	a.codexSubVersions[threadID]++
 	a.mu.Unlock()
 }
 

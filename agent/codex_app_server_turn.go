@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -35,6 +36,8 @@ type codexAppServerTurnRuntime struct {
 	turnIDCh        chan string
 	startResultCh   chan error
 	activeTurnID    string
+	startIssued     chan struct{}
+	startIssuedOnce sync.Once
 	metrics         codexTurnMetrics
 	assembler       *codexFinalAssembler
 	diagnostics     *codexTurnDiagnostics
@@ -86,8 +89,8 @@ func (a *ACPAgent) chatCodexAppServerControlledTurn(opts codexAppServerTurnOptio
 	runtime := &codexAppServerTurnRuntime{
 		opts: opts, threadID: threadID, pid: a.runtimePID(),
 		turnCh: make(chan *codexTurnEvent, codexTurnEventBufferSize), turnIDCh: make(chan string, 1),
-		startResultCh: make(chan error, 1),
-		metrics:       newCodexTurnMetrics(time.Now()), assembler: newCodexFinalAssembler(),
+		startResultCh: make(chan error, 1), startIssued: make(chan struct{}),
+		metrics: newCodexTurnMetrics(time.Now()), assembler: newCodexFinalAssembler(),
 		diagnostics: newCodexTurnDiagnostics(codexTurnDiagnosticsLimit),
 	}
 	if !a.registerTurnChannel(threadID, runtime.turnCh) {
@@ -126,6 +129,11 @@ func (a *ACPAgent) startCodexAppServerTurn(runtime *codexAppServerTurnRuntime) {
 }
 
 func (a *ACPAgent) callCodexAppServerTurnStart(runtime *codexAppServerTurnRuntime) error {
+	runtime.startIssuedOnce.Do(func() {
+		if runtime.startIssued != nil {
+			close(runtime.startIssued)
+		}
+	})
 	startedAt := time.Now()
 	result, rpcErr := a.rpc(runtime.opts.ctx, "turn/start", codexTurnStartParams{
 		ThreadID: runtime.threadID, ApprovalPolicy: a.approvalPolicyForContext(runtime.opts.ctx),
@@ -279,7 +287,8 @@ func (runtime *codexAppServerTurnRuntime) clearReconcileFailure() {
 }
 
 func (a *ACPAgent) handleCodexAppServerTurnStartError(runtime *codexAppServerTurnRuntime, err error) (string, error) {
-	if errors.Is(err, ErrCodexInputDeliveryUnknown) || isCodexRejectedTurnStateRace(err) {
+	if errors.Is(err, ErrCodexInputDeliveryUnknown) || isCodexRejectedTurnStateRace(err) ||
+		errors.Is(err, errCodexTurnStartAcceptanceFailed) {
 		// 明确未接受的写入竞态必须保留结构化分类，交给上层决定是否重读重试。
 		return "", err
 	}
@@ -302,8 +311,10 @@ func (a *ACPAgent) cancelCodexAppServerTurn(runtime *codexAppServerTurnRuntime) 
 	})
 	err := runtime.opts.ctx.Err()
 	log.Printf("[acp] turn context done (pid=%d, thread=%s, conversation=%s, elapsed=%s): %v", runtime.pid, runtime.threadID, runtime.opts.conversationID, runtime.metrics.elapsed(time.Now()), err)
-	if interruptErr := a.interruptCancelledCodexTurn(runtime.threadID, runtime.activeTurnID, runtime.turnIDCh); interruptErr != nil {
-		return "", fmt.Errorf("%w: remote turn interrupt failed: %v", err, interruptErr)
+	if interruptErr := a.interruptCancelledCodexTurn(
+		runtime.threadID, runtime.activeTurnID, runtime.turnIDCh, runtime.startIssued, runtime.startResultCh,
+	); interruptErr != nil {
+		return "", fmt.Errorf("%w: remote turn interrupt failed: %w", err, interruptErr)
 	}
 	return "", err
 }
@@ -360,7 +371,7 @@ func (a *ACPAgent) handleCodexAppServerInteraction(runtime *codexAppServerTurnRu
 	})
 	if err := handle(); err != nil {
 		a.abandonCodexTurnEvent(runtime.threadID, evt)
-		return true, fmt.Errorf("Codex 交互响应失败: %w", err)
+		return true, fmt.Errorf("%w: Codex 交互响应失败: %w", errCodexInteractionResponseFailed, err)
 	}
 	return true, nil
 }

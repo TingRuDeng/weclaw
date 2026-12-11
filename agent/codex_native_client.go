@@ -18,6 +18,7 @@ func (a *ACPAgent) prepareNativeCodexRestartLocked(persist func(CodexRestartSnap
 	a.codexRestartMu.Lock()
 	a.codexRestartSnapshot = snapshot
 	a.codexRestartPrepared = true
+	a.codexRestartPending = false
 	a.codexRestartMu.Unlock()
 	gate.finishExclusive(true, false)
 	return snapshot, nil
