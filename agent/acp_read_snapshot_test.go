@@ -64,8 +64,10 @@ func TestACPReadLoopSnapshotSurvivesFastRestart(t *testing.T) {
 	default:
 		t.Fatal("旧 processDone 未关闭")
 	}
-	if cmd.ProcessState == nil || !cmd.ProcessState.Exited() {
-		t.Fatalf("process state=%v, want reaped process", cmd.ProcessState)
+	// -race 下子进程启动可能超过 reapACPProcess 的收敛窗口而被信号终止，
+	// 这里只要求 Wait 已完成回收，不限定退出方式。
+	if cmd.ProcessState == nil {
+		t.Fatal("process state=nil, want reaped process")
 	}
 }
 
