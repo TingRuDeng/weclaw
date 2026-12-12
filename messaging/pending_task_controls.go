@@ -104,7 +104,7 @@ func (h *Handler) sendPendingTaskControlCard(notice agentTaskAdmissionNotice) bo
 		return false
 	}
 	notice.task.mu.Lock()
-	if notice.task.pending.message == "" ||
+	if !pendingTaskHasInput(notice.task.pending) ||
 		notice.task.owner != strings.TrimSpace(notice.userID) ||
 		notice.task.routeUserID != strings.TrimSpace(notice.routeUserID) {
 		notice.task.mu.Unlock()
@@ -124,6 +124,9 @@ func (h *Handler) sendPendingTaskControlCard(notice agentTaskAdmissionNotice) bo
 		},
 	}
 	preview := previewPendingCodexMessage(notice.task.pending.message)
+	if strings.TrimSpace(preview) == "" && notice.task.pending.input.HasImages() {
+		preview = "（图片消息）"
+	}
 	notice.task.mu.Unlock()
 
 	token := h.pendingTaskControls.issue(record)
@@ -217,13 +220,13 @@ func (t *activeAgentTask) matchesPendingTaskControlLocked(expectation pendingTas
 		return true
 	}
 	return strings.TrimSpace(t.taskID) == strings.TrimSpace(expectation.taskID) &&
-		t.pending.message != "" &&
+		pendingTaskHasInput(t.pending) &&
 		strings.TrimSpace(t.pending.controlRevision) == strings.TrimSpace(expectation.pendingRevision) &&
 		normalizedTextFingerprint(t.pending.message) == strings.TrimSpace(expectation.pendingFingerprint)
 }
 
 func ensurePendingTaskControlRevision(pending pendingAgentTask) pendingAgentTask {
-	if strings.TrimSpace(pending.message) != "" && strings.TrimSpace(pending.controlRevision) == "" {
+	if pendingTaskHasInput(pending) && strings.TrimSpace(pending.controlRevision) == "" {
 		pending.controlRevision = uuid.NewString()
 	}
 	return pending

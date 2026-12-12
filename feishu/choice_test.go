@@ -342,3 +342,42 @@ func TestHandleCardActionEventReturnsApprovalStatusCard(t *testing.T) {
 		t.Fatal("timed out waiting for callback dispatch")
 	}
 }
+
+func TestBuildChoiceCardPreservesPiMetadata(t *testing.T) {
+	cardJSON, err := buildChoiceCard("Pi 会话", []platform.Choice{{
+		ID: "/pi page 2", Label: "下一页",
+		Metadata: map[string]string{
+			piBindingRevisionKey:      "0",
+			piSessionIDKey:            "session-pi",
+			modelSettingPiRevisionKey: "0",
+			modelSettingPiSessionKey:  "session-model",
+		},
+	}}, "feishu:ou_user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := decodeCardJSON(t, cardJSON)
+	elements := card["body"].(map[string]any)["elements"].([]any)
+	var value map[string]any
+	for _, element := range elements {
+		button, ok := element.(map[string]any)
+		if !ok || button["tag"] != "button" {
+			continue
+		}
+		value = button["value"].(map[string]any)
+	}
+	if value == nil {
+		t.Fatal("button value missing")
+	}
+	want := map[string]string{
+		piBindingRevisionKey:      "0",
+		piSessionIDKey:            "session-pi",
+		modelSettingPiRevisionKey: "0",
+		modelSettingPiSessionKey:  "session-model",
+	}
+	for key, expected := range want {
+		if got, ok := value[key].(string); !ok || got != expected {
+			t.Fatalf("value[%q]=%#v, want %q", key, value[key], expected)
+		}
+	}
+}

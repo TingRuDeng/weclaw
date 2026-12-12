@@ -65,6 +65,10 @@ func (h *Handler) handleGuideCommand(req taskCommandRequest) {
 		sendPlatformText(req.ctx, req.reply, req.actorUserID, "Claude 当前不支持 /guide；消息可排队并在当前任务结束后自动执行。")
 		return
 	}
+	if isPiRPCAgent(target.name, target.agent) {
+		h.handlePiGuideCommand(req, target)
+		return
+	}
 	external, _, denied := h.externalCodexControlState(target.key, req.actorUserID)
 	if denied {
 		sendPlatformText(req.ctx, req.reply, req.actorUserID, "只有任务发起人可以发送引导消息。")
@@ -122,6 +126,9 @@ func (h *Handler) handleStopActiveTask(req taskCommandRequest) string {
 	target, err := h.resolveTaskCommandTarget(req)
 	if err != nil {
 		return err.Error()
+	}
+	if isPiRPCAgent(target.name, target.agent) {
+		return h.stopPiAgentTask(req, target)
 	}
 	if isCodexAgent(target.name, target.agent.Info()) {
 		if reply, handled := h.interruptExternalCodexTask(externalCodexTaskCommand{
@@ -342,4 +349,86 @@ func waitForActiveTask(ctx context.Context, task *activeAgentTask) bool {
 	case <-ctx.Done():
 		return false
 	}
+}
+
+// handlePiGuideCommand 把暂存消息原子转交为 Pi steer，不取消当前运行任务。
+func (h *Handler) handlePiGuideCommand(req taskCommandRequest, target taskCommandTarget) {
+	pending, task, ok, denied := h.takePendingGuideExpected(target.key, req.actorUserID, req.expectation)
+	if denied {
+		sendPlatformText(req.ctx, req.reply, req.actorUserID, "只有任务发起人可以发送引导消息。")
+		return
+	}
+	if !ok {
+		sendPlatformText(req.ctx, req.reply, req.actorUserID, "当前没有可发送的引导对话。")
+		return
+	}
+	defer h.finishPiGuide(target.key, task, pending)
+	control, ok := target.agent.(agent.PiRPCTaskControlAgent)
+	if !ok {
+		sendPlatformText(req.ctx, req.reply, req.actorUserID, "当前 Pi Agent 不支持引导消息。")
+		return
+	}
+	conversationID := piTaskConversationID(task, req.routeUserID, target.name, h.piWorkspaceRootForRoute(req.routeUserID, target.name, target.agent))
+	if err := control.SteerPi(req.ctx, conversationID, pendingTaskInput(pending)); err != nil {
+		sendPlatformText(req.ctx, req.reply, req.actorUserID, "发送引导消息失败："+friendlyAgentError(err))
+		return
+	}
+	sendPlatformText(req.ctx, req.reply, req.actorUserID, "已将引导消息发送给当前 Pi 任务。")
+}
+
+// stopPiAgentTask 先走 clear_queue → abort → agent_settled，失败时回退取消 taskCtx。
+func (h *Handler) stopPiAgentTask(req taskCommandRequest, target taskCommandTarget) string {
+	control, ok := target.agent.(agent.PiRPCTaskControlAgent)
+	if !ok {
+		return "当前 Pi Agent 不支持停止任务。"
+	}
+	h.tasks.mu.Lock()
+	task := h.tasks.active[target.key]
+	if task == nil {
+		h.tasks.mu.Unlock()
+		return "当前没有可停止的任务。"
+	}
+	task.mu.Lock()
+	matches := task.matchesPendingTaskControlLocked(req.expectation)
+	task.mu.Unlock()
+	if !matches {
+		h.tasks.mu.Unlock()
+		return "该操作卡片已经过期。"
+	}
+	stop, pending := task.beginStopRequestAndClearPending(taskStopRequest{
+		actor: strings.TrimSpace(req.actorUserID), mode: taskStopRemote,
+	})
+	h.tasks.mu.Unlock()
+	pending.discard()
+	switch stop.status {
+	case taskStopDenied:
+		return "只有任务发起人可以停止当前任务。"
+	case taskStopTerminal:
+		return "当前任务已经结束，无需停止。"
+	case taskStopAlreadyRequested:
+		return "已发送停止请求，正在等待任务结束。"
+	}
+	conversationID := piTaskConversationID(task, req.routeUserID, target.name, h.piWorkspaceRootForRoute(req.routeUserID, target.name, target.agent))
+	if err := control.StopPi(req.ctx, conversationID); err != nil {
+		task.mu.Lock()
+		cancel := task.cancel
+		task.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		task.rollbackRemoteStop()
+		return "停止 Pi 任务失败，已回退取消当前任务：" + friendlyAgentError(err)
+	}
+	if task.commitRemoteStop() == taskStopTerminal {
+		return "当前任务已经结束，无需停止。"
+	}
+	// StopPi 可能在 worker 尚未创建时返回；取消 taskCtx 保证后续启动立即收敛。
+	task.mu.Lock()
+	cancel := task.cancel
+	task.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	h.auditAcceptedTaskStop(req, target.name)
+	return "已停止当前任务。"
 }

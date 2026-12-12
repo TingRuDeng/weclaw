@@ -92,6 +92,9 @@ func (h *Handler) routeSessionPlatformCommand(ctx context.Context, req platformC
 	case isCodexSessionCommand(req.Trimmed):
 		h.clearAntigravityBinding(msg.AccountID, routeUserID)
 		return h.handleCodexSessionPlatformCommand(ctx, req, routeUserID)
+	case isPiSessionCommand(req.Trimmed):
+		h.clearAntigravityBinding(msg.AccountID, routeUserID)
+		return h.handlePiSessionPlatformCommand(ctx, req, routeUserID)
 	case isModelSettingCommand(req.Trimmed):
 		return h.handleModelSettingPlatformCommand(ctx, req)
 	case isCwdCommand(req.Trimmed):

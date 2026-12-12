@@ -79,6 +79,33 @@ func (s *feishuNavigationSnapshotStore) loadWithPrompt(token string, scope feish
 	return clonePlatformChoices(record.choices), record.prompt, true
 }
 
+// clearPiAccount 删除指定账号下的全部 Pi 导航快照，覆盖群聊 route 与操作者不一致的情况。
+func (s *feishuNavigationSnapshotStore) clearPiAccount(accountID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	accountID = strings.TrimSpace(accountID)
+	for token, record := range s.records {
+		if strings.TrimSpace(record.scope.AccountID) == accountID &&
+			strings.TrimSpace(record.scope.AgentKind) == feishuWorkspaceChoicePi {
+			delete(s.records, token)
+		}
+	}
+}
+
+// clearActor 删除指定账号与操作者的全部导航快照，避免撤权后旧卡片继续翻页。
+func (s *feishuNavigationSnapshotStore) clearActor(accountID string, actorUserID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	accountID = strings.TrimSpace(accountID)
+	actorUserID = strings.TrimSpace(actorUserID)
+	for token, record := range s.records {
+		if strings.TrimSpace(record.scope.AccountID) == accountID &&
+			strings.TrimSpace(record.scope.ActorUserID) == actorUserID {
+			delete(s.records, token)
+		}
+	}
+}
+
 func (s *feishuNavigationSnapshotStore) purgeExpiredLocked(now time.Time) {
 	for token, record := range s.records {
 		if !record.expiresAt.After(now) {

@@ -22,6 +22,7 @@ type Replier struct {
 	OpenStreamErr   error
 	OpenStreamCalls int
 	streamOnce      sync.Once
+	choiceSignal    chan struct{}
 }
 
 // ChoiceRequest 记录一次 AskChoices 调用。
@@ -32,7 +33,7 @@ type ChoiceRequest struct {
 
 // NewReplier 创建测试回复器。
 func NewReplier(caps platform.Capabilities) *Replier {
-	return &Replier{Caps: caps, Stream: &Stream{}, StreamOpened: make(chan struct{})}
+	return &Replier{Caps: caps, Stream: &Stream{}, StreamOpened: make(chan struct{}), choiceSignal: make(chan struct{}, 1)}
 }
 
 func (r *Replier) Capabilities() platform.Capabilities {
@@ -87,8 +88,26 @@ func (r *Replier) OpenStream(ctx context.Context, opts platform.StreamOptions) (
 	return r.Stream, nil
 }
 
+// ChoicesSignal 在每次 AskChoices 后发出信号，供异步测试等待而不轮询。
+func (r *Replier) ChoicesSignal() <-chan struct{} {
+	return r.choiceSignal
+}
+
+// ChoicesSnapshot 返回并发安全的交互卡请求副本，供异步审批/问答测试轮询。
+func (r *Replier) ChoicesSnapshot() []ChoiceRequest {
+	r.textsMu.RLock()
+	defer r.textsMu.RUnlock()
+	return append([]ChoiceRequest(nil), r.Choices...)
+}
+
 func (r *Replier) AskChoices(ctx context.Context, prompt string, choices []platform.Choice) error {
+	r.textsMu.Lock()
 	r.Choices = append(r.Choices, ChoiceRequest{Prompt: prompt, Choices: append([]platform.Choice(nil), choices...)})
+	r.textsMu.Unlock()
+	select {
+	case r.choiceSignal <- struct{}{}:
+	default:
+	}
 	return nil
 }
 

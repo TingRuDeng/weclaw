@@ -245,6 +245,7 @@ WeClaw uses the `platform` abstraction to share commands, sessions, tasks, and a
 | --- | --- | :---: | :---: | --- |
 | Codex | Official daemon protocol client; explicit legacy compatibility | Workspace + thread | Yes | Native CLI connects independently; same-service steer |
 | Claude | Single shared ClaudeHost (ACP) | ACP session + writer lease | Yes | Disabled |
+| Native Pi | `pi --mode rpc` subprocess; `pi_rpc` config starts lazily per conversation | Pi session (single writer per sessionPath) | Yes | Idle historical session can be taken over |
 | Other agents | ACP / HTTP | Protocol-dependent | Agent-dependent | Configuration-dependent |
 
 ## Chat Commands
@@ -273,6 +274,10 @@ WeClaw uses the `platform` abstraction to share commands, sessions, tasks, and a
 | `/cc session remove <number\|sessionId>`, `/cc session restore <sessionId>` | Hide or restore Claude session navigation from an authorized direct chat without deleting history |
 | `/cc workspace add <path>`, `/cc workspace remove <number\|path>` | Register or hide a Claude working directory from an authorized direct chat |
 | `/cx account`, `/cx account status` | Inspect the host-level Codex account; authorized direct messages may select and switch |
+| `/pi ls`, `/pi page <page>` | List or page Pi sessions in the current workspace; Feishu includes session, workspace and new-session buttons |
+| `/pi switch <number\|ID\|path>`, `/pi <number>` | Switch the current window's Pi session, including offline terminal sessions |
+| `/pi new`, `/pi cd <number\|name\|path\|..>` | Create a Pi session or switch the Pi workspace |
+| `/pi status`, `/pi rename <name>`, `/pi compact [instructions]` | Inspect status, rename, or compact the current Pi session |
 | `/ag help` | Inspect and use Antigravity desktop bridge commands in a Feishu direct chat (with `weclaw ag-sidecar`) |
 | `/update`, `/restart [--force]` | Remotely update or restart WeClaw from an authorized direct message |
 

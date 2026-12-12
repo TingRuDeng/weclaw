@@ -30,6 +30,12 @@ func (h *Handler) agentExecutionKeyForRoute(ownerUserID string, routeUserID stri
 		workspaceRoot := h.claudeWorkspaceRootForUser(routeUserID, agentName, ag)
 		return buildClaudeConversationID(routeUserID, agentName, workspaceRoot)
 	}
+	if isPiRPCAgent(agentName, ag) {
+		workspaceRoot := h.piWorkspaceRootForRoute(routeUserID, agentName, ag)
+		conversationID := buildPiConversationID(routeUserID, agentName, workspaceRoot)
+		h.bindConversationCwd(ag, conversationID, workspaceRoot)
+		return conversationID
+	}
 	return strings.Join([]string{"agent", strings.TrimSpace(routeUserID), strings.TrimSpace(agentName)}, "\x00")
 }
 
@@ -67,6 +73,11 @@ func (h *Handler) allowedAttachmentRoots(routeUserID string, agentName string) [
 		}
 		if workspaceRoot == "" {
 			workspaceRoot = h.ensureClaudeSessions().binding(claudeBindingKey(routeUserID, agentName)).WorkspaceRoot
+		}
+		if workspaceRoot == "" {
+			if binding, ok := h.ensurePiSessions().bindingSnapshot(piBindingKey(routeUserID, agentName)); ok {
+				workspaceRoot = binding.WorkspaceRoot
+			}
 		}
 	}
 	return h.allowedAttachmentRootsForWorkspace(agentName, workspaceRoot)
@@ -107,6 +118,9 @@ func (h *Handler) resolveAgentConversationIDForRoute(ctx context.Context, ownerU
 	}
 	if isClaudeAgent(agentName, ag.Info()) {
 		return h.resolveClaudeConversationIDForRoute(ctx, ownerUserID, routeUserID, agentName, ag)
+	}
+	if isPiRPCAgent(agentName, ag) {
+		return h.resolvePiConversationIDForRoute(ctx, ownerUserID, routeUserID, agentName, ag)
 	}
 	return routeUserID, nil
 }

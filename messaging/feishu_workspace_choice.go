@@ -14,6 +14,7 @@ const (
 	feishuWorkspaceChoiceTokenPrefix = "@ws_"
 	feishuWorkspaceChoiceCodex       = "codex"
 	feishuWorkspaceChoiceClaude      = "claude"
+	feishuWorkspaceChoicePi          = "pi"
 )
 
 type feishuWorkspaceChoiceRecord struct {
@@ -61,6 +62,30 @@ func (s *feishuWorkspaceChoiceStore) consume(token string, kind string, actorUse
 	}
 	delete(s.records, strings.TrimSpace(token))
 	return record.workspaceRoot, true
+}
+
+// clearBinding 删除指定窗口绑定的工作空间 token，覆盖群聊 route 与操作者不一致的情况。
+func (s *feishuWorkspaceChoiceStore) clearBinding(bindingKey string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	bindingKey = strings.TrimSpace(bindingKey)
+	for token, record := range s.records {
+		if strings.TrimSpace(record.bindingKey) == bindingKey {
+			delete(s.records, token)
+		}
+	}
+}
+
+// clearActor 删除指定操作者的工作空间 token，避免撤权后旧卡片继续切换。
+func (s *feishuWorkspaceChoiceStore) clearActor(actorUserID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	actorUserID = strings.TrimSpace(actorUserID)
+	for token, record := range s.records {
+		if strings.TrimSpace(record.actorUserID) == actorUserID {
+			delete(s.records, token)
+		}
+	}
 }
 
 func (s *feishuWorkspaceChoiceStore) purgeExpiredLocked(now time.Time) {

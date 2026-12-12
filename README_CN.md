@@ -245,6 +245,7 @@ WeClaw 通过 `platform` 抽象统一命令、会话、任务和审批，再按�
 | --- | --- | :---: | :---: | --- |
 | Codex | 官方 daemon 协议客户端；旧模式显式兼容 | Workspace + thread | 是 | 原生 CLI 独立连接；同一执行端可 steer |
 | Claude | 单一共享 ClaudeHost（ACP） | ACP session + writer lease | ✅ | 禁止 |
+| Pi 原生 | `pi --mode rpc` 子进程；`pi_rpc` 配置按 conversation 懒启动 | Pi session（同 sessionPath 单写者） | 是 | 历史会话空闲时允许切换接管 |
 | 其他 Agent | ACP / HTTP | 取决于协议能力 | 取决于 Agent | 取决于配置 |
 
 ## 聊天命令
@@ -273,6 +274,10 @@ WeClaw 通过 `platform` 抽象统一命令、会话、任务和审批，再按�
 | `/cc session remove <编号\|sessionId>`、`/cc session restore <sessionId>` | 已授权账号私聊隐藏或恢复 WeClaw 中的 Claude 会话导航，不删除历史 |
 | `/cc workspace add <路径>`、`/cc workspace remove <编号\|路径>` | 已授权账号私聊登记或从 WeClaw 导航隐藏 Claude 工作目录 |
 | `/cx account`、`/cx account status` | 查看主机级 Codex 账号；已授权账号私聊可选择和切换 |
+| `/pi ls`、`/pi page <页码>` | 查看或翻页当前工作空间的 Pi 会话；飞书提供会话、工作空间与新建按钮 |
+| `/pi switch <编号\|ID\|路径>`、`/pi <编号>` | 切换当前窗口 Pi 会话，支持终端离线会话接力 |
+| `/pi new`、`/pi cd <编号\|名称\|路径\|..>` | 新建 Pi 会话或切换 Pi 工作空间 |
+| `/pi status`、`/pi rename <名称>`、`/pi compact [说明]` | 查看 Pi 状态、重命名或压缩当前 Pi 会话 |
 | `/ag help` | 在飞书私聊中查看并使用 Antigravity 桌面桥接命令（需配合 `weclaw ag-sidecar`） |
 | `/update`、`/restart [--force]` | 已授权账号在机器人私聊中远程更新或重启 WeClaw |
 
@@ -293,6 +298,8 @@ WeClaw 通过 `platform` 抽象统一命令、会话、任务和审批，再按�
 
 <details>
 <summary>Claude 常用命令</summary>
+
+Pi（要求 `type: "pi_rpc"`）：`/pi ls`、`/pi page <页码>`、`/pi switch <编号|ID|路径>`、`/pi <编号>`、`/pi new`、`/pi cd <编号|名称|路径|..>`、`/pi pwd`、`/pi status`、`/pi rename <名称>`、`/pi compact [说明]`、`/pi help`。单独发送 `/pi` 仍用于把当前窗口默认 Agent 切换为 Pi；旧版 `type: "acp"` 的 `pi-acp` 只保留对话能力，`/pi` 会话命令会提示改用 `pi_rpc`。`/model`、`/reasoning` 在已绑定 Pi 会话上实时切换；飞书模型列表超过单页时自动分页。
 
 `/cc whoami`、`/cc ls`、`/cc cd <编号|..>`、`/cc switch <编号|sessionId>`、`/cc new`、`/cc rename current|<编号> <名称>`、`/cc workspace add|remove`、`/cc pwd`、`/cc status`、`/cc quota`、`/cc model status|ls|reset`。其中 `/cc cd` 进入工作空间或返回工作空间列表；`/cc status` 统一展示 binding、共享 ClaudeHost 和 writer 状态；`/cc model status` 查看后续新建 Claude 会话的默认配置，`/cc model reset` 清除该默认配置，当前绑定会话请用 `/model`、`/reasoning`。`/cc owner`、`/cc cli` 已停用。
 

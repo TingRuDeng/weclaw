@@ -347,3 +347,58 @@ func TestAgentStatusesExposeClaudeLocalHandoff(t *testing.T) {
 		t.Fatalf("statuses=%+v, want Claude local handoff", statuses)
 	}
 }
+
+// TestPiRPCConfigViewRoundTripsThinkingLevel 验证 Web 视图保留原生 Pi 思考深度与模型。
+func TestPiRPCConfigViewRoundTripsThinkingLevel(t *testing.T) {
+	current := config.DefaultConfig()
+	current.Agents["pi"] = config.AgentConfig{
+		Type: "pi_rpc", Command: "pi", Model: "anthropic/claude-sonnet", ThinkingLevel: "high",
+		Env: map[string]string{"PI_TOKEN": "secret"},
+	}
+	view := redactConfig(current)
+	agent := view.Agents["pi"]
+	if agent.Type != "pi_rpc" || agent.ThinkingLevel != "high" || agent.Model != "anthropic/claude-sonnet" {
+		t.Fatalf("agent view=%#v, want pi_rpc fields", agent)
+	}
+	if agent.Env["PI_TOKEN"] != secretMask {
+		t.Fatalf("env secret not masked: %#v", agent.Env)
+	}
+	merged := mergeView(current, view)
+	if got := merged.Agents["pi"]; got.ThinkingLevel != "high" || got.Model != "anthropic/claude-sonnet" || got.Env["PI_TOKEN"] != "secret" {
+		t.Fatalf("merged pi config=%#v, want thinking/model/env preserved", got)
+	}
+}
+
+// TestValidateConfigAcceptsPiRPCAndRejectsMissingCommand 验证 Web 保存前置校验纳入 pi_rpc。
+func TestValidateConfigAcceptsPiRPCAndRejectsMissingCommand(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Agents = map[string]config.AgentConfig{"pi": {Type: "pi_rpc", Command: "pi", ThinkingLevel: "medium"}}
+	if err := validateConfig(cfg); err != nil {
+		t.Fatalf("validateConfig(pi_rpc) error=%v", err)
+	}
+	cfg.Agents["pi"] = config.AgentConfig{Type: "pi_rpc"}
+	if err := validateConfig(cfg); err == nil || !strings.Contains(err.Error(), "pi_rpc type requires command") {
+		t.Fatalf("validateConfig error=%v, want missing command rejection", err)
+	}
+	cfg.Agents["pi"] = config.AgentConfig{Type: "pi_rpc", Command: "pi", ThinkingLevel: "turbo"}
+	if err := validateConfig(cfg); err == nil || !strings.Contains(err.Error(), "thinking_level") {
+		t.Fatalf("validateConfig error=%v, want thinking_level rejection", err)
+	}
+}
+
+// TestAgentStatusExposesPiRPCThinkingLevel 验证状态视图展示原生 Pi 模型与思考深度。
+func TestAgentStatusExposesPiRPCThinkingLevel(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Agents["pi"] = config.AgentConfig{Type: "pi_rpc", Command: "pi", Model: "openai/gpt", ThinkingLevel: "xhigh"}
+	statuses := agentStatuses(cfg)
+	for _, status := range statuses {
+		if status.Name != "pi" {
+			continue
+		}
+		if status.Type != "pi_rpc" || status.Model != "openai/gpt" || status.ThinkingLevel != "xhigh" {
+			t.Fatalf("status=%#v, want pi_rpc model/thinking", status)
+		}
+		return
+	}
+	t.Fatal("pi status missing")
+}

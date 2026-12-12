@@ -62,7 +62,7 @@ func (c FeishuBotConfig) EffectiveRequireMentionInGroup() bool {
 
 // AgentConfig holds configuration for a single agent.
 type AgentConfig struct {
-	Type               string            `json:"type"`                             // "acp", "cli", or "http"
+	Type               string            `json:"type"`                             // "acp", "cli", "http", or "pi_rpc"
 	Command            string            `json:"command,omitempty"`                // binary path (cli/acp type)
 	LocalCommand       string            `json:"local_command,omitempty"`          // Claude 账号额度查询回退使用的原生命令
 	Args               []string          `json:"args,omitempty"`                   // extra args for command (e.g. ["acp"] for cursor)
@@ -71,6 +71,7 @@ type AgentConfig struct {
 	Env                map[string]string `json:"env,omitempty"`                    // extra environment variables (cli/acp type)
 	Model              string            `json:"model,omitempty"`                  // model name
 	Effort             string            `json:"effort,omitempty"`                 // Codex / Claude reasoning effort
+	ThinkingLevel      string            `json:"thinking_level,omitempty"`         // Pi 原生思考深度：off / minimal / low / medium / high / xhigh / max
 	PermissionLevel    string            `json:"permission_level,omitempty"`       // Codex 权限档位：default / auto_review / full_access
 	ApprovalPolicy     string            `json:"approval_policy,omitempty"`        // Codex approvalPolicy 高级覆盖
 	ApprovalReviewer   string            `json:"approval_reviewer,omitempty"`      // Codex approvalsReviewer 高级覆盖：user / auto_review
@@ -89,6 +90,34 @@ type AgentConfig struct {
 	CodexAppDaemon     *bool             `json:"codex_app_reuse_daemon,omitempty"` // macOS Codex App 是否复用官方 daemon；nil 表示不管理
 	RunAsUser          string            `json:"run_as_user,omitempty"`            // 以独立 Unix 用户运行 agent，做文件系统隔离
 	RunAsEnv           []string          `json:"run_as_env,omitempty"`             // run_as_user 时需透传的环境变量名白名单
+}
+
+// piThinkingLevels 是本机 Pi 接受的思考深度集合。
+var piThinkingLevels = map[string]struct{}{
+	"off": {}, "minimal": {}, "low": {}, "medium": {}, "high": {}, "xhigh": {}, "max": {},
+}
+
+// ValidateThinkingLevel 校验 Pi 思考深度；空值表示沿用 Pi 或历史会话设置。
+func (c AgentConfig) ValidateThinkingLevel() error {
+	level := strings.TrimSpace(c.ThinkingLevel)
+	if level == "" {
+		return nil
+	}
+	if _, ok := piThinkingLevels[level]; !ok {
+		return fmt.Errorf("thinking_level must be off, minimal, low, medium, high, xhigh, or max; got %q", c.ThinkingLevel)
+	}
+	return nil
+}
+
+// ValidatePiRPCAgentConfig 拒绝无法启动的原生 Pi 配置，并校验其思考深度。
+func (c AgentConfig) ValidatePiRPCAgentConfig() error {
+	if strings.ToLower(strings.TrimSpace(c.Type)) != "pi_rpc" {
+		return nil
+	}
+	if strings.TrimSpace(c.Command) == "" {
+		return fmt.Errorf("pi_rpc type requires command")
+	}
+	return c.ValidateThinkingLevel()
 }
 
 // EffectiveApprovalPolicy 返回 Codex ACP 会话使用的审批策略；未配置档位时使用 default。
@@ -361,6 +390,9 @@ func (c *Config) Validate() error {
 		}
 		if agentCfg.TimeoutSeconds < 0 {
 			return fmt.Errorf("agent %q: timeout_seconds must be >= 0", name)
+		}
+		if err := agentCfg.ValidatePiRPCAgentConfig(); err != nil {
+			return fmt.Errorf("agent %q: %w", name, err)
 		}
 		if err := agentCfg.ValidateCodexPermissionConfig(); err != nil {
 			return fmt.Errorf("agent %q: %w", name, err)

@@ -50,6 +50,9 @@ type modelSettingControllerRequest struct {
 
 // withCurrentSessionStatus 优先展示当前已绑定 Agent session/thread 的真实配置。
 func (h *Handler) withCurrentSessionStatus(req modelSettingControllerRequest) modelSettingController {
+	if isPiRPCAgent(req.name, req.agent) {
+		return h.withCurrentPiSessionStatus(req)
+	}
 	req.controller = h.withCurrentClaudeSessionStatus(req)
 	return h.withCurrentCodexSessionStatus(req)
 }

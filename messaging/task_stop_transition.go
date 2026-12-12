@@ -56,6 +56,34 @@ func (t *activeAgentTask) beginStopRequest(req taskStopRequest) taskStopResult {
 	return taskStopResult{status: taskStopAccepted, cancel: t.cancel}
 }
 
+// beginStopRequestAndClearPending 在同一临界区登记停止意图并取出排队输入，
+// 避免调用方持有 task.mu 时重复加锁，也避免停止后继续执行旧 pending。
+func (t *activeAgentTask) beginStopRequestAndClearPending(req taskStopRequest) (taskStopResult, pendingAgentTask) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.owner != req.actor {
+		return taskStopResult{status: taskStopDenied}, pendingAgentTask{}
+	}
+	if t.phase == codexTaskTerminal {
+		return taskStopResult{status: taskStopTerminal}, pendingAgentTask{}
+	}
+	if t.stopRequested || t.phase == codexTaskStopping {
+		return taskStopResult{status: taskStopAlreadyRequested}, pendingAgentTask{}
+	}
+	pending := pendingAgentTask{}
+	if !t.pendingSteering {
+		pending = t.pending
+		t.pending = pendingAgentTask{}
+	}
+	if req.mode == taskStopRemote {
+		t.stopRequested = true
+		return taskStopResult{status: taskStopAccepted}, pending
+	}
+	t.detached = req.detach
+	t.phase = codexTaskStopping
+	return taskStopResult{status: taskStopAccepted, cancel: t.cancel}, pending
+}
+
 // commitRemoteStop 在远程协议接受中断后提交 stopping；并发终态始终优先。
 func (t *activeAgentTask) commitRemoteStop() taskStopStatus {
 	t.mu.Lock()

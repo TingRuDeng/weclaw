@@ -25,13 +25,18 @@ type modelAgentRoute struct {
 	modelSettingCard            bool
 	modelSettingCodexThreadID   string
 	modelSettingClaudeSessionID string
+	modelSettingPiSessionID     string
+	modelSettingPiRevision      string
+	authorizedIdentity          string
 }
 
 type modelSettingCardRequest struct {
-	message platform.IncomingMessage
-	reply   platform.Replier
-	setting string
-	route   modelAgentRoute
+	message  platform.IncomingMessage
+	reply    platform.Replier
+	setting  string
+	route    modelAgentRoute
+	page     int
+	snapshot string
 }
 
 func isModelSettingCommand(command string) bool {
@@ -61,10 +66,26 @@ func (h *Handler) handleModelSettingPlatformCommand(ctx context.Context, req pla
 		accountID:    msg.AccountID,
 		routeIsGroup: platformMessageIsGroup(msg, req.RouteUserID),
 	}
+	authorizedIdentity, _ := msg.AuthorizedIdentity()
+	route.authorizedIdentity = authorizedIdentity
 	if command := msg.RawCommand; command != nil && command.Action == "choice" {
 		route.modelSettingCard = true
 		route.modelSettingCodexThreadID = strings.TrimSpace(command.Value[modelSettingThreadMetadataKey])
 		route.modelSettingClaudeSessionID = strings.TrimSpace(command.Value[modelSettingClaudeSessionMetadataKey])
+		route.modelSettingPiSessionID = strings.TrimSpace(command.Value[modelSettingPiSessionIDMetadataKey])
+		route.modelSettingPiRevision = strings.TrimSpace(command.Value[modelSettingPiRevisionMetadataKey])
+	}
+	if page, ok := parsePiModelPageArg(arg); ok && setting == modelSettingModel {
+		if pageName, pageAgent, resolved := h.resolveModelAgentForRoute(ctx, route); resolved && isPiRPCAgent(pageName, pageAgent) {
+			if h.sendFeishuModelSettingCard(ctx, modelSettingCardRequest{
+				message: msg, reply: req.Reply, setting: setting, route: route,
+				page: page, snapshot: feishuNavigationSnapshotFromMessage(msg),
+			}) {
+				return true
+			}
+			sendPlatformText(ctx, req.Reply, msg.UserID, "当前平台不支持 Pi 模型翻页卡片，请直接发送 /model <provider/modelId>。")
+			return true
+		}
 	}
 	if arg == "" && h.sendFeishuModelSettingCard(ctx, modelSettingCardRequest{
 		message: msg,
@@ -130,6 +151,16 @@ func (h *Handler) modelSettingCardAgentMatches(ctx context.Context, req platform
 		}
 		return bound && currentRef.sessionID == expectedSession
 	}
+	if isPiRPCAgent(current, ag) {
+		binding, ok := h.ensurePiSessions().bindingSnapshot(piBindingKey(req.RouteUserID, current))
+		if !ok {
+			return false
+		}
+		return piCardMatchesSettingRoute(modelAgentRoute{
+			modelSettingPiRevision:  strings.TrimSpace(command.Value[modelSettingPiRevisionMetadataKey]),
+			modelSettingPiSessionID: strings.TrimSpace(command.Value[modelSettingPiSessionIDMetadataKey]),
+		}, binding)
+	}
 	return true
 }
 
@@ -160,6 +191,11 @@ func (h *Handler) handleModelCommandForRoute(ctx context.Context, route modelAge
 	})
 	if arg == "" {
 		return renderModelOverview(ctx, control)
+	}
+	if reply, handled := h.setCurrentPiSessionSetting(piModelSettingRequest{
+		ctx: ctx, route: route, name: name, agent: ag, model: arg,
+	}); handled {
+		return reply
 	}
 	if reply, handled := h.setCurrentClaudeSessionSetting(claudeModelSettingRequest{
 		ctx: ctx, route: route, name: name, agent: ag, model: arg,
@@ -206,6 +242,11 @@ func (h *Handler) handleReasoningCommandForRoute(ctx context.Context, route mode
 	if arg == "" {
 		return renderReasoningOverview(ctx, control)
 	}
+	if reply, handled := h.setCurrentPiSessionSetting(piModelSettingRequest{
+		ctx: ctx, route: route, name: name, agent: ag, effort: arg,
+	}); handled {
+		return reply
+	}
 	if reply, handled := h.setCurrentClaudeSessionSetting(claudeModelSettingRequest{
 		ctx: ctx, route: route, name: name, agent: ag, effort: arg,
 	}); handled {
@@ -248,6 +289,10 @@ func (h *Handler) groupModelSettingTargetsBoundSession(route modelAgentRoute, na
 	if isClaudeAgent(name, ag.Info()) {
 		_, bound := h.currentClaudeSessionSettingRef(route, name)
 		return bound
+	}
+	if isPiRPCAgent(name, ag) {
+		binding, ok := h.ensurePiSessions().bindingSnapshot(piBindingKey(route.routeUserID, name))
+		return ok && binding.State == piBindingBound && strings.TrimSpace(binding.SessionPath) != ""
 	}
 	return false
 }

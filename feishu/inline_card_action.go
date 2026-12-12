@@ -312,6 +312,14 @@ func isInlineCardCommand(choice string) bool {
 		case "help", "ls", "cd", "page", "status", "whoami", "pwd", "model", "quota", "switch", "account":
 			return true
 		}
+	case "/pi":
+		if len(fields) < 2 {
+			return false
+		}
+		switch fields[1] {
+		case "help", "ls", "cd", "page", "status", "pwd", "switch", "new":
+			return true
+		}
 	case "/ag":
 		if len(fields) == 1 {
 			return true
@@ -342,6 +350,9 @@ func isDeferredCardResultCommand(choice string) bool {
 		}
 		_, err := strconv.Atoi(fields[1])
 		return err == nil
+	}
+	if fields[0] == "/pi" {
+		return fields[1] == "switch" || fields[1] == "new"
 	}
 	if fields[0] != "/cx" && fields[0] != "/cc" {
 		return false

@@ -25,10 +25,12 @@ type platformStatus struct {
 }
 
 type agentStatus struct {
-	Name         string `json:"name"`
-	Type         string `json:"type"`
-	Command      string `json:"command,omitempty"`
-	LocalCommand string `json:"local_command,omitempty"`
+	Name          string `json:"name"`
+	Type          string `json:"type"`
+	Command       string `json:"command,omitempty"`
+	LocalCommand  string `json:"local_command,omitempty"`
+	Model         string `json:"model,omitempty"`
+	ThinkingLevel string `json:"thinking_level,omitempty"`
 }
 
 type statusView struct {
@@ -119,6 +121,7 @@ func agentStatuses(cfg *config.Config) []agentStatus {
 		}
 		out = append(out, agentStatus{
 			Name: name, Type: ag.Type, Command: command, LocalCommand: ag.LocalCommand,
+			Model: ag.Model, ThinkingLevel: ag.ThinkingLevel,
 		})
 	}
 	return out

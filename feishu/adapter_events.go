@@ -466,6 +466,18 @@ func regularCardActionValue(action parsedCardAction) map[string]string {
 	if action.ClaudeSessionID != "" {
 		value[modelSettingClaudeSessionKey] = action.ClaudeSessionID
 	}
+	if action.PiBindingRevision != "" {
+		value[piBindingRevisionKey] = action.PiBindingRevision
+	}
+	if action.PiSessionID != "" {
+		value[piSessionIDKey] = action.PiSessionID
+	}
+	if action.ModelSettingPiRevision != "" {
+		value[modelSettingPiRevisionKey] = action.ModelSettingPiRevision
+	}
+	if action.ModelSettingPiSession != "" {
+		value[modelSettingPiSessionKey] = action.ModelSettingPiSession
+	}
 	if action.Kind != "" {
 		value[platform.ChoiceMetadataInteractionKind] = action.Kind
 	}

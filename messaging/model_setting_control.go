@@ -100,6 +100,14 @@ func newModelSettingController(name string, ag agent.Agent) (modelSettingControl
 		control, ok := ag.(agent.ClaudeModelControlAgent)
 		return claudeModelSettingController{control}, ok
 	}
+	if isPiRPCAgent(name, ag) {
+		control, ok := ag.(agent.PiRPCModelControlAgent)
+		if !ok {
+			return nil, false
+		}
+		model, effort := control.PiModelDefaults()
+		return piModelSettingController{control: control, defaultsModel: model, defaultsEffort: effort}, true
+	}
 	return nil, false
 }
 
@@ -167,6 +175,9 @@ func (h *Handler) sendFeishuModelSettingCard(ctx context.Context, req modelSetti
 	control = h.withCurrentSessionStatus(modelSettingControllerRequest{
 		ctx: ctx, route: req.route, name: name, agent: ag, controller: control,
 	})
+	if isPiRPCAgent(name, ag) {
+		return h.sendFeishuPiModelSettingCard(ctx, req, name, ag, control)
+	}
 	prompt, choices := modelSettingCard(ctx, control, req.setting)
 	if len(choices) == 0 {
 		return false

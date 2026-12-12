@@ -84,7 +84,7 @@ func (h *Handler) queuePendingActiveTask(key string, pending pendingAgentTask) a
 func queuePendingOnTask(task *activeAgentTask, pending pendingAgentTask) activeTaskAdmissionStatus {
 	task.mu.Lock()
 	defer task.mu.Unlock()
-	if task.pending.message != "" || task.pendingSteering {
+	if pendingTaskHasInput(task.pending) || task.pendingSteering {
 		return activeTaskPendingOccupied
 	}
 	task.pending = ensurePendingTaskControlRevision(pending)
@@ -107,11 +107,11 @@ func newActiveAgentTask(ctx context.Context, meta activeTaskMeta) (*activeAgentT
 		terminalDeliveryGuard: terminalDeliveryGuard{
 			AuthorizedIdentity: strings.TrimSpace(meta.authorizedIdentity),
 		},
-		phase:               codexTaskRunning, codexThreadID: strings.TrimSpace(meta.codexThreadID),
+		phase: codexTaskRunning, codexThreadID: strings.TrimSpace(meta.codexThreadID),
 		codexTurnID: strings.TrimSpace(meta.codexTurnID), inProcessCodexLifecycle: meta.inProcessCodexLifecycle,
 		interactionLease: meta.interactionLease, detachCodexObserver: meta.detachCodexObserver,
 		taskID: uuid.NewString(), conversationID: strings.TrimSpace(meta.trace.ConversationID),
-		sessionID: strings.TrimSpace(meta.sessionID),
+		sessionID: strings.TrimSpace(meta.sessionID), workspaceRoot: strings.TrimSpace(meta.workspaceRoot),
 	}
 	task.trace = meta.trace.WithAgent(task.agentName).WithTask(task.taskID).
 		WithConversation(task.conversationID).WithSession(task.sessionID).

@@ -15,6 +15,12 @@ var internalPathPattern = regexp.MustCompile(`(?:/Users|/home|/private/tmp|/var/
 
 // friendlyAgentError 将常见 Agent 底层错误转换成微信侧可操作提示。
 func friendlyAgentError(err error) string {
+	if errors.Is(err, errPiRuntimeUnavailable) || isPiStateError(err) {
+		return renderPiBindingError(errPiRuntimeUnavailable)
+	}
+	if errors.Is(err, agent.ErrPiRPCSessionBusy) {
+		return renderPiBindingError(agent.ErrPiRPCSessionBusy)
+	}
 	if errors.Is(err, agent.ErrAgentSessionNotBound) {
 		return "当前窗口尚未绑定会话。Codex 请发送 /cx ls 选择已有会话，或 /cx new 新建；Claude 请发送 /cc ls 或 /cc new。"
 	}
@@ -127,4 +133,29 @@ func isTurnTimeoutError(lower string) bool {
 		strings.Contains(lower, "signal: killed") ||
 		strings.Contains(lower, "signal: interrupt") ||
 		strings.Contains(lower, "context canceled")
+}
+
+// errPiRuntimeUnavailable 表示 Pi 会话文件失效或无法懒恢复。
+var errPiRuntimeUnavailable = errors.New("Pi 会话运行态不可用")
+
+// renderPiBindingError 为 Pi 绑定状态生成可操作提示，不泄露本机路径。
+func renderPiBindingError(err error) string {
+	switch {
+	case errors.Is(err, errPiRuntimeUnavailable):
+		return "当前 Pi 会话文件已失效或无法恢复；这条消息未发送。请发送 /pi ls 切换其他会话，或发送 /pi new 新建会话。"
+	case errors.Is(err, agent.ErrPiRPCSessionBusy):
+		return "当前 Pi 会话正由另一个窗口执行任务，请等待该任务结束后重试。"
+	default:
+		return sanitizeAgentError(err.Error())
+	}
+}
+
+// isPiStateError 判断错误是否来自 Pi 绑定或会话恢复失败。
+func isPiStateError(err error) bool {
+	message := strings.ToLower(err.Error())
+	return errors.Is(err, errPiRuntimeUnavailable) ||
+		strings.Contains(message, "恢复 pi 历史会话") ||
+		strings.Contains(message, "pi 会话工作区") ||
+		strings.Contains(message, "pi 会话文件") ||
+		strings.Contains(message, "pi 会话路径")
 }

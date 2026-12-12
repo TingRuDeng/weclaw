@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/fastclaw-ai/weclaw/agent"
 	"github.com/fastclaw-ai/weclaw/config"
 )
 
@@ -66,5 +67,37 @@ func checkClaudeACP(name string, agentCfg config.AgentConfig, deps doctorDeps) d
 	}
 	result.Status = doctorOK
 	result.Detail = "ACP initialize verified; session list/resume not probed"
+	return result
+}
+
+const doctorPiRPCProbeTimeout = 30 * time.Second
+
+// defaultPiRPCProbe 使用正式配置命令验证 RPC 握手、JSONL 纯净性与优雅退出。
+func defaultPiRPCProbe(ctx context.Context, name string, agentCfg config.AgentConfig) error {
+	probeCtx, cancel := context.WithTimeout(ctx, doctorPiRPCProbeTimeout)
+	defer cancel()
+	return agent.ProbePiRPC(probeCtx, piRPCConfigFromConfig(name, agentCfg))
+}
+
+// checkPiRPC 把探活失败转换为 Doctor 阻断结果。
+func checkPiRPC(name string, agentCfg config.AgentConfig, deps doctorDeps) doctorResult {
+	result := doctorResult{Name: fmt.Sprintf("agent %q pi_rpc probe", name)}
+	if agentCfg.Type != "pi_rpc" {
+		result.Status = doctorFail
+		result.Detail = "not a pi_rpc agent"
+		return result
+	}
+	if deps.piRPCProbe == nil {
+		result.Status = doctorFail
+		result.Detail = "Pi RPC probe unavailable"
+		return result
+	}
+	if err := deps.piRPCProbe(context.Background(), name, agentCfg); err != nil {
+		result.Status = doctorFail
+		result.Detail = err.Error()
+		return result
+	}
+	result.Status = doctorOK
+	result.Detail = "get_state JSONL verified; stdin EOF exited cleanly"
 	return result
 }

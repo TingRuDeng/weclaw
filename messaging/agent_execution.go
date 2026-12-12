@@ -111,6 +111,10 @@ func (h *Handler) dispatchAgentMessage(req agentMessageRequest, ag agent.Agent, 
 		h.startCodexAgentTask(newCodexAgentTaskOptions(runtime))
 		return
 	}
+	if isPiRPCAgent(req.name, ag) {
+		h.startPiAgentTask(newPiAgentTaskOptions(runtime))
+		return
+	}
 	if isBackgroundClaudeAgent(req.name, ag) {
 		h.startAgentTask(newAgentTaskOptions(runtime))
 		return

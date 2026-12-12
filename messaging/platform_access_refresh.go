@@ -26,6 +26,7 @@ func (h *Handler) refreshFeishuAccountAccess(accountID string, allowedUsers []st
 	finishDetachedCodexFollowerCleanups(cleanups)
 	h.detachUnauthorizedAntigravityBindings(registry, platform.PlatformFeishu, accountID)
 	h.detachUnauthorizedYoloModes(registry, platform.PlatformFeishu, accountID)
+	h.detachUnauthorizedPiBindings(registry, platform.PlatformFeishu, accountID)
 	h.wakeCodexFollowerReconciler()
 }
 
@@ -111,5 +112,6 @@ func (h *Handler) ReconcilePlatformAccess(platformName platform.PlatformName, ac
 	h.detachUnauthorizedCodexFollowers(registry, platformName, accountID)
 	h.detachUnauthorizedAntigravityBindings(registry, platformName, accountID)
 	h.detachUnauthorizedYoloModes(registry, platformName, accountID)
+	h.detachUnauthorizedPiBindings(registry, platformName, accountID)
 	h.wakeCodexFollowerReconciler()
 }

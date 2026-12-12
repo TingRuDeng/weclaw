@@ -46,6 +46,7 @@ type activeAgentTask struct {
 	taskID                  string
 	conversationID          string
 	sessionID               string
+	workspaceRoot           string
 	progress                *progressSession
 }
 
@@ -115,6 +116,13 @@ func pendingTaskInput(pending pendingAgentTask) agent.MessageInput {
 }
 
 // discard 释放排队消息持有的资源；只有确认不会执行该 pending 时调用。
+// pendingTaskHasInput 判断暂存槽位是否已有可执行输入；纯图片消息同样占用槽位。
+func pendingTaskHasInput(p pendingAgentTask) bool {
+	return strings.TrimSpace(p.message) != "" ||
+		strings.TrimSpace(p.input.Text) != "" ||
+		p.input.HasImages()
+}
+
 func (p pendingAgentTask) discard() {
 	if p.release != nil {
 		p.release()
@@ -180,6 +188,7 @@ type activeTaskMeta struct {
 	detachCodexObserver     func()
 	trace                   observability.TraceContext
 	sessionID               string
+	workspaceRoot           string
 }
 
 func (h *Handler) finishActiveTask(key string, task *activeAgentTask) {
@@ -223,7 +232,7 @@ func (h *Handler) storePendingGuide(key string, pending pendingAgentTask) bool {
 	task.mu.Lock()
 	defer h.tasks.mu.Unlock()
 	defer task.mu.Unlock()
-	if task.pending.message != "" {
+	if pendingTaskHasInput(task.pending) {
 		return false
 	}
 	task.pending = ensurePendingTaskControlRevision(pending)
@@ -250,7 +259,7 @@ func (h *Handler) detachPendingGuideExpected(key string, actor string, expectati
 		return pendingAgentTask{}, task, false, false
 	}
 	pending := task.pending
-	if pending.message == "" {
+	if !pendingTaskHasInput(pending) {
 		task.mu.Unlock()
 		h.tasks.mu.Unlock()
 		return pendingAgentTask{}, nil, false, false
@@ -262,6 +271,50 @@ func (h *Handler) detachPendingGuideExpected(key string, actor string, expectati
 	h.tasks.mu.Unlock()
 	cancel()
 	return pending, task, true, false
+}
+
+// takePendingGuideExpected 原子取出暂存输入但不取消当前任务；调用方负责释放返回的租约。
+func (h *Handler) takePendingGuideExpected(key string, actor string, expectation pendingTaskControlExpectation) (pendingAgentTask, *activeAgentTask, bool, bool) {
+	h.tasks.mu.Lock()
+	task := h.tasks.active[key]
+	if task == nil {
+		h.tasks.mu.Unlock()
+		return pendingAgentTask{}, nil, false, false
+	}
+	task.mu.Lock()
+	if task.owner != strings.TrimSpace(actor) {
+		task.mu.Unlock()
+		h.tasks.mu.Unlock()
+		return pendingAgentTask{}, task, false, true
+	}
+	if !task.matchesPendingTaskControlLocked(expectation) {
+		task.mu.Unlock()
+		h.tasks.mu.Unlock()
+		return pendingAgentTask{}, task, false, false
+	}
+	if !pendingTaskHasInput(task.pending) || task.pendingSteering {
+		task.mu.Unlock()
+		h.tasks.mu.Unlock()
+		return pendingAgentTask{}, task, false, false
+	}
+	pending := task.pending
+	task.pending = pendingAgentTask{}
+	task.pendingSteering = true
+	task.mu.Unlock()
+	h.tasks.mu.Unlock()
+	return pending, task, true, false
+}
+
+// finishPiGuide 清除引导占位；无论提交成功与否都丢弃已尝试转交的 pending。
+func (h *Handler) finishPiGuide(key string, task *activeAgentTask, pending pendingAgentTask) {
+	if task != nil {
+		h.tasks.mu.Lock()
+		task.mu.Lock()
+		task.pendingSteering = false
+		task.mu.Unlock()
+		h.tasks.mu.Unlock()
+	}
+	pending.discard()
 }
 
 func (h *Handler) clearPendingGuideExpected(key string, actor string, expectation pendingTaskControlExpectation) (bool, bool) {
@@ -280,7 +333,7 @@ func (h *Handler) clearPendingGuideExpected(key string, actor string, expectatio
 	if !task.matchesPendingTaskControlLocked(expectation) {
 		return false, false
 	}
-	if task.pending.message == "" {
+	if !pendingTaskHasInput(task.pending) {
 		return false, false
 	}
 	discarded := task.pending
@@ -309,7 +362,7 @@ func (h *Handler) takeExternalCodexGuideExpected(key string, actor string, expec
 	if !task.matchesPendingTaskControlLocked(expectation) {
 		return pendingAgentTask{}, "", "", task, false, false
 	}
-	if !task.canControlExternalCodexLocked() || task.pending.message == "" || task.pendingSteering {
+	if !task.canControlExternalCodexLocked() || !pendingTaskHasInput(task.pending) || task.pendingSteering {
 		return pendingAgentTask{}, "", "", task, false, false
 	}
 	pending := task.pending
@@ -387,7 +440,7 @@ func (h *Handler) claimAndCompleteActiveTask(key string, task *activeAgentTask) 
 	discarded.discard()
 	close(task.done)
 	h.unsubscribeCodexThreadAfterTask(agentName, threadID)
-	if pending.message == "" || pending.run == nil {
+	if !pendingTaskHasInput(pending) || pending.run == nil {
 		pending.discard()
 		return pendingAgentTask{}, false, true
 	}
@@ -440,7 +493,7 @@ func (h *Handler) finishClaimedActiveTask(key string, task *activeAgentTask) (pe
 	discarded.discard()
 	close(task.done)
 	h.unsubscribeCodexThreadAfterTask(agentName, threadID)
-	if pending.message == "" || pending.run == nil {
+	if !pendingTaskHasInput(pending) || pending.run == nil {
 		pending.discard()
 		return pendingAgentTask{}, false
 	}

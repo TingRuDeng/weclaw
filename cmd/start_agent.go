@@ -52,6 +52,13 @@ func createAgentByNameWithError(ctx context.Context, cfg *config.Config, name st
 		}
 		log.Printf("[agent] started ACP agent: %s (command=%s, type=%s, model=%s, effort=%s)", name, agCfg.Command, agCfg.Type, agCfg.Model, agCfg.Effort)
 		return ag, nil
+	case "pi_rpc":
+		if err := agCfg.ValidatePiRPCAgentConfig(); err != nil {
+			return nil, err
+		}
+		ag := agent.NewPiRPCAgent(piRPCConfigFromConfig(name, agCfg))
+		log.Printf("[agent] created Pi RPC agent: %s (command=%s, type=%s, model=%s, thinking_level=%s)", name, agCfg.Command, agCfg.Type, agCfg.Model, agCfg.ThinkingLevel)
+		return ag, nil
 	case "cli":
 		return createCLIAgent(name, agCfg), nil
 	case "http":
@@ -62,6 +69,15 @@ func createAgentByNameWithError(ctx context.Context, cfg *config.Config, name st
 		return ag, nil
 	default:
 		return nil, fmt.Errorf("unknown agent type %q for %q", agCfg.Type, name)
+	}
+}
+
+// piRPCConfigFromConfig 将持久化配置转换为懒启动的原生 Pi 配置。
+func piRPCConfigFromConfig(name string, agCfg config.AgentConfig) agent.PiRPCConfig {
+	return agent.PiRPCConfig{
+		Name: name, Command: agCfg.Command, Args: agCfg.Args, Cwd: agCfg.Cwd,
+		Env: agCfg.Env, Model: agCfg.Model, ThinkingLevel: agCfg.ThinkingLevel,
+		RunAsUser: agCfg.RunAsUser, RunAsEnv: agCfg.RunAsEnv,
 	}
 }
 

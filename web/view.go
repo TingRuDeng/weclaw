@@ -40,6 +40,7 @@ type agentView struct {
 	Env                map[string]string `json:"env,omitempty"`
 	Model              string            `json:"model,omitempty"`
 	Effort             string            `json:"effort,omitempty"`
+	ThinkingLevel      string            `json:"thinking_level,omitempty"`
 	PermissionLevel    string            `json:"permission_level,omitempty"`
 	ApprovalPolicy     string            `json:"approval_policy,omitempty"`
 	ApprovalReviewer   string            `json:"approval_reviewer,omitempty"`
@@ -85,6 +86,7 @@ func redactConfig(cfg *config.Config) configView {
 			Cwd:                ag.Cwd,
 			Model:              ag.Model,
 			Effort:             ag.Effort,
+			ThinkingLevel:      ag.ThinkingLevel,
 			PermissionLevel:    ag.PermissionLevel,
 			ApprovalPolicy:     ag.ApprovalPolicy,
 			ApprovalReviewer:   ag.ApprovalReviewer,
@@ -153,6 +155,7 @@ func mergeView(current *config.Config, v configView) *config.Config {
 			Cwd:                av.Cwd,
 			Model:              av.Model,
 			Effort:             av.Effort,
+			ThinkingLevel:      av.ThinkingLevel,
 			PermissionLevel:    av.PermissionLevel,
 			ApprovalPolicy:     av.ApprovalPolicy,
 			ApprovalReviewer:   av.ApprovalReviewer,

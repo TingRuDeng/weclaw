@@ -3,6 +3,8 @@ package messaging
 import (
 	"context"
 	"errors"
+
+	"github.com/fastclaw-ai/weclaw/agent"
 )
 
 var (
@@ -40,6 +42,7 @@ func (h *Handler) Drain(ctx context.Context, force bool) (RuntimeDrainResult, er
 		return result, ErrActiveTasksRunning
 	}
 	var discardedPending []pendingAgentTask
+	piStops := make([]piDrainStop, 0, len(tasks))
 	if force {
 		for _, task := range tasks {
 			task.mu.Lock()
@@ -55,6 +58,12 @@ func (h *Handler) Drain(ctx context.Context, force bool) (RuntimeDrainResult, er
 				task.stopRequested = true
 				discardedPending = append(discardedPending, task.pending)
 				task.pending = pendingAgentTask{}
+				if task.agentName != "" {
+					piStops = append(piStops, piDrainStop{
+						agentName: task.agentName, routeUserID: task.routeUserID,
+						workspaceRoot: task.workspaceRoot,
+					})
+				}
 			}
 			task.mu.Unlock()
 		}
@@ -62,6 +71,9 @@ func (h *Handler) Drain(ctx context.Context, force bool) (RuntimeDrainResult, er
 	h.tasks.mu.Unlock()
 	for _, pending := range discardedPending {
 		pending.discard()
+	}
+	if force {
+		h.stopPiTasksForDrain(ctx, piStops)
 	}
 
 	if !force || len(tasks) == 0 {
@@ -108,4 +120,33 @@ func (h *Handler) IsDraining() bool {
 	h.tasks.mu.Lock()
 	defer h.tasks.mu.Unlock()
 	return h.tasks.draining
+}
+
+// piDrainStop 描述强制排空时需要主动中断的原生 Pi 任务。
+type piDrainStop struct {
+	agentName     string
+	routeUserID   string
+	workspaceRoot string
+}
+
+// stopPiTasksForDrain 在取消 taskCtx 前先请求 Pi 优雅中断；失败时由调用方取消兜底。
+func (h *Handler) stopPiTasksForDrain(ctx context.Context, stops []piDrainStop) {
+	for _, stop := range stops {
+		ag := h.runningAgent(stop.agentName)
+		if ag == nil || !isPiRPCAgent(stop.agentName, ag) {
+			continue
+		}
+		control, ok := ag.(agent.PiRPCTaskControlAgent)
+		if !ok {
+			continue
+		}
+		workspaceRoot := stop.workspaceRoot
+		if workspaceRoot == "" {
+			workspaceRoot = h.piWorkspaceRootForRoute(stop.routeUserID, stop.agentName, ag)
+		}
+		conversationID := buildPiConversationID(stop.routeUserID, stop.agentName, workspaceRoot)
+		stopCtx, cancel := context.WithTimeout(ctx, piRPCDetachTimeout)
+		_ = control.StopPi(stopCtx, conversationID)
+		cancel()
+	}
 }

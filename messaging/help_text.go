@@ -55,6 +55,16 @@ Antigravity（/ag，仅飞书私聊）：
 
 /ag release 解除当前窗口绑定
 
+Pi（原生 pi_rpc）：
+
+/pi ls 查看当前工作空间会话列表
+
+/pi <编号> 或 /pi switch <编号|ID|路径> 切换会话
+
+/pi new 新建会话，/pi cd <编号|名称|路径|..> 切换工作空间
+
+/pi status 查看 Pi 会话状态
+
 Claude：
 
 /cc ls 查看列表（编号从 1 开始）
@@ -78,6 +88,8 @@ Claude：
 /cx help Codex 高级命令
 
 /cc help Claude 高级命令
+
+/pi help Pi 会话与工作空间命令
 
 /progress 查看进度模式`
 	if !authorized {

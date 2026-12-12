@@ -71,6 +71,9 @@ func (h *Handler) resetDefaultSessionForMessage(ctx context.Context, req default
 			admin: req.admin,
 		})
 	}
+	if isPiRPCAgent(name, ag) {
+		return h.resetDefaultPiSession(ctx, routeUserID, name, ag)
+	}
 	sessionID, err := ag.ResetSession(ctx, routeUserID)
 	if err != nil {
 		log.Printf("[handler] reset session failed for %s: %v", routeUserID, err)
@@ -119,4 +122,42 @@ func (h *Handler) resetDefaultClaudeSession(req claudeDefaultSessionResetRequest
 		Admin: req.admin,
 	}
 	return h.handleClaudeNew(route)
+}
+
+// resetDefaultPiSession 新建 Pi 会话并把绑定置为 pending_new；失败不覆盖现有绑定。
+func (h *Handler) resetDefaultPiSession(ctx context.Context, routeUserID string, agentName string, ag agent.Agent) string {
+	meta := piRouteMeta{RouteUserID: routeUserID, AgentName: agentName}
+	bindingKey := piBindingKey(routeUserID, agentName)
+	unlock := h.lockAgentExecution(piBindingExecutionKey(bindingKey))
+	defer unlock()
+	workspaceRoot := h.piWorkspaceRootForRoute(routeUserID, agentName, ag)
+	if err := h.hiddenWorkspaceError(agentName, workspaceRoot, "pi"); err != nil {
+		return err.Error()
+	}
+	conversationID := buildPiConversationID(routeUserID, agentName, workspaceRoot)
+	if _, active := h.activeTask(conversationID); active {
+		return "当前 Pi 任务正在运行，请先停止或等待任务结束后再新建会话。"
+	}
+	if workspaceAg, ok := ag.(agent.ConversationWorkspaceAgent); ok {
+		workspaceAg.SetConversationCwd(conversationID, workspaceRoot)
+	}
+	sessionAgent, ok := ag.(agent.PiRPCSessionAgent)
+	if !ok {
+		return "当前 Pi Agent 不支持新建会话。"
+	}
+	state, err := sessionAgent.NewPiSession(ctx, conversationID)
+	if err != nil {
+		return "新建 Pi 会话失败：" + friendlyAgentError(err)
+	}
+	store := h.ensurePiSessions()
+	binding, err := store.markPendingNew(meta, workspaceRoot)
+	if err != nil {
+		return "保存 Pi 会话绑定失败：" + friendlyAgentError(err)
+	}
+	if strings.TrimSpace(state.SessionFile) != "" {
+		if err := store.commitBoundSession(bindingKey, binding.BindingRevision, workspaceRoot, state.SessionFile, state.SessionID); err != nil {
+			return "保存 Pi 会话绑定失败：" + friendlyAgentError(err)
+		}
+	}
+	return "已创建新的 Pi 会话"
 }

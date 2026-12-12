@@ -19,7 +19,7 @@ type agentCandidate struct {
 	Binary    string   // binary to look up in PATH
 	Args      []string // extra args (e.g. ["acp"] for cursor)
 	CheckArgs []string // optional capability probe args (must exit 0)
-	Type      string   // "acp", "cli"
+	Type      string   // "acp", "cli", "pi_rpc"
 	Model     string   // default model
 }
 
@@ -36,6 +36,7 @@ var agentCandidates = []agentCandidate{
 	{Name: "kimi", Binary: "kimi", Args: []string{"acp"}, Type: "acp", Model: ""},
 	{Name: "gemini", Binary: "gemini", Args: []string{"--acp"}, Type: "acp", Model: ""},
 	{Name: "openclaw", Binary: "openclaw", Type: "acp", Model: "openclaw:main"}, // args built dynamically
+	{Name: "pi", Binary: "pi", Type: "pi_rpc", CheckArgs: []string{"--version"}},
 	{Name: "pi", Binary: "pi-acp", Type: "acp", Model: ""},
 	{Name: "copilot", Binary: "copilot", Args: []string{"--acp", "--stdio"}, Type: "acp", Model: ""},
 	{Name: "droid", Binary: "droid", Args: []string{"exec", "--output-format", "acp"}, Type: "acp", Model: ""},

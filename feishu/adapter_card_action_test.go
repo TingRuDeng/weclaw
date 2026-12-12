@@ -550,3 +550,66 @@ func TestHandleCardActionEventRejectsForwardedAndCrossUserSessionCards(t *testin
 		})
 	}
 }
+
+func TestPiCardMetadataSurvivesCardActionAndUsesInlineUpdate(t *testing.T) {
+	metadata := map[string]string{
+		piBindingRevisionKey:      "0",
+		piSessionIDKey:            "session-pi",
+		modelSettingPiRevisionKey: "0",
+		modelSettingPiSessionKey:  "session-model",
+	}
+	cardJSON, err := buildChoiceCard("Pi 会话", []platform.Choice{{
+		ID: "/pi page 2", Label: "下一页", Metadata: metadata,
+	}}, "feishu:ou_user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := decodeCardJSON(t, cardJSON)
+	elements := card["body"].(map[string]any)["elements"].([]any)
+	var actionValue map[string]interface{}
+	for _, element := range elements {
+		button, ok := element.(map[string]any)
+		if !ok || button["tag"] != "button" {
+			continue
+		}
+		actionValue = button["value"].(map[string]interface{})
+	}
+	if actionValue == nil {
+		t.Fatal("button value missing")
+	}
+	adapter := NewAdapter(Credentials{AppID: "cli_a", AppSecret: "secret"})
+	event := &callback.CardActionTriggerEvent{
+		Event: &callback.CardActionTriggerRequest{
+			Operator: &callback.Operator{OpenID: "ou_user"},
+			Context:  &callback.Context{OpenChatID: "oc_1", OpenMessageID: "om_card"},
+			Action:   &callback.CallBackAction{Value: actionValue},
+		},
+	}
+	dispatched := make(chan platform.IncomingMessage, 1)
+	resp, err := adapter.handleCardActionEvent(context.Background(), event, func(ctx context.Context, msg platform.IncomingMessage, reply platform.Replier) {
+		dispatched <- msg
+		_ = reply.SendText(ctx, "已切换")
+	})
+	if err != nil {
+		t.Fatalf("handleCardActionEvent error: %v", err)
+	}
+	if resp == nil || resp.Card == nil {
+		t.Fatalf("response=%#v, want inline card update", resp)
+	}
+	select {
+	case msg := <-dispatched:
+		if msg.RawCommand == nil {
+			t.Fatal("RawCommand missing")
+		}
+		for key, expected := range metadata {
+			if got := msg.RawCommand.Value[key]; got != expected {
+				t.Fatalf("RawCommand.Value[%q]=%q, want %q", key, got, expected)
+			}
+		}
+		if msg.RawCommand.Value[piBindingRevisionKey] != "0" {
+			t.Fatalf("revision zero dropped: %#v", msg.RawCommand.Value)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for inline dispatch")
+	}
+}

@@ -300,3 +300,10 @@ func (h *Handler) parseAgentToken(field string) (string, bool) {
 	}
 	return h.resolveAlias(token), true
 }
+
+// runningAgent 只返回已启动的 Agent，供撤权和排空路径避免懒启动新子进程。
+func (h *Handler) runningAgent(name string) agent.Agent {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.agents[strings.TrimSpace(name)]
+}

@@ -79,3 +79,27 @@ func TestInlineCardProgressReplierKeepsCommandResultInline(t *testing.T) {
 		t.Fatalf("cards=%#v texts=%#v", sender.cards, sender.texts)
 	}
 }
+
+func TestPiCommandsUseInlineAndDeferredCardPaths(t *testing.T) {
+	for _, command := range []string{
+		"/pi help", "/pi ls", "/pi cd @ws_pi", "/pi page 2", "/pi page sessions 1",
+		"/pi status", "/pi pwd", "/pi switch session-pi", "/pi new",
+	} {
+		if !isInlineCardCommand(command) {
+			t.Fatalf("%q must be inline", command)
+		}
+	}
+	for _, command := range []string{"/pi switch session-pi", "/pi new"} {
+		if !isDeferredCardResultCommand(command) {
+			t.Fatalf("%q must use deferred result card", command)
+		}
+	}
+	for _, command := range []string{"/pi ls", "/pi page 2", "/pi status", "/pi pwd", "/pi help"} {
+		if isDeferredCardResultCommand(command) {
+			t.Fatalf("%q must not use deferred result card", command)
+		}
+	}
+	if !choiceCommandSucceeded("已新建 Pi 会话") {
+		t.Fatal("已新建 must be a success marker")
+	}
+}

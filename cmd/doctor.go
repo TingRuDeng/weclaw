@@ -54,6 +54,7 @@ type doctorDeps struct {
 	feishuCredsOK        func(string) error
 	sudoProbe            func(user string) error
 	claudeACPProbe       func(context.Context, string, config.AgentConfig) error
+	piRPCProbe           func(context.Context, string, config.AgentConfig) error
 	terminalOutboxStatus func() (messaging.TerminalOutboxStatus, error)
 }
 
@@ -78,6 +79,7 @@ func defaultDoctorDeps() doctorDeps {
 			return exec.Command("sudo", "-n", "-u", user, "true").Run()
 		},
 		claudeACPProbe: defaultClaudeACPProbe,
+		piRPCProbe:     defaultPiRPCProbe,
 		terminalOutboxStatus: func() (messaging.TerminalOutboxStatus, error) {
 			return messaging.InspectTerminalOutbox(messaging.DefaultTerminalOutboxFile())
 		},
@@ -253,7 +255,10 @@ func checkAgents(cfg *config.Config, deps doctorDeps) []doctorResult {
 		if name == "claude" && (agCfg.Type != "acp" || binaryResult.Status == doctorOK) {
 			results = append(results, checkClaudeACP(name, agCfg, deps))
 		}
-		if strings.TrimSpace(agCfg.RunAsUser) != "" && (agCfg.Type == "cli" || agCfg.Type == "acp") {
+		if agCfg.Type == "pi_rpc" && binaryResult.Status == doctorOK {
+			results = append(results, checkPiRPC(name, agCfg, deps))
+		}
+		if strings.TrimSpace(agCfg.RunAsUser) != "" && (agCfg.Type == "cli" || agCfg.Type == "acp" || agCfg.Type == "pi_rpc") {
 			results = append(results, checkRunAsUser(name, agCfg.RunAsUser, deps))
 		}
 	}
@@ -272,7 +277,7 @@ func checkAgentBinary(name string, agCfg config.AgentConfig, deps doctorDeps) do
 		result.Status = doctorOK
 		result.Detail = "endpoint " + agCfg.Endpoint
 		return result
-	case "cli", "acp":
+	case "cli", "acp", "pi_rpc":
 		if strings.TrimSpace(agCfg.Command) == "" {
 			result.Status = doctorFail
 			result.Detail = "missing command"
