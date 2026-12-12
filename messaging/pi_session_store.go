@@ -246,12 +246,6 @@ func (s *piSessionStore) ensureWorkspaceBindingSnapshot(meta piRouteMeta, worksp
 	return result, err
 }
 
-// setWorkspace 切换工作空间并进入 pending_new，释放旧会话目标。
-func (s *piSessionStore) setWorkspace(meta piRouteMeta, workspaceRoot string) error {
-	_, err := s.setWorkspaceSnapshot(meta, workspaceRoot)
-	return err
-}
-
 func (s *piSessionStore) setWorkspaceSnapshot(meta piRouteMeta, workspaceRoot string) (piSessionBinding, error) {
 	meta, workspaceRoot, err := normalizePiRouteMeta(meta, workspaceRoot)
 	if err != nil {

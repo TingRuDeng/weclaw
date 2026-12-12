@@ -273,10 +273,6 @@ func piRPCHelperLevels() []string {
 	return strings.Split(raw, ",")
 }
 
-func createPiRPCHelperSessionFile() {
-	createPiRPCHelperSessionFileAt(os.Getenv(piRPCTestSessionEnv))
-}
-
 func createPiRPCHelperSessionFileAt(path string) {
 	workspace := os.Getenv(piRPCTestWorkspaceEnv)
 	if path == "" || workspace == "" {

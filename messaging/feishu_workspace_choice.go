@@ -76,18 +76,6 @@ func (s *feishuWorkspaceChoiceStore) clearBinding(bindingKey string) {
 	}
 }
 
-// clearActor 删除指定操作者的工作空间 token，避免撤权后旧卡片继续切换。
-func (s *feishuWorkspaceChoiceStore) clearActor(actorUserID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	actorUserID = strings.TrimSpace(actorUserID)
-	for token, record := range s.records {
-		if strings.TrimSpace(record.actorUserID) == actorUserID {
-			delete(s.records, token)
-		}
-	}
-}
-
 func (s *feishuWorkspaceChoiceStore) purgeExpiredLocked(now time.Time) {
 	for token, record := range s.records {
 		if !record.expiresAt.After(now) {

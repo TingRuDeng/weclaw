@@ -281,10 +281,6 @@ func (f *fakePiRPCAgent) releaseChat() {
 	}
 }
 
-func (f *fakePiRPCAgent) snapshotLocked() ([]fakePiSteer, []string, []string, map[string]boundPiTarget) {
-	return nil, nil, nil, nil
-}
-
 func (f *fakePiRPCAgent) snapshot() (steers []fakePiSteer, stopped []string, cleared []string, bindings map[string]boundPiTarget) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

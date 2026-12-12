@@ -18,8 +18,8 @@ import (
 	"time"
 )
 
-// piRPCStdoutClosedError 表示 Pi stdout 在客户端未关闭 stdin 时结束。
-var piRPCStdoutClosedError = errors.New("Pi stdout 已关闭")
+// errPiRPCStdoutClosed 表示 Pi stdout 在客户端未关闭 stdin 时结束。
+var errPiRPCStdoutClosed = errors.New("Pi stdout 已关闭")
 
 // piRPCResponseRecord 是一个命令响应；Data 保留命令专属结构。
 type piRPCResponseRecord struct {
@@ -351,7 +351,7 @@ func (t *piRPCTransport) waitProcess() {
 		}
 	}
 	if reason == nil {
-		reason = piRPCStdoutClosedError
+		reason = errPiRPCStdoutClosed
 	}
 	t.signalTerminal(reason)
 }
@@ -359,7 +359,7 @@ func (t *piRPCTransport) waitProcess() {
 // signalTerminal 幂等关闭 broker 并通知 worker；读取端与进程退出端共享同一通知。
 func (t *piRPCTransport) signalTerminal(reason error) {
 	if reason == nil {
-		reason = piRPCStdoutClosedError
+		reason = errPiRPCStdoutClosed
 	}
 	t.broker.close(reason)
 	t.exitOnce.Do(func() {

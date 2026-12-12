@@ -192,10 +192,6 @@ func trimDeletedExecutableSuffix(path string) string {
 	return path
 }
 
-func isWeclawProcessIdentity(info processIdentityInfo) bool {
-	return isWeclawExecutablePath(info.Exe) || isWeclawProcessName(info.Name)
-}
-
 // isWeclawExecutablePath 接受正式安装的 weclaw 及明确的发布产物名；
 // 先剥离 Linux 原子替换后的 " (deleted)" 后缀再取 basename。
 func isWeclawExecutablePath(path string) bool {
@@ -217,11 +213,4 @@ func isWeclawReleaseName(base string) bool {
 		}
 	}
 	return false
-}
-
-// isWeclawProcessName 只接受 weclaw 或明确的发布产物名，拒绝任意同名开头程序。
-func isWeclawProcessName(name string) bool {
-	name = strings.ToLower(strings.TrimSpace(name))
-	name = strings.TrimSuffix(name, ".exe")
-	return name == "weclaw" || isWeclawReleaseName(name)
 }

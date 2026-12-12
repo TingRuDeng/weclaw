@@ -92,20 +92,6 @@ func (s *feishuNavigationSnapshotStore) clearPiAccount(accountID string) {
 	}
 }
 
-// clearActor 删除指定账号与操作者的全部导航快照，避免撤权后旧卡片继续翻页。
-func (s *feishuNavigationSnapshotStore) clearActor(accountID string, actorUserID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	accountID = strings.TrimSpace(accountID)
-	actorUserID = strings.TrimSpace(actorUserID)
-	for token, record := range s.records {
-		if strings.TrimSpace(record.scope.AccountID) == accountID &&
-			strings.TrimSpace(record.scope.ActorUserID) == actorUserID {
-			delete(s.records, token)
-		}
-	}
-}
-
 func (s *feishuNavigationSnapshotStore) purgeExpiredLocked(now time.Time) {
 	for token, record := range s.records {
 		if !record.expiresAt.After(now) {

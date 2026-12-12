@@ -100,10 +100,6 @@ func sortMessagesForDispatch(messages []WeixinMessage) {
 	})
 }
 
-func (m *Monitor) enqueueMessage(ctx context.Context, msg WeixinMessage) {
-	_, _ = m.enqueueQueuedMessage(ctx, msg, nil, nil)
-}
-
 // enqueueQueuedMessage 只在 ctx 已取消时失败。追加本身不阻塞；pendingSenders
 // 覆盖“已取到队列、尚未追加完成”的窗口，使空闲回收不会删除正在接收消息的队列。
 func (m *Monitor) enqueueQueuedMessage(ctx context.Context, msg WeixinMessage, batch *pendingCursorBatch, after <-chan struct{}) (*queuedWeixinMessage, bool) {
