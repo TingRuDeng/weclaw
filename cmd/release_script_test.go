@@ -830,8 +830,8 @@ func TestWorkflowsUseSecureGoToolchainAndVulnerabilityScan(t *testing.T) {
 			t.Fatalf("read %s: %v", path, err)
 		}
 		text := string(content)
-		if !strings.Contains(text, "go-version: '1.26.11'") {
-			t.Fatalf("%s must use Go 1.26.11", path)
+		if !strings.Contains(text, "go-version: '1.26.12'") {
+			t.Fatalf("%s must use Go 1.26.12", path)
 		}
 		if !strings.Contains(text, "govulncheck@v1.6.0") {
 			t.Fatalf("%s must run pinned govulncheck v1.6.0", path)
@@ -841,8 +841,8 @@ func TestWorkflowsUseSecureGoToolchainAndVulnerabilityScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(release), "go-version: '1.26.11'") {
-		t.Fatal("stable release workflow must use Go 1.26.11")
+	if !strings.Contains(string(release), "go-version: '1.26.12'") {
+		t.Fatal("stable release workflow must use Go 1.26.12")
 	}
 	assertReleaseWorkflowDelegatesCanonicalScript(t)
 }
