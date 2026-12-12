@@ -165,17 +165,28 @@ func newAccountSwitchFixture(t *testing.T) *accountSwitchFixture {
 	}
 	a.codexAccountStoreCall = func() (*codexauth.Store, error) { return store, nil }
 	a.updateHostIdentityCall = func(string, codexauth.Profile) error { return nil }
-	a.stopManagedHostCall = func(context.Context, string) error {
+	a.stopManagedHostCall = func(_ context.Context, socketPath string) error {
 		fixture.stopCalls++
 		a.mu.Lock()
 		a.started = false
 		a.mu.Unlock()
-		return nil
+		metadata, err := a.readCodexHostMetadata(socketPath)
+		if errors.Is(err, os.ErrNotExist) {
+			// 未写入 metadata 的测试仍按无受管 Host 处理。
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		metadata.State = "stopped"
+		metadata.StoppedAt = time.Now().UTC()
+		return a.writeCodexHostMetadata(socketPath, metadata)
 	}
-	a.startManagedHostCall = func(context.Context, string) error {
+	a.startManagedHostCall = func(_ context.Context, socketPath string) error {
 		fixture.startCalls++
 		if fixture.startHook != nil {
 			if err := fixture.startHook(fixture); err != nil {
+				// 启动失败时保持停服 metadata，供下一轮 turn 判断 Host 仍未恢复。
 				return err
 			}
 		}
@@ -190,6 +201,17 @@ func newAccountSwitchFixture(t *testing.T) *accountSwitchFixture {
 			fixture.runtimeMail = "old@example.com"
 		default:
 			fixture.runtimeMail = "unknown@example.com"
+		}
+		metadata, err := a.readCodexHostMetadata(socketPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err == nil {
+			metadata.State = "running"
+			metadata.StoppedAt = time.Time{}
+			if err := a.writeCodexHostMetadata(socketPath, metadata); err != nil {
+				return err
+			}
 		}
 		a.mu.Lock()
 		a.started = true
@@ -590,6 +612,11 @@ func TestExternalCodexAccountProjectionWithoutRollbackPointStaysRetryable(t *tes
 		t.Fatalf("external target auth was not preserved: %v", authErr)
 	}
 
+	// 生产路径在下一轮 turn 会先 ensureStarted 恢复已停服的 Host；fixture 因
+	// rpcCall 非空短路 ensureStarted，这里显式模拟恢复启动。
+	if err := fixture.agent.startManagedHost(context.Background(), fixture.store.SocketPath()); err != nil {
+		t.Fatalf("recover host start error=%v", err)
+	}
 	if err := fixture.agent.ensureCodexAccountForTurn(context.Background()); err != nil {
 		t.Fatalf("retry sync error=%v", err)
 	}
@@ -597,8 +624,8 @@ func TestExternalCodexAccountProjectionWithoutRollbackPointStaysRetryable(t *tes
 	if currentErr != nil || current == nil || current.ID != fixture.target.ID {
 		t.Fatalf("current=%#v error=%v", current, currentErr)
 	}
-	if fixture.stopCalls != 2 || fixture.startCalls != 2 {
-		t.Fatalf("stop=%d start=%d, want one failed attempt and one retry", fixture.stopCalls, fixture.startCalls)
+	if fixture.stopCalls != 1 || fixture.startCalls != 2 {
+		t.Fatalf("stop=%d start=%d, want one stop before failed start and one recovery start", fixture.stopCalls, fixture.startCalls)
 	}
 }
 
@@ -1341,4 +1368,146 @@ func TestExternalCodexAccountProjectionWithoutRollbackPointStopsDetachedLiveHost
 	if updated.ActiveProfileID != "" || updated.AccountFingerprint != "" {
 		t.Fatalf("metadata=%#v, want stale account binding cleared", updated)
 	}
+}
+
+// markAccountFixtureHostManagedSynthetic 写入受管 Host metadata 并 stub 进程身份读取，
+// 让账号切换测试在没有 /bin/ps 的沙箱里也能验证真实 stop/start mock 的对称性。
+func markAccountFixtureHostManagedSynthetic(t *testing.T, fixture *accountSwitchFixture) codexHostMetadata {
+	t.Helper()
+	socketPath := fixture.store.SocketPath()
+	pid := os.Getpid()
+	metadata := codexHostMetadata{
+		Version: codexHostMetadataVersion, Manager: codexHostManagerWeClaw, State: "running",
+		PID: pid, ProcessGroupID: pid, UID: uint32(os.Geteuid()),
+		ProcessStart: "synthetic-start", ObservedCommandHash: "synthetic-command",
+		CommandFingerprint: fixture.agent.configuredCodexHostCommandFingerprint(socketPath),
+		SocketPath:         socketPath, Generation: 3, StartedAt: time.Now().UTC(),
+		ActiveProfileID:    string(fixture.oldProfile.ID),
+		AccountFingerprint: fixture.oldProfile.AccountFingerprint,
+	}
+	if err := fixture.agent.writeCodexHostMetadata(socketPath, metadata); err != nil {
+		t.Fatal(err)
+	}
+	fixture.agent.codexHostProcessIdentityCall = func(int) (codexProcessIdentity, error) {
+		return codexProcessIdentity{
+			uid: metadata.UID, pgid: metadata.ProcessGroupID,
+			start: metadata.ProcessStart, commandHash: metadata.ObservedCommandHash,
+		}, nil
+	}
+	return metadata
+}
+
+func TestExternalCodexAccountProjectionRecoveryWithSyntheticManagedHost(t *testing.T) {
+	t.Run("rollback_failed_target_start", func(t *testing.T) {
+		fixture := newAccountSwitchFixture(t)
+		markAccountFixtureHostManagedSynthetic(t, fixture)
+		fixture.agent.updateHostIdentityCall = nil
+		if err := codexauth.WriteAuthFile(fixture.store.AuthPath(), fixture.newSnapshot); err != nil {
+			t.Fatal(err)
+		}
+		fixture.startHook = func(f *accountSwitchFixture) error {
+			if f.startCalls == 1 {
+				return errors.New("target start failed")
+			}
+			return nil
+		}
+
+		err := fixture.agent.ensureCodexAccountForTurn(context.Background())
+		if codexauth.ErrorCode(err) != codexauth.CodeRuntimeUnavailable {
+			t.Fatalf("error=%v, want runtime unavailable", err)
+		}
+		if fixture.stopCalls != 1 || fixture.startCalls != 2 {
+			t.Fatalf("stop=%d start=%d, want one stop before failed start and one rollback start", fixture.stopCalls, fixture.startCalls)
+		}
+		if fixture.runtimeMail != "old@example.com" {
+			t.Fatalf("runtime=%q, want old account after rollback", fixture.runtimeMail)
+		}
+		current, _, currentErr := fixture.store.Current()
+		if currentErr != nil || current == nil || current.ID != fixture.oldProfile.ID {
+			t.Fatalf("current=%#v error=%v, want old profile", current, currentErr)
+		}
+		auth, authErr := codexauth.ReadAuthFile(fixture.store.AuthPath())
+		if authErr != nil || !auth.MatchesEmail("old@example.com") {
+			t.Fatalf("rollback auth error=%v, want old credentials", authErr)
+		}
+		metadata, metadataErr := fixture.agent.readCodexHostMetadata(fixture.store.SocketPath())
+		if metadataErr != nil {
+			t.Fatal(metadataErr)
+		}
+		if metadata.State != "running" {
+			t.Fatalf("metadata=%#v, want running Host after rollback restart", metadata)
+		}
+		if metadata.ActiveProfileID != string(fixture.oldProfile.ID) ||
+			metadata.AccountFingerprint != fixture.oldProfile.AccountFingerprint {
+			t.Fatalf("metadata=%#v, want old account identity after rollback", metadata)
+		}
+	})
+
+	t.Run("deferred_without_rollback_point_retry", func(t *testing.T) {
+		fixture := newAccountSwitchFixture(t)
+		metadata := markAccountFixtureHostManagedSynthetic(t, fixture)
+		metadata.ActiveProfileID = ""
+		metadata.AccountFingerprint = ""
+		if err := fixture.agent.writeCodexHostMetadata(fixture.store.SocketPath(), metadata); err != nil {
+			t.Fatal(err)
+		}
+		fixture.agent.updateHostIdentityCall = nil
+		if err := codexauth.WriteAuthFile(fixture.store.AuthPath(), fixture.newSnapshot); err != nil {
+			t.Fatal(err)
+		}
+		fixture.startHook = func(f *accountSwitchFixture) error {
+			if f.startCalls == 1 {
+				return errors.New("target state runtime is temporarily unavailable")
+			}
+			return nil
+		}
+
+		err := fixture.agent.ensureCodexAccountForTurn(context.Background())
+		if codexauth.ErrorCode(err) != codexauth.CodeRuntimeUnavailable {
+			t.Fatalf("first sync error=%v, want retryable runtime unavailable", err)
+		}
+		status, statusErr := fixture.store.Status()
+		if statusErr != nil {
+			t.Fatal(statusErr)
+		}
+		if status.LastSwitch == nil || status.LastSwitch.Status != "external_sync_deferred" {
+			t.Fatalf("last switch=%#v, want external_sync_deferred", status.LastSwitch)
+		}
+		if codexauth.IsUnsafeSwitchRecord(status.LastSwitch) {
+			t.Fatalf("external_sync_deferred must remain retryable: %#v", status.LastSwitch)
+		}
+		stopped, stoppedErr := fixture.agent.readCodexHostMetadata(fixture.store.SocketPath())
+		if stoppedErr != nil {
+			t.Fatal(stoppedErr)
+		}
+		if stopped.State != "stopped" {
+			t.Fatalf("metadata=%#v, want stopped Host after deferred sync", stopped)
+		}
+		if fixture.stopCalls != 1 {
+			t.Fatalf("stopCalls=%d, want exactly one stop before the failed start", fixture.stopCalls)
+		}
+
+		// 生产路径在下一轮 turn 会先 ensureStarted 恢复已停服的 Host；fixture 因
+		// rpcCall 非空短路 ensureStarted，这里显式模拟恢复启动。
+		if err := fixture.agent.startManagedHost(context.Background(), fixture.store.SocketPath()); err != nil {
+			t.Fatalf("recover host start error=%v", err)
+		}
+		if err := fixture.agent.ensureCodexAccountForTurn(context.Background()); err != nil {
+			t.Fatalf("retry sync error=%v", err)
+		}
+		current, _, currentErr := fixture.store.Current()
+		if currentErr != nil || current == nil || current.ID != fixture.target.ID {
+			t.Fatalf("current=%#v error=%v, want target profile", current, currentErr)
+		}
+		running, runningErr := fixture.agent.readCodexHostMetadata(fixture.store.SocketPath())
+		if runningErr != nil {
+			t.Fatal(runningErr)
+		}
+		if running.State != "running" {
+			t.Fatalf("metadata=%#v, want running Host after retry", running)
+		}
+		if fixture.stopCalls != 1 || fixture.startCalls != 2 {
+			t.Fatalf("stop=%d start=%d, want one stop before failed start and one recovery start", fixture.stopCalls, fixture.startCalls)
+		}
+	})
 }
