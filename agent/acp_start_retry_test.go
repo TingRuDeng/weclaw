@@ -258,7 +258,7 @@ func TestHelperACPRetryInitialize(t *testing.T) {
 	if attempt == 1 {
 		payload = json.RawMessage(`{"protocolVersion":1,"agentInfo":{"name":"claude-agent-acp"},"agentCapabilities":{"sessionCapabilities":{"list":{}}}}`)
 	}
-	if json.NewEncoder(os.Stdout).Encode(rpcResponse{JSONRPC: "2.0", ID: &request.ID, Result: payload}) != nil {
+	if json.NewEncoder(os.Stdout).Encode(rpcResponse{JSONRPC: "2.0", ID: rpcIDForTest(request.ID), Result: payload}) != nil {
 		os.Exit(4)
 	}
 	for scanner.Scan() {

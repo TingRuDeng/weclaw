@@ -18,7 +18,8 @@ func (a *ACPAgent) handlePermissionRequestAt(raw string, sequence uint64) {
 	}
 }
 
-func (a *ACPAgent) preparePermissionRequestAt(raw string, sequence uint64) func() {
+func (a *ACPAgent) preparePermissionRequestAt(raw string, sequence uint64, outerIDs ...rpcID) func() {
+	requestID, hasRequestID := permissionRequestID(raw, outerIDs...)
 	var req struct {
 		ID     json.RawMessage         `json:"id"`
 		Method string                  `json:"method"`
@@ -26,6 +27,13 @@ func (a *ACPAgent) preparePermissionRequestAt(raw string, sequence uint64) func(
 	}
 	if err := json.Unmarshal([]byte(raw), &req); err != nil {
 		log.Printf("[acp] failed to parse permission request: %v", err)
+		if hasRequestID {
+			return func() {
+				if writeErr := a.writeRPCServerError(requestID, rpcInvalidParams, "Invalid permission request params"); writeErr != nil {
+					log.Printf("[acp] failed to respond to permission request: %v", writeErr)
+				}
+			}
+		}
 		return nil
 	}
 
@@ -39,7 +47,7 @@ func (a *ACPAgent) preparePermissionRequestAt(raw string, sequence uint64) func(
 		ResponseFormat:       responseFormat,
 		RequestedPermissions: req.Params.Permissions,
 		Request: ApprovalRequest{
-			RequestID: strings.TrimSpace(string(req.ID)),
+			RequestID: rpcIDDisplayString(req.ID),
 			ToolCall:  permissionToolCall(req.Params),
 			Context:   approvalContextForPermission(req.Method, req.Params),
 			Options:   options,
@@ -73,6 +81,26 @@ func (a *ACPAgent) preparePermissionRequestAt(raw string, sequence uint64) func(
 			log.Printf("[acp] failed to deny unroutable permission request: %v", err)
 		}
 	}
+}
+
+// permissionRequestID 优先使用已解码的顶层 id，并为直接调用方回退解析最小信封。
+// 这样即使 params 非法，也能携带原始 id 回 -32602，避免对端无限等待。
+func permissionRequestID(raw string, outerIDs ...rpcID) (rpcID, bool) {
+	for _, id := range outerIDs {
+		if id.Present() && !id.IsNull() {
+			return id, true
+		}
+	}
+	var envelope struct {
+		ID rpcID `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(raw), &envelope); err != nil {
+		return rpcID{}, false
+	}
+	if !envelope.ID.Present() || envelope.ID.IsNull() {
+		return rpcID{}, false
+	}
+	return envelope.ID, true
 }
 
 // UnmarshalJSON 兼容 Codex command 审批字段的新旧形态：字符串数组或单个命令字符串。

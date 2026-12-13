@@ -140,7 +140,12 @@ func (a *ACPAgent) recordProtocolTrace(direction string, epoch uint64, sequence 
 
 // dispatchACPResponse 将响应投递给对应 RPC 等待者。
 func (a *ACPAgent) dispatchACPResponse(msg *rpcResponse) {
-	a.pending.deliver(msg)
+	id, ok := msg.ID.Int64()
+	if !ok {
+		log.Printf("[acp] ignoring response with non-integer id %q", msg.ID.DisplayString())
+		return
+	}
+	a.pending.deliver(id, msg)
 }
 
 // dispatchACPNotificationWithReply 处理标准 ACP 通知并转交 Codex 专属分组，返回锁外执行的回复回调。
@@ -150,7 +155,7 @@ func (a *ACPAgent) dispatchACPNotificationWithReply(msg rpcResponse, line string
 		a.handleSessionUpdateAt(msg.Params, msg.Sequence)
 		return true, nil
 	case "session/request_permission":
-		return true, a.preparePermissionRequestAt(line, msg.Sequence)
+		return true, a.preparePermissionRequestAt(line, msg.Sequence, msg.ID)
 	default:
 		return a.dispatchCodexNotificationWithReply(msg, line)
 	}
@@ -254,7 +259,7 @@ func (a *ACPAgent) dispatchCodexKnownNotificationWithReply(msg rpcResponse, line
 		return true, nil
 	case "turn/approval/request", "item/fileChange/requestApproval",
 		"item/commandExecution/requestApproval", "item/permissions/requestApproval":
-		return true, a.preparePermissionRequestAt(line, msg.Sequence)
+		return true, a.preparePermissionRequestAt(line, msg.Sequence, msg.ID)
 	default:
 		return false, nil
 	}

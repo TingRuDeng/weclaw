@@ -211,8 +211,8 @@ func TestACPAgentDispatchDuplicateResponseDoesNotBlock(t *testing.T) {
 	id := int64(7)
 	responseCh := a.pending.register(id)
 
-	first := &rpcResponse{ID: &id, Result: json.RawMessage(`{"value":"first"}`)}
-	duplicate := &rpcResponse{ID: &id, Result: json.RawMessage(`{"value":"duplicate"}`)}
+	first := &rpcResponse{ID: rpcIDForTest(id), Result: json.RawMessage(`{"value":"first"}`)}
+	duplicate := &rpcResponse{ID: rpcIDForTest(id), Result: json.RawMessage(`{"value":"duplicate"}`)}
 	a.dispatchACPResponse(first)
 
 	done := make(chan struct{})
@@ -527,7 +527,7 @@ func TestHelperACPDelayedInitialize(t *testing.T) {
 		os.Exit(3)
 	}
 	time.Sleep(200 * time.Millisecond)
-	response := rpcResponse{JSONRPC: "2.0", ID: &request.ID, Result: json.RawMessage(`{}`)}
+	response := rpcResponse{JSONRPC: "2.0", ID: rpcIDForTest(request.ID), Result: json.RawMessage(`{}`)}
 	if err := json.NewEncoder(os.Stdout).Encode(response); err != nil {
 		os.Exit(4)
 	}

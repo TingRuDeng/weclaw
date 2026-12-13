@@ -15,7 +15,7 @@ const rpcInvalidParams = -32602
 
 type rpcServerResponse struct {
 	JSONRPC string      `json:"jsonrpc"`
-	ID      int64       `json:"id"`
+	ID      rpcID       `json:"id"`
 	Result  interface{} `json:"result,omitempty"`
 	Error   *rpcError   `json:"error,omitempty"`
 }
@@ -131,16 +131,15 @@ func dynamicToolLogID(value string) string {
 // is present. The daemon will broadcast serverRequest/resolved after that
 // client replies.
 func (a *ACPAgent) prepareACPServerRequest(msg rpcResponse, line string) (func(), error) {
-	if msg.ID == nil {
+	if !msg.ID.Present() || msg.ID.IsNull() {
 		return nil, fmt.Errorf("server request %q has no id", msg.Method)
 	}
-	requestID := *msg.ID
 	method := msg.Method
 	switch method {
 	case "session/request_permission", "turn/approval/request",
 		"item/fileChange/requestApproval", "item/commandExecution/requestApproval",
 		"item/permissions/requestApproval":
-		return a.preparePermissionRequestAt(line, msg.Sequence), nil
+		return a.preparePermissionRequestAt(line, msg.Sequence, msg.ID), nil
 	case "item/tool/call":
 		call, decodeErr := decodeCodexDynamicToolCall(msg.Params)
 		if decodeErr == nil && call.isCodexAppTool() {
@@ -150,7 +149,7 @@ func (a *ACPAgent) prepareACPServerRequest(msg rpcResponse, line string) (func()
 			}
 			a.logCodexDynamicToolCall(call, false)
 			return func() {
-				if err := a.writeDynamicToolFailure(requestID, codexAppDynamicToolMessage); err != nil {
+				if err := a.writeDynamicToolFailure(msg.ID, codexAppDynamicToolMessage); err != nil {
 					log.Printf("[acp] failed to respond to server request %q: %v", method, err)
 				}
 			}, nil
@@ -159,7 +158,7 @@ func (a *ACPAgent) prepareACPServerRequest(msg rpcResponse, line string) (func()
 			log.Printf("[acp] rejecting malformed Codex dynamic tool request: %v", decodeErr)
 		}
 		return func() {
-			if err := a.writeDynamicToolFailure(requestID, unsupportedDynamicToolMessage); err != nil {
+			if err := a.writeDynamicToolFailure(msg.ID, unsupportedDynamicToolMessage); err != nil {
 				log.Printf("[acp] failed to respond to server request %q: %v", method, err)
 			}
 		}, nil
@@ -169,7 +168,7 @@ func (a *ACPAgent) prepareACPServerRequest(msg rpcResponse, line string) (func()
 		return func() {
 			err := a.writeRPCServerResponse(rpcServerResponse{
 				JSONRPC: "2.0",
-				ID:      requestID,
+				ID:      msg.ID,
 				Error: &rpcError{
 					Code:    rpcMethodNotFound,
 					Message: "Method not found",
@@ -182,7 +181,7 @@ func (a *ACPAgent) prepareACPServerRequest(msg rpcResponse, line string) (func()
 	}
 }
 
-func (a *ACPAgent) writeDynamicToolFailure(id int64, message string) error {
+func (a *ACPAgent) writeDynamicToolFailure(id rpcID, message string) error {
 	return a.writeRPCServerResponse(rpcServerResponse{
 		JSONRPC: "2.0",
 		ID:      id,
@@ -196,7 +195,7 @@ func (a *ACPAgent) writeDynamicToolFailure(id int64, message string) error {
 	})
 }
 
-func (a *ACPAgent) writeRPCServerError(id int64, code int, message string) error {
+func (a *ACPAgent) writeRPCServerError(id rpcID, code int, message string) error {
 	return a.writeRPCServerResponse(rpcServerResponse{
 		JSONRPC: "2.0",
 		ID:      id,

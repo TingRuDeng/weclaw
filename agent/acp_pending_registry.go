@@ -29,13 +29,13 @@ func (r *rpcPendingRegistry) remove(id int64) {
 	r.mu.Unlock()
 }
 
-func (r *rpcPendingRegistry) deliver(response *rpcResponse) bool {
-	if response == nil || response.ID == nil {
+func (r *rpcPendingRegistry) deliver(id int64, response *rpcResponse) bool {
+	if response == nil {
 		return false
 	}
 
 	r.mu.Lock()
-	ch := r.calls[*response.ID]
+	ch := r.calls[id]
 	r.mu.Unlock()
 	if ch == nil {
 		return false

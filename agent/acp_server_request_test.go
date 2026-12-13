@@ -449,6 +449,129 @@ func TestACPAgentRejectsUnknownServerRequest(t *testing.T) {
 	}
 }
 
+func TestACPAgentRejectsUnknownServerRequestWithStringID(t *testing.T) {
+	a, output := newACPServerRequestTestAgent(t)
+
+	a.handleACPWireLine(`{"jsonrpc":"2.0","id":"unknown-1","method":"unsupported/method","params":{}}`)
+
+	var response struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Error   *rpcError       `json:"error"`
+	}
+	decodeACPServerResponse(t, output, &response)
+	if response.JSONRPC != "2.0" || string(response.ID) != `"unknown-1"` {
+		t.Fatalf("response identity=%+v", response)
+	}
+	if response.Error == nil || response.Error.Code != rpcMethodNotFound {
+		t.Fatalf("error=%+v, want JSON-RPC method-not-found", response.Error)
+	}
+}
+
+func TestACPAgentRoutesStringIDToolUserInputRequestAndPreservesID(t *testing.T) {
+	a, output := newACPServerRequestTestAgent(t)
+	turnCh := make(chan *codexTurnEvent, 1)
+	observerID := a.registerTurnObserver("thread-1", turnCh)
+	defer a.unregisterTurnObserver("thread-1", observerID, turnCh)
+
+	a.handleACPWireLine(`{"jsonrpc":"2.0","id":"input-1","method":"item/tool/requestUserInput","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"item-1","questions":[{"id":"mode","header":"执行方式","question":"请选择执行方式","options":[{"label":"快速"}]}]}}`)
+
+	var event *codexTurnEvent
+	select {
+	case event = <-turnCh:
+	case <-time.After(time.Second):
+		t.Fatalf("string-id user input request was not routed; response=%s", output.String())
+	}
+	if event.UserInput == nil || event.UserInput.Request.RequestID != "input-1" {
+		t.Fatalf("user input event=%#v, want RequestID input-1", event)
+	}
+	ctx := ContextWithUserInputHandler(context.Background(), func(context.Context, UserInputRequest) (UserInputAnswers, error) {
+		return UserInputAnswers{"mode": {"快速"}}, nil
+	})
+	if err := a.handleCodexUserInputEvent(ctx, event); err != nil {
+		t.Fatalf("handleCodexUserInputEvent() error=%v", err)
+	}
+
+	var response struct {
+		ID     json.RawMessage `json:"id"`
+		Result struct {
+			Answers map[string]struct {
+				Answers []string `json:"answers"`
+			} `json:"answers"`
+		} `json:"result"`
+		Error *rpcError `json:"error"`
+	}
+	decodeACPServerResponse(t, output, &response)
+	if string(response.ID) != `"input-1"` || response.Error != nil {
+		t.Fatalf("response=%+v", response)
+	}
+	if got := response.Result.Answers["mode"].Answers; len(got) != 1 || got[0] != "快速" {
+		t.Fatalf("answers=%#v", response.Result.Answers)
+	}
+}
+
+func TestACPAgentStringIDToolUserInputInvalidParamsReturnsInvalidParams(t *testing.T) {
+	a, output := newACPServerRequestTestAgent(t)
+
+	a.handleACPWireLine(`{"jsonrpc":"2.0","id":"input-bad","method":"item/tool/requestUserInput","params":"not-an-object"}`)
+
+	var response struct {
+		ID    json.RawMessage `json:"id"`
+		Error *rpcError       `json:"error"`
+	}
+	decodeACPServerResponse(t, output, &response)
+	if string(response.ID) != `"input-bad"` {
+		t.Fatalf("response id=%s, want raw JSON string %q", response.ID, "input-bad")
+	}
+	if response.Error == nil || response.Error.Code != rpcInvalidParams {
+		t.Fatalf("error=%+v, want -32602 invalid params", response.Error)
+	}
+}
+
+func TestACPAgentStringIDDynamicToolFailurePreservesID(t *testing.T) {
+	a, output := newACPServerRequestTestAgent(t)
+
+	a.handleACPWireLine(`{"jsonrpc":"2.0","id":"tool-1","method":"item/tool/call","params":{"threadId":"thread-1","turnId":"turn-1","callId":"call-1","tool":"list_projects","arguments":{}}}`)
+
+	var response struct {
+		ID     json.RawMessage `json:"id"`
+		Result struct {
+			Success *bool `json:"success"`
+		} `json:"result"`
+		Error *rpcError `json:"error"`
+	}
+	decodeACPServerResponse(t, output, &response)
+	if string(response.ID) != `"tool-1"` || response.Error != nil {
+		t.Fatalf("response=%+v", response)
+	}
+	if response.Result.Success == nil || *response.Result.Success {
+		t.Fatalf("success=%v, want explicit false", response.Result.Success)
+	}
+}
+
+func TestACPAgentStringIDResponseDoesNotMatchIntegerPending(t *testing.T) {
+	a, _ := newACPServerRequestTestAgent(t)
+	pendingCh := a.pending.register(7)
+
+	a.handleACPWireLine(`{"jsonrpc":"2.0","id":"7","result":{"source":"string"}}`)
+	select {
+	case response := <-pendingCh:
+		t.Fatalf("string id unexpectedly matched integer pending request: %#v", response)
+	default:
+	}
+
+	a.handleACPWireLine(`{"jsonrpc":"2.0","id":7,"result":{"source":"number"}}`)
+	select {
+	case response := <-pendingCh:
+		id, ok := response.ID.Int64()
+		if !ok || id != 7 {
+			t.Fatalf("delivered response id=%+v, want integer 7", response.ID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("integer response did not match integer pending request")
+	}
+}
+
 func newACPServerRequestTestAgent(t *testing.T) (*ACPAgent, *bytes.Buffer) {
 	t.Helper()
 	root := t.TempDir()

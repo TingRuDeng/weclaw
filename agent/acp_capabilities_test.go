@@ -299,7 +299,7 @@ func TestHelperACPCapabilities(t *testing.T) {
 		os.Exit(3)
 	}
 	payload := json.RawMessage(strings.TrimSpace(os.Getenv(testACPPayloadEnv)))
-	response := rpcResponse{JSONRPC: "2.0", ID: &request.ID, Result: payload}
+	response := rpcResponse{JSONRPC: "2.0", ID: rpcIDForTest(request.ID), Result: payload}
 	if err := json.NewEncoder(os.Stdout).Encode(response); err != nil {
 		os.Exit(4)
 	}
@@ -316,7 +316,7 @@ func TestHelperACPCapabilities(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		response := rpcResponse{
 			JSONRPC: "2.0",
-			ID:      &request.ID,
+			ID:      rpcIDForTest(request.ID),
 			Result:  json.RawMessage(`{"sessions":[]}`),
 		}
 		if err := json.NewEncoder(os.Stdout).Encode(response); err != nil {

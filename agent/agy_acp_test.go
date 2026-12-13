@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -582,6 +583,112 @@ func TestAgyACPStandardPermissionRequestUsesSharedBridge(t *testing.T) {
 	if response.ID != 8 || response.Result.Outcome.Outcome != "selected" ||
 		response.Result.Outcome.OptionID != "allow-once" {
 		t.Fatalf("permission response=%+v", response)
+	}
+}
+
+func TestAgyACPStringIDPermissionRequestRoundTripsRawID(t *testing.T) {
+	agent := newReadyAgyTestAgent(t)
+	output := &bytes.Buffer{}
+	agent.mu.Lock()
+	agent.stdin = acpServerRequestTestWriteCloser{Buffer: output}
+	agent.mu.Unlock()
+	t.Cleanup(func() {
+		agent.mu.Lock()
+		agent.stdin = nil
+		agent.mu.Unlock()
+	})
+	turnCh := make(chan *codexTurnEvent, 1)
+	agent.notifyMu.Lock()
+	agent.turnCh["session-1"] = turnCh
+	agent.notifyMu.Unlock()
+
+	agent.handleACPWireLine(`{"jsonrpc":"2.0","id":"agy-permission-1","method":"session/request_permission","params":{"sessionId":"session-1","toolCall":{"title":"Run tests"},"options":[{"optionId":"allow-once","name":"Allow once","kind":"allow_once"},{"optionId":"reject-once","name":"Reject once","kind":"reject_once"}]}}`)
+
+	var event *codexTurnEvent
+	select {
+	case event = <-turnCh:
+	case <-time.After(time.Second):
+		t.Fatalf("string-id permission request was not dispatched; response=%s", output.String())
+	}
+	if event.Approval == nil {
+		t.Fatal("approval event missing")
+	}
+	if got := event.Approval.Request.RequestID; got != "agy-permission-1" {
+		t.Fatalf("RequestID=%q, want agy-permission-1 without JSON quotes", got)
+	}
+	if err := event.Approval.Respond(context.Background(), "allow-once"); err != nil {
+		t.Fatalf("approval response error: %v", err)
+	}
+
+	var response struct {
+		ID     json.RawMessage `json:"id"`
+		Result struct {
+			Outcome struct {
+				Outcome  string `json:"outcome"`
+				OptionID string `json:"optionId"`
+			} `json:"outcome"`
+		} `json:"result"`
+	}
+	decodeACPServerResponse(t, output, &response)
+	if string(response.ID) != `"agy-permission-1"` {
+		t.Fatalf("response id=%s, want JSON string %q", response.ID, "agy-permission-1")
+	}
+	if response.Result.Outcome.Outcome != "selected" || response.Result.Outcome.OptionID != "allow-once" {
+		t.Fatalf("permission response=%+v", response)
+	}
+}
+
+func TestAgyACPStringIDPermissionRequestInvalidParamsReturnsInvalidParams(t *testing.T) {
+	agent := newReadyAgyTestAgent(t)
+	output := &bytes.Buffer{}
+	agent.mu.Lock()
+	agent.stdin = acpServerRequestTestWriteCloser{Buffer: output}
+	agent.mu.Unlock()
+	t.Cleanup(func() {
+		agent.mu.Lock()
+		agent.stdin = nil
+		agent.mu.Unlock()
+	})
+
+	agent.handleACPWireLine(`{"jsonrpc":"2.0","id":"agy-bad-params","method":"session/request_permission","params":"not-an-object"}`)
+
+	var response struct {
+		ID    json.RawMessage `json:"id"`
+		Error *rpcError       `json:"error"`
+	}
+	decodeACPServerResponse(t, output, &response)
+	if string(response.ID) != `"agy-bad-params"` {
+		t.Fatalf("response id=%s, want raw JSON string %q", response.ID, "agy-bad-params")
+	}
+	if response.Error == nil || response.Error.Code != rpcInvalidParams {
+		t.Fatalf("error=%+v, want -32602 invalid params", response.Error)
+	}
+}
+
+func TestAgyACPDirectPermissionInvalidParamsUsesRawIDFallback(t *testing.T) {
+	agent := newReadyAgyTestAgent(t)
+	output := &bytes.Buffer{}
+	agent.mu.Lock()
+	agent.stdin = acpServerRequestTestWriteCloser{Buffer: output}
+	agent.mu.Unlock()
+	t.Cleanup(func() {
+		agent.mu.Lock()
+		agent.stdin = nil
+		agent.mu.Unlock()
+	})
+
+	agent.handlePermissionRequest(`{"jsonrpc":"2.0","id":"agy-direct-bad","method":"session/request_permission","params":"not-an-object"}`)
+
+	var response struct {
+		ID    json.RawMessage `json:"id"`
+		Error *rpcError       `json:"error"`
+	}
+	decodeACPServerResponse(t, output, &response)
+	if string(response.ID) != `"agy-direct-bad"` {
+		t.Fatalf("response id=%s, want raw JSON string %q", response.ID, "agy-direct-bad")
+	}
+	if response.Error == nil || response.Error.Code != rpcInvalidParams {
+		t.Fatalf("error=%+v, want -32602 invalid params", response.Error)
 	}
 }
 
