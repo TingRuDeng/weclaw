@@ -232,12 +232,15 @@ func antigravityDeliveryRoute(msg platform.IncomingMessage, reply platform.Repli
 	}
 }
 
-func (h *Handler) installAntigravityBinding(
+// registerAntigravityBinding publishes the new binding and invalidates the old
+// observer before returning, but does not start the new observer. Callers that
+// send a synchronous confirmation first use this split so the old observer can
+// never emit progress while the confirmation is in flight.
+func (h *Handler) registerAntigravityBinding(
 	msg platform.IncomingMessage,
 	routeUserID string,
 	reply platform.Replier,
 	conversation antigravity.Conversation,
-	baseline antigravity.Baseline,
 ) *antigravityObserver {
 	baseReply := progressReplier(reply)
 	key := antigravityBindingKey(msg.AccountID, routeUserID)
@@ -257,22 +260,30 @@ func (h *Handler) installAntigravityBinding(
 	}
 	h.antigravityBindings[key] = binding
 	h.antigravityMu.Unlock()
+	// Stopping the old observer may wait on in-flight delivery, so it must run
+	// outside antigravityMu.
 	if old != nil {
 		stopAndDetachAntigravityObserver(old.observer)
 	}
-	go observer.run(baseline)
 	return observer
 }
 
-// hasBlockingAntigravityTasks reports whether any observed task is not a daemon
-// and therefore still requires a passive wakeup before the turn can settle.
+func (h *Handler) installAntigravityBinding(
+	msg platform.IncomingMessage,
+	routeUserID string,
+	reply platform.Replier,
+	conversation antigravity.Conversation,
+	baseline antigravity.Baseline,
+) *antigravityObserver {
+	observer := h.registerAntigravityBinding(msg, routeUserID, reply, conversation)
+	go observer.run(baseline, conversation.RunState)
+	return observer
+}
+
+// hasBlockingAntigravityTasks reports whether any observed task still requires
+// a passive wakeup before the turn can settle.
 func hasBlockingAntigravityTasks(tasks []antigravity.BackgroundTask) bool {
-	for _, task := range tasks {
-		if !task.Daemon {
-			return true
-		}
-	}
-	return false
+	return antigravity.HasBlockingTasks(tasks)
 }
 
 // antigravityDelivery revalidates generation and, when a registry is present,

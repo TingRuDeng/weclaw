@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -689,6 +690,177 @@ func TestReadBaselineReportsActiveTasksWithoutOverwritingLatestReply(t *testing.
 	if !baseline.HasHistory || baseline.Offset == 0 || baseline.FileID == "" {
 		t.Fatalf("baseline = %+v", baseline)
 	}
+}
+
+func TestReadBaselineCapturesUnfinishedTurnEvents(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	lines := []string{
+		transcriptJSONLine(t, map[string]any{"type": "USER_INPUT", "content": "上一轮"}),
+		transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "上一轮答复"}),
+		transcriptJSONLine(t, map[string]any{"type": "USER_INPUT", "content": "当前轮"}),
+		transcriptJSONLine(t, map[string]any{
+			"type": "PLANNER_RESPONSE", "content": "处理中",
+			"tool_calls": []any{map[string]any{"name": "update_focus", "args": map[string]any{"focus": "梳理结构"}}},
+		}),
+		transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "RUNNING",
+			"content": "Tool is running as a background task with task id: task-a\nTask Description: npm run dev",
+		}),
+		transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "> ⏳ 等待后台任务"}),
+	}
+	writeTranscript(t, path, lines...)
+	wantTurnStart := int64(len(lines[0]) + len(lines[1]))
+
+	baseline, err := ReadBaseline(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if baseline.LatestReply != "上一轮答复" {
+		t.Fatalf("latest reply = %q, want previous completed turn", baseline.LatestReply)
+	}
+	if len(baseline.ActiveTasks) != 1 || baseline.ActiveTasks[0].ID != "task-a" || baseline.ActiveTasks[0].Daemon {
+		t.Fatalf("active tasks = %+v", baseline.ActiveTasks)
+	}
+	if baseline.CurrentTurnStart != wantTurnStart {
+		t.Fatalf("current turn start = %d, want %d", baseline.CurrentTurnStart, wantTurnStart)
+	}
+	if len(baseline.PendingEvents) != 3 {
+		t.Fatalf("pending events = %+v", baseline.PendingEvents)
+	}
+	wantPending := []struct{ kind, text string }{
+		{EventProgress, "处理中"},
+		{EventFocus, "梳理结构"},
+		{EventProgress, "> ⏳ 等待后台任务"},
+	}
+	for index, want := range wantPending {
+		event := baseline.PendingEvents[index]
+		if event.Kind != want.kind || strings.TrimSpace(event.Text) != want.text {
+			t.Fatalf("pending event %d = %+v, want kind=%q text=%q", index, event, want.kind, want.text)
+		}
+	}
+}
+
+func TestReadBaselineOmitsPendingEventsAfterCompletedTurn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeTranscript(t, path,
+		transcriptJSONLine(t, map[string]any{"type": "USER_INPUT", "content": "问题"}),
+		transcriptJSONLine(t, map[string]any{
+			"type": "PLANNER_RESPONSE", "content": "处理中",
+			"tool_calls": []any{map[string]any{"name": "update_focus", "args": map[string]any{"focus": "梳理结构"}}},
+		}),
+		transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "完成答复"}),
+	)
+	baseline, err := ReadBaseline(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if baseline.LatestReply != "完成答复" {
+		t.Fatalf("latest reply = %q", baseline.LatestReply)
+	}
+	if len(baseline.PendingEvents) != 0 || baseline.CurrentTurnStart != 0 {
+		t.Fatalf("completed turn must not expose pending events: baseline = %+v", baseline)
+	}
+	if len(baseline.ActiveTasks) != 0 {
+		t.Fatalf("active tasks = %+v", baseline.ActiveTasks)
+	}
+}
+
+func TestReadBaselineCapsPendingEventsKeepingLatest(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	lines := []string{
+		transcriptJSONLine(t, map[string]any{"type": "USER_INPUT", "content": "长轮次"}),
+		transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "RUNNING",
+			"content": "Tool is running as a background task with task id: task-a\nTask Description: npm run dev",
+		}),
+	}
+	for index := 1; index <= 30; index++ {
+		lines = append(lines, transcriptJSONLine(t, map[string]any{
+			"type": "PLANNER_RESPONSE", "content": "progress-" + strconv.Itoa(index),
+		}))
+	}
+	writeTranscript(t, path, lines...)
+
+	baseline, err := ReadBaseline(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if baseline.CurrentTurnStart != 0 {
+		t.Fatalf("current turn start = %d, want 0", baseline.CurrentTurnStart)
+	}
+	if len(baseline.PendingEvents) != maxBaselinePendingEvents {
+		t.Fatalf("pending events = %d, want %d", len(baseline.PendingEvents), maxBaselinePendingEvents)
+	}
+	first := baseline.PendingEvents[0]
+	last := baseline.PendingEvents[len(baseline.PendingEvents)-1]
+	if first.Text != "progress-7" || last.Text != "progress-30" {
+		t.Fatalf("pending window = %q .. %q, want progress-7 .. progress-30", first.Text, last.Text)
+	}
+}
+
+func TestReadBaselineKeepsToolEventsOutOfPendingEvents(t *testing.T) {
+	t.Run("mixed tool marker and 24 visible progress events", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "transcript.jsonl")
+		lines := []string{
+			transcriptJSONLine(t, map[string]any{"type": "USER_INPUT", "content": "工具轮次"}),
+			transcriptJSONLine(t, map[string]any{
+				"type": "GENERIC", "status": "RUNNING",
+				"content": "Tool is running as a background task with task id: task-a\nTask Description: npm run dev",
+			}),
+			transcriptJSONLine(t, map[string]any{
+				"type": "PLANNER_RESPONSE", "content": "",
+				"tool_calls": []any{map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "echo hi"}}},
+			}),
+		}
+		for index := 1; index <= 24; index++ {
+			lines = append(lines, transcriptJSONLine(t, map[string]any{
+				"type": "PLANNER_RESPONSE", "content": "visible-" + strconv.Itoa(index),
+			}))
+		}
+		writeTranscript(t, path, lines...)
+
+		baseline, err := ReadBaseline(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(baseline.PendingEvents) != 24 {
+			t.Fatalf("pending events = %+v, want 24 visible progress events", baseline.PendingEvents)
+		}
+		for index, event := range baseline.PendingEvents {
+			if event.Kind == EventTool {
+				t.Fatalf("tool event leaked into pending events: %+v", baseline.PendingEvents)
+			}
+			want := "visible-" + strconv.Itoa(index+1)
+			if event.Kind != EventProgress || event.Text != want {
+				t.Fatalf("pending event %d = %+v, want progress %q", index, event, want)
+			}
+		}
+	})
+
+	t.Run("tool-only active turn has no pending events", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "transcript.jsonl")
+		writeTranscript(t, path,
+			transcriptJSONLine(t, map[string]any{"type": "USER_INPUT", "content": "只调用工具"}),
+			transcriptJSONLine(t, map[string]any{
+				"type": "GENERIC", "status": "RUNNING",
+				"content": "Tool is running as a background task with task id: task-a\nTask Description: npm run dev",
+			}),
+			transcriptJSONLine(t, map[string]any{
+				"type": "PLANNER_RESPONSE", "content": "",
+				"tool_calls": []any{map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "echo hi"}}},
+			}),
+		)
+		baseline, err := ReadBaseline(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(baseline.PendingEvents) != 0 || baseline.CurrentTurnStart != 0 {
+			t.Fatalf("tool-only turn must not expose pending events: %+v", baseline)
+		}
+		if len(baseline.ActiveTasks) != 1 || baseline.ActiveTasks[0].Daemon {
+			t.Fatalf("tool-only active turn must keep its blocking task: %+v", baseline.ActiveTasks)
+		}
+	})
 }
 
 func TestReadTranscriptWithStateRebuildsPrefixSkipsOversizedAndResetsOnRotation(t *testing.T) {

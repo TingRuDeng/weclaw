@@ -90,7 +90,7 @@ func (o *antigravityObserver) hasOpenStream() bool {
 	return o.stream != nil
 }
 
-func (o *antigravityObserver) run(baseline antigravity.Baseline) {
+func (o *antigravityObserver) run(baseline antigravity.Baseline, initialRunState string) {
 	defer close(o.done)
 	defer o.detachStream()
 	client, ok := o.h.antigravityClientSnapshot()
@@ -105,11 +105,21 @@ func (o *antigravityObserver) run(baseline antigravity.Baseline) {
 	replyText := ""
 	activity := false
 	cancelling := false
+	// initialPlaceholder marks a card opened only to acknowledge a binding in
+	// progress. It has not rendered a real event of the current turn yet.
+	initialPlaceholder := false
 	applyEvents := func(events []antigravity.Event, eventFileID string) {
 		for _, event := range events {
+			if event.Kind != antigravity.EventTurnInput {
+				initialPlaceholder = false
+			}
 			switch event.Kind {
 			case antigravity.EventTurnInput:
-				if activity {
+				if initialPlaceholder {
+					// The placeholder belongs to the turn this input starts, so
+					// reuse it instead of reporting an unconfirmed prior turn.
+					initialPlaceholder = false
+				} else if activity {
 					if strings.TrimSpace(replyText) != "" && !cancelling && (turnFileID != eventFileID || turnStart != event.Offset) {
 						o.deliverTurnWithFile(replyText, turnFileID, turnStart)
 					} else if turnFileID != eventFileID || turnStart != event.Offset {
@@ -184,6 +194,43 @@ func (o *antigravityObserver) run(baseline antigravity.Baseline) {
 		}
 		return false
 	}
+	// Replay the unfinished turn captured at bind time before the first poll so
+	// the user immediately sees where the desktop already is. Empty /ag new
+	// baselines stay untouched and open their card on the first real event.
+	existingBinding := baseline.FileID != "" || baseline.HasHistory ||
+		len(baseline.PendingEvents) > 0 || hadBlockingTasks
+	if antigravity.IsConversationActive(initialRunState, baseline.ActiveTasks) && existingBinding {
+		if len(baseline.PendingEvents) > 0 {
+			if baseline.FileID != "" {
+				turnStart = baseline.CurrentTurnStart
+			}
+			applyEvents(baseline.PendingEvents, baseline.FileID)
+			if hadBlockingTasks && strings.TrimSpace(replyText) != "" {
+				progress = appendAntigravityProgress(progress, replyText)
+				replyText = ""
+				activity = true
+			}
+		}
+		switch {
+		case strings.TrimSpace(initialRunState) == "RUN_STATE_CANCELLING":
+			// Without replayed progress the cancelling card is only an
+			// acknowledgement placeholder, so the next turn may reuse it.
+			initialPlaceholder = !activity
+			cancelling = true
+			activity = true
+			o.updateStream("桌面端正在取消本轮…")
+		case len(progress) > 0:
+			o.updateStream(antigravityProgressText(progress))
+		case hadBlockingTasks:
+			activity = true
+			initialPlaceholder = true
+			o.updateStream("桌面端正在等待后台任务完成，等待后续进度…")
+		case strings.TrimSpace(initialRunState) == "RUN_STATE_RUNNING":
+			activity = true
+			initialPlaceholder = true
+			o.updateStream("桌面端正在运行，等待后续进度…")
+		}
+	}
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -206,7 +253,11 @@ func (o *antigravityObserver) run(baseline antigravity.Baseline) {
 			continue
 		}
 		if result.Discontinuous {
-			o.finishUnconfirmed("会话日志已重置，本轮结果未确认。")
+			// A placeholder has no real turn data to settle; let the events
+			// that follow the reset decide the card's outcome.
+			if !initialPlaceholder {
+				o.finishUnconfirmed("会话日志已重置，本轮结果未确认。")
+			}
 			cursorFileID, cursorOffset = result.NextFileID, result.NextOffset
 			turnFileID, turnStart = result.NextFileID, 0
 			progress = nil
@@ -255,7 +306,9 @@ func (o *antigravityObserver) run(baseline antigravity.Baseline) {
 				tailCancel()
 				if extraErr == nil {
 					if extra.Discontinuous {
-						o.finishUnconfirmed("会话日志已重置，本轮结果未确认。")
+						if !initialPlaceholder {
+							o.finishUnconfirmed("会话日志已重置，本轮结果未确认。")
+						}
 						cursorFileID, cursorOffset = extra.NextFileID, extra.NextOffset
 						turnFileID, turnStart = extra.NextFileID, 0
 						progress = nil

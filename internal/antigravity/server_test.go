@@ -629,6 +629,84 @@ func padTranscriptLine(line string, width int) string {
 	return line + "\n"
 }
 
+// writePendingBaselineTranscript writes one completed turn followed by an
+// unfinished turn. The optional background task makes an idle conversation
+// still active, matching the desktop's passive-wakeup window.
+func writePendingBaselineTranscript(t *testing.T, appData, conversationID string, withBlockingTask bool) int64 {
+	t.Helper()
+	transcript, err := TranscriptPath(appData, conversationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := []string{
+		transcriptJSONLine(t, map[string]any{"type": "USER_INPUT", "content": "上一轮"}),
+		transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "上一轮答复"}),
+		transcriptJSONLine(t, map[string]any{"type": "USER_INPUT", "content": "当前轮"}),
+		transcriptJSONLine(t, map[string]any{
+			"type": "PLANNER_RESPONSE", "content": "处理中",
+			"tool_calls": []any{map[string]any{"name": "update_focus", "args": map[string]any{"focus": "梳理结构"}}},
+		}),
+	}
+	if withBlockingTask {
+		lines = append(lines, transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "RUNNING",
+			"content": "Tool is running as a background task with task id: task-a\nTask Description: npm run dev",
+		}))
+	}
+	writeTranscript(t, transcript, lines...)
+	return int64(len(lines[0]) + len(lines[1]))
+}
+
+func TestGetConversationClearsOrPreservesPendingEventsByActivity(t *testing.T) {
+	for _, testCase := range []struct {
+		name          string
+		runState      string
+		blockingTask  bool
+		wantPreserved bool
+	}{
+		{name: "idle without blocking clears", runState: "RUN_STATE_IDLE"},
+		{name: "idle with blocking task preserves", runState: "RUN_STATE_IDLE", blockingTask: true, wantPreserved: true},
+		{name: "running preserves", runState: "RUN_STATE_RUNNING", wantPreserved: true},
+		{name: "cancelling preserves", runState: "RUN_STATE_CANCELLING", wantPreserved: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			appData := t.TempDir()
+			conversationID := "conv-pending"
+			wantTurnStart := writePendingBaselineTranscript(t, appData, conversationID, testCase.blockingTask)
+			service := &fakeService{conversations: []UpstreamConversation{
+				{ID: conversationID, Title: "Pending", RunState: testCase.runState},
+			}}
+			_, client, cancel, done := startTestServer(t, ServerOptions{
+				AppDataDir: appData, ConversationService: service,
+			})
+			defer func() {
+				cancel()
+				<-done
+			}()
+
+			_, baseline, err := client.GetConversation(context.Background(), conversationID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !testCase.wantPreserved {
+				if len(baseline.PendingEvents) != 0 || baseline.CurrentTurnStart != 0 {
+					t.Fatalf("idle baseline kept stale progress: %+v", baseline)
+				}
+				return
+			}
+			if baseline.CurrentTurnStart != wantTurnStart {
+				t.Fatalf("current turn start = %d, want %d", baseline.CurrentTurnStart, wantTurnStart)
+			}
+			if len(baseline.PendingEvents) != 2 {
+				t.Fatalf("pending events = %+v", baseline.PendingEvents)
+			}
+			if testCase.blockingTask && (len(baseline.ActiveTasks) != 1 || baseline.ActiveTasks[0].Daemon) {
+				t.Fatalf("active tasks = %+v", baseline.ActiveTasks)
+			}
+		})
+	}
+}
+
 func TestSidecarInvalidatesCacheOnSameSizeInPlaceOverwrite(t *testing.T) {
 	appData := t.TempDir()
 	conversationID := "conv-overwrite"

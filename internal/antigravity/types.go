@@ -5,6 +5,7 @@ package antigravity
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -53,13 +54,37 @@ type BackgroundTask struct {
 }
 
 // Baseline is the visible log frontier at the time a caller binds or creates a
-// conversation.
+// conversation. CurrentTurnStart and PendingEvents are optional additions: an
+// older sidecar omits them, and an older client ignores them.
 type Baseline struct {
-	FileID      string           `json:"file_id"`
-	Offset      int64            `json:"offset"`
-	HasHistory  bool             `json:"has_history"`
-	LatestReply string           `json:"latest_reply,omitempty"`
-	ActiveTasks []BackgroundTask `json:"active_tasks,omitempty"`
+	FileID           string           `json:"file_id"`
+	Offset           int64            `json:"offset"`
+	HasHistory       bool             `json:"has_history"`
+	LatestReply      string           `json:"latest_reply,omitempty"`
+	ActiveTasks      []BackgroundTask `json:"active_tasks,omitempty"`
+	CurrentTurnStart int64            `json:"current_turn_start,omitempty"`
+	PendingEvents    []Event          `json:"pending_events,omitempty"`
+}
+
+// HasBlockingTasks reports whether any observed task still requires a passive
+// wakeup before its turn can settle.
+func HasBlockingTasks(tasks []BackgroundTask) bool {
+	for _, task := range tasks {
+		if !task.Daemon {
+			return true
+		}
+	}
+	return false
+}
+
+// IsConversationActive reports whether the desktop is still working on a turn,
+// either by run state or by an unfinished blocking background task.
+func IsConversationActive(runState string, tasks []BackgroundTask) bool {
+	switch strings.TrimSpace(runState) {
+	case "RUN_STATE_RUNNING", "RUN_STATE_CANCELLING":
+		return true
+	}
+	return HasBlockingTasks(tasks)
 }
 
 // Event is one user-visible transcript fact. Tool arguments, command output,

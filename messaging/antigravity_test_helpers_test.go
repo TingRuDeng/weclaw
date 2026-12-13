@@ -115,6 +115,7 @@ type antigravityFakeStream struct {
 	mu          sync.Mutex
 	options     platform.StreamOptions
 	updates     []string
+	opens       int
 	completed   string
 	failed      string
 	detached    string
@@ -163,6 +164,18 @@ func (s *antigravityFakeStream) snapshot() (updates []string, completed, failed,
 	return append([]string(nil), s.updates...), s.completed, s.failed, s.detached, s.superseded
 }
 
+func (s *antigravityFakeStream) openCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.opens
+}
+
+func (s *antigravityFakeStream) initialContent() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.options.InitialContent
+}
+
 type antigravityFakeChoice struct {
 	prompt  string
 	choices []platform.Choice
@@ -207,6 +220,7 @@ func (r *antigravityFakeReplier) Typing(context.Context, bool) error      { retu
 func (r *antigravityFakeReplier) OpenStream(_ context.Context, opts platform.StreamOptions) (platform.Stream, error) {
 	r.stream.mu.Lock()
 	r.stream.options = opts
+	r.stream.opens++
 	r.stream.mu.Unlock()
 	r.openOnce.Do(func() { close(r.opened) })
 	return r.stream, nil

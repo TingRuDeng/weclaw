@@ -824,6 +824,358 @@ func TestAntigravityObserverToolOnlyTurnStaysActiveWithoutBlankCard(t *testing.T
 	})
 }
 
+func TestAntigravityObserverReplaysPendingTurnOnBinding(t *testing.T) {
+	route := "feishu:bot:tenant:dm:chat:user"
+	msg := antigravityTestMessage(route)
+	reply := newAntigravityFakeReplier(platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: msg.AccountID, ChatID: msg.ChatID})
+	client := &antigravityFakeClient{}
+	task := []antigravity.BackgroundTask{{ID: "task-a", Kind: antigravity.BackgroundTaskKindTask}}
+	calls := 0
+	client.observeFn = func(conversationID, fileID string, offset int64) (antigravity.ObserveResult, error) {
+		calls++
+		switch calls {
+		case 1:
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+				Events:       []antigravity.Event{{Kind: antigravity.EventProgress, Text: "后台任务仍在执行", Offset: 20}},
+				NextFileID:   "f1", NextOffset: 20, ActiveTasks: task,
+			}, nil
+		case 2:
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+				Events: []antigravity.Event{
+					{Kind: antigravity.EventProgress, Text: "任务完成", Offset: 30},
+					{Kind: antigravity.EventReply, Text: "最终答复", Offset: 31},
+				},
+				NextFileID: "f1", NextOffset: 40, ActiveTasks: nil,
+			}, nil
+		default:
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+				NextFileID:   "f1", NextOffset: 40, ActiveTasks: nil,
+			}, nil
+		}
+	}
+	h := newAntigravityTestHandler(client)
+	defer h.StopAntigravityObservers()
+	h.installAntigravityBinding(msg, route, reply, antigravity.Conversation{ID: "conv-a", Title: "Alpha", RunState: "RUN_STATE_IDLE"}, antigravity.Baseline{
+		FileID: "f1", Offset: 10, HasHistory: true, LatestReply: "历史答复", CurrentTurnStart: 5,
+		ActiveTasks: task,
+		PendingEvents: []antigravity.Event{
+			{Kind: antigravity.EventFocus, Focus: "梳理结构", Text: "梳理结构", Offset: 5},
+			{Kind: antigravity.EventProgress, Text: "绑定前进度", Offset: 6},
+		},
+	})
+	select {
+	case <-reply.opened:
+	case <-time.After(3 * time.Second):
+		t.Fatal("observer did not open the initial progress card")
+	}
+	initial := reply.stream.initialContent()
+	if !strings.Contains(initial, "聚焦：梳理结构") || !strings.Contains(initial, "绑定前进度") {
+		t.Fatalf("initial card content = %q, want replayed pending progress", initial)
+	}
+	if strings.Contains(initial, "历史答复") {
+		t.Fatalf("initial card must not resend history: %q", initial)
+	}
+	waitForAntigravity(t, func() bool { return len(reply.snapshotResults()) == 1 })
+	results := reply.snapshotResults()
+	if results[0].text != "最终答复" {
+		t.Fatalf("results = %+v", results)
+	}
+	updates, completed, failed, _, _ := reply.stream.snapshot()
+	if completed != "本轮已完成" || failed != "" {
+		t.Fatalf("completed=%q failed=%q updates=%q", completed, failed, updates)
+	}
+	if !strings.Contains(strings.Join(updates, "\n"), "任务完成") {
+		t.Fatalf("progress card missing the post-binding update: %q", updates)
+	}
+}
+
+func TestAntigravityObserverOpensWaitingCardForLegacyIdleBlockingBaseline(t *testing.T) {
+	route := "feishu:bot:tenant:dm:chat:user"
+	msg := antigravityTestMessage(route)
+	reply := newAntigravityFakeReplier(platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: msg.AccountID, ChatID: msg.ChatID})
+	client := &antigravityFakeClient{}
+	task := []antigravity.BackgroundTask{{ID: "task-a", Kind: antigravity.BackgroundTaskKindTask}}
+	calls := 0
+	client.observeFn = func(conversationID, fileID string, offset int64) (antigravity.ObserveResult, error) {
+		calls++
+		if calls == 1 {
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+				Events:       []antigravity.Event{{Kind: antigravity.EventReply, Text: "任务完成后的答复", Offset: 20}},
+				NextFileID:   "f1", NextOffset: 30, ActiveTasks: nil,
+			}, nil
+		}
+		return antigravity.ObserveResult{
+			Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+			NextFileID:   "f1", NextOffset: 30, ActiveTasks: nil,
+		}, nil
+	}
+	h := newAntigravityTestHandler(client)
+	defer h.StopAntigravityObservers()
+	h.installAntigravityBinding(msg, route, reply, antigravity.Conversation{ID: "conv-a", Title: "Alpha", RunState: "RUN_STATE_IDLE"}, antigravity.Baseline{
+		FileID: "f1", Offset: 10, HasHistory: true, LatestReply: "历史答复", ActiveTasks: task,
+	})
+	select {
+	case <-reply.opened:
+	case <-time.After(3 * time.Second):
+		t.Fatal("legacy idle baseline with a blocking task must open a waiting card")
+	}
+	if initial := reply.stream.initialContent(); initial != "桌面端正在等待后台任务完成，等待后续进度…" {
+		t.Fatalf("initial card content = %q", initial)
+	}
+	waitForAntigravity(t, func() bool { return len(reply.snapshotResults()) == 1 })
+	results := reply.snapshotResults()
+	for _, result := range results {
+		if result.text == "历史答复" {
+			t.Fatalf("history reply must not be resent: %+v", results)
+		}
+	}
+	if results[0].text != "任务完成后的答复" {
+		t.Fatalf("results = %+v", results)
+	}
+	if _, _, failed, _, _ := reply.stream.snapshot(); failed != "" {
+		t.Fatalf("progress card failed = %q", failed)
+	}
+}
+
+func TestAntigravityObserverReusesInitialRunningCardOnFirstTurnInput(t *testing.T) {
+	route := "feishu:bot:tenant:dm:chat:user"
+	msg := antigravityTestMessage(route)
+	reply := newAntigravityFakeReplier(platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: msg.AccountID, ChatID: msg.ChatID})
+	client := &antigravityFakeClient{}
+	calls := 0
+	client.observeFn = func(conversationID, fileID string, offset int64) (antigravity.ObserveResult, error) {
+		calls++
+		switch calls {
+		case 1:
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_RUNNING"},
+				Events: []antigravity.Event{
+					{Kind: antigravity.EventTurnInput, Text: "q", Offset: 0},
+					{Kind: antigravity.EventProgress, Text: "首条进度", Offset: 1},
+				},
+				NextFileID: "f1", NextOffset: 10,
+			}, nil
+		case 2:
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+				Events:       []antigravity.Event{{Kind: antigravity.EventReply, Text: "运行答复", Offset: 10}},
+				NextFileID:   "f1", NextOffset: 20,
+			}, nil
+		default:
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+				NextFileID:   "f1", NextOffset: 20,
+			}, nil
+		}
+	}
+	h := newAntigravityTestHandler(client)
+	defer h.StopAntigravityObservers()
+	h.installAntigravityBinding(msg, route, reply, antigravity.Conversation{ID: "conv-a", Title: "Alpha", RunState: "RUN_STATE_RUNNING"}, antigravity.Baseline{
+		FileID: "f1", Offset: 0,
+	})
+	select {
+	case <-reply.opened:
+	case <-time.After(3 * time.Second):
+		t.Fatal("running baseline must open an initial progress card")
+	}
+	if initial := reply.stream.initialContent(); initial != "桌面端正在运行，等待后续进度…" {
+		t.Fatalf("initial card content = %q", initial)
+	}
+	waitForAntigravity(t, func() bool { return len(reply.snapshotResults()) == 1 })
+	if results := reply.snapshotResults(); results[0].text != "运行答复" {
+		t.Fatalf("results = %+v", results)
+	}
+	updates, _, failed, _, _ := reply.stream.snapshot()
+	if failed != "" {
+		t.Fatalf("first turn input must not fail the reused card: %q", failed)
+	}
+	if !strings.Contains(strings.Join(updates, "\n"), "首条进度") {
+		t.Fatalf("progress card missing first progress: %q", updates)
+	}
+	if opens := reply.stream.openCount(); opens != 1 {
+		t.Fatalf("progress card opened %d times, want the initial card reused", opens)
+	}
+}
+
+func TestAntigravityObserverDoesNotPreopenCardForNewEmptyConversation(t *testing.T) {
+	route := "feishu:bot:tenant:dm:chat:user"
+	msg := antigravityTestMessage(route)
+	reply := newAntigravityFakeReplier(platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: msg.AccountID, ChatID: msg.ChatID})
+	client := &antigravityFakeClient{}
+	observeStarted := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+	calls := 0
+	client.observeFn = func(conversationID, fileID string, offset int64) (antigravity.ObserveResult, error) {
+		startOnce.Do(func() { close(observeStarted) })
+		<-release
+		calls++
+		switch calls {
+		case 1:
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_RUNNING"},
+				Events: []antigravity.Event{
+					{Kind: antigravity.EventTurnInput, Text: "首句", Offset: 0},
+					{Kind: antigravity.EventProgress, Text: "首轮进度", Offset: 1},
+				},
+				NextFileID: "f1", NextOffset: 10,
+			}, nil
+		case 2:
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+				Events:       []antigravity.Event{{Kind: antigravity.EventReply, Text: "首轮答复", Offset: 10}},
+				NextFileID:   "f1", NextOffset: 20,
+			}, nil
+		default:
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+				NextFileID:   "f1", NextOffset: 20,
+			}, nil
+		}
+	}
+	h := newAntigravityTestHandler(client)
+	defer h.StopAntigravityObservers()
+	h.installAntigravityBinding(msg, route, reply, antigravity.Conversation{ID: "created-1", Title: "New", RunState: "RUN_STATE_RUNNING"}, antigravity.Baseline{})
+	select {
+	case <-observeStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("observer did not start observing")
+	}
+	openedEarly := false
+	select {
+	case <-reply.opened:
+		openedEarly = true
+	default:
+	}
+	close(release)
+	if openedEarly {
+		t.Fatal("new empty conversation must not pre-open a placeholder card")
+	}
+	waitForAntigravity(t, func() bool { return len(reply.snapshotResults()) == 1 })
+	if results := reply.snapshotResults(); results[0].text != "首轮答复" {
+		t.Fatalf("results = %+v", results)
+	}
+	initial := reply.stream.initialContent()
+	if !strings.Contains(initial, "首轮进度") || strings.Contains(initial, "等待后续进度") {
+		t.Fatalf("initial card content = %q, want first real progress only", initial)
+	}
+	if opens := reply.stream.openCount(); opens != 1 {
+		t.Fatalf("progress card opened %d times, want exactly once", opens)
+	}
+	if _, _, failed, _, _ := reply.stream.snapshot(); failed != "" {
+		t.Fatalf("progress card failed = %q", failed)
+	}
+}
+
+func TestAntigravityObserverCancellingPlaceholderOnlyWithoutReplay(t *testing.T) {
+	route := "feishu:bot:tenant:dm:chat:user"
+	msg := antigravityTestMessage(route)
+
+	t.Run("cancelling without replay reuses the placeholder", func(t *testing.T) {
+		reply := newAntigravityFakeReplier(platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: msg.AccountID, ChatID: msg.ChatID})
+		client := &antigravityFakeClient{}
+		calls := 0
+		client.observeFn = func(conversationID, fileID string, offset int64) (antigravity.ObserveResult, error) {
+			calls++
+			switch calls {
+			case 1:
+				return antigravity.ObserveResult{
+					Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_RUNNING"},
+					Events: []antigravity.Event{
+						{Kind: antigravity.EventTurnInput, Text: "新轮问题", Offset: 20},
+						{Kind: antigravity.EventProgress, Text: "新轮进度", Offset: 21},
+					},
+					NextFileID: "f1", NextOffset: 30,
+				}, nil
+			case 2:
+				return antigravity.ObserveResult{
+					Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+					Events:       []antigravity.Event{{Kind: antigravity.EventReply, Text: "取消后新答复", Offset: 30}},
+					NextFileID:   "f1", NextOffset: 40,
+				}, nil
+			default:
+				return antigravity.ObserveResult{
+					Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+					NextFileID:   "f1", NextOffset: 30,
+				}, nil
+			}
+		}
+		h := newAntigravityTestHandler(client)
+		defer h.StopAntigravityObservers()
+		h.installAntigravityBinding(msg, route, reply, antigravity.Conversation{ID: "conv-a", Title: "Alpha", RunState: "RUN_STATE_CANCELLING"}, antigravity.Baseline{
+			FileID: "f1", Offset: 10, HasHistory: true, LatestReply: "历史答复",
+		})
+		select {
+		case <-reply.opened:
+		case <-time.After(3 * time.Second):
+			t.Fatal("cancelling baseline must open a placeholder card")
+		}
+		if initial := reply.stream.initialContent(); initial != "桌面端正在取消本轮…" {
+			t.Fatalf("initial card content = %q", initial)
+		}
+		waitForAntigravity(t, func() bool { return len(reply.snapshotResults()) == 1 })
+		if result := reply.snapshotResults()[0]; result.text != "取消后新答复" {
+			t.Fatalf("results = %+v", result)
+		}
+		updates, _, failed, _, _ := reply.stream.snapshot()
+		if failed != "" {
+			t.Fatalf("new turn input must not fail the cancelling placeholder: %q", failed)
+		}
+		if !strings.Contains(strings.Join(updates, "\n"), "新轮进度") {
+			t.Fatalf("progress card missing new turn progress: %q", updates)
+		}
+		if opens := reply.stream.openCount(); opens != 1 {
+			t.Fatalf("progress card opened %d times, want the cancelling placeholder reused", opens)
+		}
+	})
+
+	t.Run("cancelling with replay keeps the unconfirmed notice", func(t *testing.T) {
+		reply := newAntigravityFakeReplier(platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: msg.AccountID, ChatID: msg.ChatID})
+		client := &antigravityFakeClient{}
+		calls := 0
+		client.observeFn = func(conversationID, fileID string, offset int64) (antigravity.ObserveResult, error) {
+			calls++
+			switch calls {
+			case 1:
+				return antigravity.ObserveResult{
+					Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_RUNNING"},
+					Events:       []antigravity.Event{{Kind: antigravity.EventTurnInput, Text: "下一轮问题", Offset: 20}},
+					NextFileID:   "f1", NextOffset: 30,
+				}, nil
+			case 2:
+				return antigravity.ObserveResult{
+					Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+					Events:       []antigravity.Event{{Kind: antigravity.EventReply, Text: "下一轮答复", Offset: 30}},
+					NextFileID:   "f1", NextOffset: 40,
+				}, nil
+			default:
+				return antigravity.ObserveResult{
+					Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+					NextFileID:   "f1", NextOffset: 40,
+				}, nil
+			}
+		}
+		h := newAntigravityTestHandler(client)
+		defer h.StopAntigravityObservers()
+		h.installAntigravityBinding(msg, route, reply, antigravity.Conversation{ID: "conv-a", Title: "Alpha", RunState: "RUN_STATE_CANCELLING"}, antigravity.Baseline{
+			FileID: "f1", Offset: 10, HasHistory: true, LatestReply: "历史答复", CurrentTurnStart: 5,
+			PendingEvents: []antigravity.Event{{Kind: antigravity.EventProgress, Text: "取消前进度", Offset: 5}},
+		})
+		waitForAntigravity(t, func() bool {
+			_, _, failed, _, _ := reply.stream.snapshot()
+			return strings.Contains(failed, "上一轮结果未确认")
+		})
+		waitForAntigravity(t, func() bool { return len(reply.snapshotResults()) == 1 })
+		if result := reply.snapshotResults()[0]; result.text != "下一轮答复" {
+			t.Fatalf("results = %+v", result)
+		}
+	})
+}
+
 func TestAntigravityObserverMidBindingBaselineDoesNotResendHistory(t *testing.T) {
 	route := "feishu:bot:tenant:dm:chat:user"
 	msg := antigravityTestMessage(route)

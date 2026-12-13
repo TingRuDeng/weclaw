@@ -2,6 +2,7 @@ package messaging
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -9,6 +10,18 @@ import (
 	"github.com/fastclaw-ai/weclaw/internal/antigravity"
 	"github.com/fastclaw-ai/weclaw/platform"
 )
+
+type switchConfirmReplier struct {
+	*antigravityFakeReplier
+	onSendText func(text string)
+}
+
+func (r *switchConfirmReplier) SendText(ctx context.Context, text string) error {
+	if r.onSendText != nil {
+		r.onSendText(text)
+	}
+	return r.antigravityFakeReplier.SendText(ctx, text)
+}
 
 type blockingOpenReplier struct {
 	*antigravityFakeReplier
@@ -128,6 +141,120 @@ func TestAntigravitySwitchWaitsForInFlightOpenStream(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if results := oldBase.snapshotResults(); len(results) != 0 {
 		t.Fatalf("old observer delivered after switch: %+v", results)
+	}
+}
+
+func TestAntigravitySwitchStopsOldObserverBeforeConfirming(t *testing.T) {
+	route := "feishu:bot:tenant:dm:chat:user"
+	msg := antigravityTestMessage(route)
+	oldBase := newAntigravityFakeReplier(platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: msg.AccountID, ChatID: msg.ChatID})
+	newBase := newAntigravityFakeReplier(platform.DeliveryRoute{Platform: platform.PlatformFeishu, AccountID: msg.AccountID, ChatID: msg.ChatID})
+	confirming := &switchConfirmReplier{antigravityFakeReplier: newBase}
+	client := &antigravityFakeClient{
+		conversations: []antigravity.Conversation{
+			{ID: "conv-a", Title: "Alpha", ProjectName: "Project", RunState: "RUN_STATE_RUNNING"},
+			{ID: "conv-b", Title: "Beta", ProjectName: "Project", RunState: "RUN_STATE_IDLE"},
+		},
+		baselines: map[string]antigravity.Baseline{"conv-a": {}, "conv-b": {}},
+	}
+	bCalls := 0
+	client.observeFn = func(conversationID, fileID string, offset int64) (antigravity.ObserveResult, error) {
+		if conversationID == "conv-a" {
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_RUNNING"},
+				Events:       []antigravity.Event{{Kind: antigravity.EventProgress, Text: "旧会话进度", Offset: offset + 1}},
+				NextFileID:   "f1", NextOffset: offset + 1,
+			}, nil
+		}
+		bCalls++
+		switch bCalls {
+		case 1:
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_RUNNING"},
+				Events:       []antigravity.Event{{Kind: antigravity.EventProgress, Text: "新会话进度", Offset: offset + 1}},
+				NextFileID:   "f2", NextOffset: offset + 1,
+			}, nil
+		case 2:
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+				Events:       []antigravity.Event{{Kind: antigravity.EventReply, Text: "新会话答复", Offset: offset + 1}},
+				NextFileID:   "f2", NextOffset: offset + 1,
+			}, nil
+		default:
+			return antigravity.ObserveResult{
+				Conversation: antigravity.Conversation{ID: conversationID, RunState: "RUN_STATE_IDLE"},
+				NextFileID:   "f2", NextOffset: offset,
+			}, nil
+		}
+	}
+	h := newAntigravityTestHandler(client)
+	defer h.StopAntigravityObservers()
+	oldObserver := h.installAntigravityBinding(msg, route, oldBase, client.conversations[0], antigravity.Baseline{})
+	select {
+	case <-oldBase.opened:
+	case <-time.After(3 * time.Second):
+		t.Fatal("old observer did not open its progress card")
+	}
+
+	var (
+		oldClosedDuringSend      bool
+		oldDeliveryRejected      bool
+		bindingUpdatedDuringSend bool
+		newCardOpenedDuringSend  bool
+	)
+	confirming.onSendText = func(text string) {
+		if !strings.Contains(text, "已切换并绑定") {
+			return
+		}
+		deadline := time.Now().Add(1500 * time.Millisecond)
+		for !oldObserver.closed() && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		oldClosedDuringSend = oldObserver.closed()
+		_, oldDeliveryOK := h.antigravityDelivery(oldObserver)
+		oldDeliveryRejected = !oldDeliveryOK
+		binding, bound := h.antigravityBindingSnapshot(msg.AccountID, route)
+		bindingUpdatedDuringSend = bound && binding.conversationID == "conv-b"
+		newCardOpenedDuringSend = newBase.stream.openCount() > 0
+	}
+	h.handleAntigravityCommand(context.Background(), msg, route, confirming, "/ag switch conv-b")
+
+	if !oldClosedDuringSend {
+		t.Fatal("old observer must be closed before the switch confirmation is sent")
+	}
+	if !oldDeliveryRejected {
+		t.Fatal("old observer must fail the generation check during the switch confirmation")
+	}
+	if !bindingUpdatedDuringSend {
+		t.Fatal("binding must already point at the new conversation while confirming")
+	}
+	if newCardOpenedDuringSend {
+		t.Fatal("new observer must not open its card before the confirmation text is sent")
+	}
+	oldObserver.updateStream("迟到的旧进度")
+	oldObserver.deliverTurn("迟到的旧答复", 99)
+	time.Sleep(50 * time.Millisecond)
+	if results := oldBase.snapshotResults(); len(results) != 0 {
+		t.Fatalf("old observer delivered after switch: %+v", results)
+	}
+	if texts := oldBase.snapshotTexts(); len(texts) != 0 {
+		t.Fatalf("old observer sent text after switch: %+v", texts)
+	}
+
+	waitForAntigravity(t, func() bool { return len(newBase.snapshotResults()) == 1 })
+	if result := newBase.snapshotResults()[0]; result.text != "新会话答复" {
+		t.Fatalf("new conversation result = %+v", result)
+	}
+	texts := newBase.snapshotTexts()
+	if len(texts) == 0 || !strings.Contains(texts[0], "已切换并绑定 Antigravity 会话：Beta") {
+		t.Fatalf("confirmation texts = %q", texts)
+	}
+	if initial := newBase.stream.initialContent(); !strings.Contains(initial, "新会话进度") {
+		t.Fatalf("new progress card initial content = %q", initial)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if opens := newBase.stream.openCount(); opens != 1 {
+		t.Fatalf("new progress card opened %d times, want exactly once after confirmation", opens)
 	}
 }
 

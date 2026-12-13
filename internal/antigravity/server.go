@@ -297,13 +297,20 @@ func (s *Server) handleGetConversation(writer http.ResponseWriter, request *http
 		s.writeError(writer, http.StatusBadGateway, fmt.Errorf("upstream returned empty conversation id"))
 		return
 	}
+	conversation := s.conversationView(upstream)
 	baseline, err := s.baselineFor(conversationID)
 	if err != nil {
 		s.writeError(writer, http.StatusInternalServerError, err)
 		return
 	}
+	// A historical turn that was interrupted and is now completely idle must
+	// not replay stale progress when a caller binds the conversation.
+	if !IsConversationActive(conversation.RunState, baseline.ActiveTasks) {
+		baseline.PendingEvents = nil
+		baseline.CurrentTurnStart = 0
+	}
 	writeJSON(writer, http.StatusOK, conversationResponse{
-		protocolEnvelope: s.envelope(), Conversation: s.conversationView(upstream), Baseline: baseline,
+		protocolEnvelope: s.envelope(), Conversation: conversation, Baseline: baseline,
 	})
 }
 

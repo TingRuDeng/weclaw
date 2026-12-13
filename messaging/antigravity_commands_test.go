@@ -383,6 +383,78 @@ func TestIsFeishuPrivateMessageRejectsMismatchedDMRouteChatOrUser(t *testing.T) 
 	}
 }
 
+func TestAntigravityBindActiveStatesDoNotResendHistory(t *testing.T) {
+	route := "feishu:bot:tenant:dm:chat:user"
+	msg := antigravityTestMessage(route)
+	blockingTask := []antigravity.BackgroundTask{{ID: "task-a", Kind: antigravity.BackgroundTaskKindTask}}
+
+	t.Run("idle blocking task waits without history", func(t *testing.T) {
+		client := &antigravityFakeClient{
+			conversations: []antigravity.Conversation{{ID: "conv-a", Title: "Alpha", RunState: "RUN_STATE_IDLE"}},
+			baselines: map[string]antigravity.Baseline{"conv-a": {
+				FileID: "f1", Offset: 10, HasHistory: true, LatestReply: "历史答复", ActiveTasks: blockingTask,
+			}},
+		}
+		h := newAntigravityTestHandler(client)
+		defer h.StopAntigravityObservers()
+		reply := runAntigravityCommand(t, h, client, msg, route, "/ag switch conv-a")
+		texts := reply.snapshotTexts()
+		joined := strings.Join(texts, "\n")
+		if !strings.Contains(joined, "桌面端正在等待后台任务完成，已开始实时同步本轮进展。") {
+			t.Fatalf("bind texts = %q", texts)
+		}
+		if strings.Contains(joined, "历史答复") {
+			t.Fatalf("active binding must not resend history: %q", texts)
+		}
+		status := runAntigravityCommand(t, h, client, msg, route, "/ag status")
+		statusTexts := status.snapshotTexts()
+		if len(statusTexts) == 0 || !strings.Contains(statusTexts[len(statusTexts)-1], "等待后台任务") {
+			t.Fatalf("status texts = %q", statusTexts)
+		}
+	})
+
+	t.Run("cancelling does not resend history", func(t *testing.T) {
+		client := &antigravityFakeClient{
+			conversations: []antigravity.Conversation{{ID: "conv-a", Title: "Alpha", RunState: "RUN_STATE_CANCELLING"}},
+			baselines: map[string]antigravity.Baseline{"conv-a": {
+				FileID: "f1", Offset: 10, HasHistory: true, LatestReply: "历史答复",
+			}},
+		}
+		h := newAntigravityTestHandler(client)
+		defer h.StopAntigravityObservers()
+		reply := runAntigravityCommand(t, h, client, msg, route, "/ag switch conv-a")
+		texts := reply.snapshotTexts()
+		joined := strings.Join(texts, "\n")
+		if !strings.Contains(joined, "桌面端正在取消本轮，已开始实时同步进展。") {
+			t.Fatalf("bind texts = %q", texts)
+		}
+		if strings.Contains(joined, "历史答复") {
+			t.Fatalf("cancelling binding must not resend history: %q", texts)
+		}
+	})
+
+	t.Run("idle daemon-only task still shows latest reply", func(t *testing.T) {
+		client := &antigravityFakeClient{
+			conversations: []antigravity.Conversation{{ID: "conv-a", Title: "Alpha", RunState: "RUN_STATE_IDLE"}},
+			baselines: map[string]antigravity.Baseline{"conv-a": {
+				FileID: "f1", Offset: 10, HasHistory: true, LatestReply: "最近答复内容",
+				ActiveTasks: []antigravity.BackgroundTask{{ID: "daemon-1", Kind: antigravity.BackgroundTaskKindTask, Daemon: true}},
+			}},
+		}
+		h := newAntigravityTestHandler(client)
+		defer h.StopAntigravityObservers()
+		reply := runAntigravityCommand(t, h, client, msg, route, "/ag switch conv-a")
+		texts := reply.snapshotTexts()
+		joined := strings.Join(texts, "\n")
+		if !strings.Contains(joined, "最近答复：\n最近答复内容") {
+			t.Fatalf("bind texts = %q", texts)
+		}
+		if strings.Contains(joined, "等待后台任务") {
+			t.Fatalf("daemon-only task must stay idle: %q", texts)
+		}
+	})
+}
+
 func TestAntigravityPlainTextWithUnknownAtPrefixRoutesToAntigravity(t *testing.T) {
 	route := "feishu:bot:tenant:dm:chat:user"
 	msg := antigravityTestMessage(route)

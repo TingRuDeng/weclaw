@@ -18,6 +18,10 @@ import (
 // an in-place rewrite that keeps the same inode, size, and modtime.
 const transcriptCacheSampleBytes = 64
 
+// maxBaselinePendingEvents bounds replayed progress; the delivery layer already
+// renders at most 12 lines, so a 24-event window covers it with margin.
+const maxBaselinePendingEvents = 24
+
 // ReadTranscript reads complete JSON lines from offset and reports whether the
 // cursor is still continuous with the current file identity.
 func ReadTranscript(path, requestedFileID string, requestedOffset int64) (ObserveResult, error) {
@@ -132,6 +136,12 @@ func readBaselineWithState(path string) (Baseline, *transcriptTaskState, error) 
 	}
 	chunk := make([]byte, bufSize)
 	var offset int64
+	var (
+		pendingEvents       []Event
+		currentTurnStart    int64
+		hasCurrentTurnStart bool
+		currentTurnSettled  bool
+	)
 	for offset < info.Size() {
 		readSize := info.Size() - offset
 		if readSize > int64(len(chunk)) {
@@ -165,8 +175,34 @@ func readBaselineWithState(path string) (Baseline, *transcriptTaskState, error) 
 			if events, ok := stepTranscriptLine(data[:lineEnd], offset, state); ok {
 				baseline.HasHistory = true
 				for _, event := range events {
-					if event.Kind == EventReply {
+					switch event.Kind {
+					case EventTurnInput:
+						currentTurnStart = event.Offset
+						hasCurrentTurnStart = true
+						pendingEvents = nil
+						currentTurnSettled = false
+					case EventReply:
+						// A reply always settles the current turn, so a
+						// completed turn is never replayed as fresh progress.
 						baseline.LatestReply = event.Text
+						pendingEvents = nil
+						currentTurnSettled = true
+					default:
+						if currentTurnSettled || !hasCurrentTurnStart {
+							currentTurnStart = event.Offset
+							hasCurrentTurnStart = true
+							currentTurnSettled = false
+						}
+						if event.Kind == EventTool {
+							// Tool events render no text. Turn activity is
+							// covered by RunState and ActiveTasks, so keeping a
+							// tool marker would only crowd out visible progress.
+							continue
+						}
+						pendingEvents = append(pendingEvents, event)
+						if len(pendingEvents) > maxBaselinePendingEvents {
+							pendingEvents = pendingEvents[len(pendingEvents)-maxBaselinePendingEvents:]
+						}
 					}
 				}
 			}
@@ -183,6 +219,10 @@ func readBaselineWithState(path string) (Baseline, *transcriptTaskState, error) 
 		return Baseline{}, nil, stampErr
 	}
 	baseline.ActiveTasks = state.snapshot()
+	if !currentTurnSettled && len(pendingEvents) > 0 {
+		baseline.CurrentTurnStart = currentTurnStart
+		baseline.PendingEvents = pendingEvents
+	}
 	return baseline, state, nil
 }
 

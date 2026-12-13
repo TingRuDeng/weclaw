@@ -392,15 +392,22 @@ func (h *Handler) bindAntigravityConversation(ctx context.Context, msg platform.
 		sendPlatformText(ctx, reply, msg.UserID, "切换失败，保留原绑定：未返回有效会话 ID")
 		return
 	}
-	h.installAntigravityBinding(msg, routeUserID, reply, conversation, baseline)
 	text := fmt.Sprintf("已切换并绑定 Antigravity 会话：%s", antigravityDisplayTitle(conversation))
 	switch {
-	case conversation.RunState == "RUN_STATE_RUNNING":
+	case strings.TrimSpace(conversation.RunState) == "RUN_STATE_CANCELLING":
+		text += "\n\n桌面端正在取消本轮，已开始实时同步进展。"
+	case strings.TrimSpace(conversation.RunState) == "RUN_STATE_RUNNING":
 		text += "\n\n桌面端正在运行，已开始实时同步本轮进展。"
+	case hasBlockingAntigravityTasks(baseline.ActiveTasks):
+		text += "\n\n桌面端正在等待后台任务完成，已开始实时同步本轮进展。"
 	case baseline.HasHistory && strings.TrimSpace(baseline.LatestReply) != "":
 		text += "\n\n最近答复：\n" + baseline.LatestReply
 	}
+	// 先让旧 binding 失效并停稳旧观察器，再发送确认文案，最后才启动新观察器：
+	// 发送期间既不会串入旧会话进度，也不会提前打开新进度卡。
+	observer := h.registerAntigravityBinding(msg, routeUserID, reply, conversation)
 	sendPlatformText(ctx, reply, msg.UserID, text)
+	go observer.run(baseline, conversation.RunState)
 }
 
 func (h *Handler) handleAntigravityNew(ctx context.Context, msg platform.IncomingMessage, routeUserID string, reply platform.Replier, trimmed string) {
@@ -511,7 +518,7 @@ func (h *Handler) handleAntigravityStatus(ctx context.Context, msg platform.Inco
 		sendPlatformText(ctx, reply, msg.UserID, fmt.Sprintf("Antigravity\n\nSidecar：%s\n当前窗口：未绑定", sidecar))
 		return
 	}
-	conversation, _, err := client.GetConversation(ctx, binding.conversationID)
+	conversation, baseline, err := client.GetConversation(ctx, binding.conversationID)
 	if err != nil {
 		sendPlatformText(ctx, reply, msg.UserID, fmt.Sprintf("Antigravity\n\nSidecar：%s\n项目：%s\n标题：%s\n会话 ID：%s\n官方状态：不可用（%v）\n飞书观察异常", sidecar, binding.projectName, binding.title, binding.conversationID, err))
 		return
@@ -523,6 +530,10 @@ func (h *Handler) handleAntigravityStatus(ctx context.Context, msg platform.Inco
 		desktop = "桌面运行中"
 	case "RUN_STATE_CANCELLING":
 		desktop = "桌面正在取消"
+	default:
+		if hasBlockingAntigravityTasks(baseline.ActiveTasks) {
+			desktop = "等待后台任务"
+		}
 	}
 	observerState := "未观察"
 	if binding.observer != nil && !binding.observer.closed() {
