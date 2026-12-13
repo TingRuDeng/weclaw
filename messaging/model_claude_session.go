@@ -50,6 +50,9 @@ type modelSettingControllerRequest struct {
 
 // withCurrentSessionStatus 优先展示当前已绑定 Agent session/thread 的真实配置。
 func (h *Handler) withCurrentSessionStatus(req modelSettingControllerRequest) modelSettingController {
+	if isAgyACPAgent(req.name, req.agent) {
+		return h.withCurrentAgySessionStatus(req)
+	}
 	if isPiRPCAgent(req.name, req.agent) {
 		return h.withCurrentPiSessionStatus(req)
 	}

@@ -20,6 +20,7 @@ type broadcastAgentsRequest struct {
 	userID             string
 	routeUserID        string
 	routeIsGroup       bool
+	agyPrivate         bool
 	authorizedIdentity string
 	replyWriter        platform.Replier
 	names              []string
@@ -76,9 +77,31 @@ func (h *Handler) runBroadcastAgent(req broadcastAgentsRequest, reply platform.R
 	req.trace = req.trace.Branch(name)
 	req.ctx = observability.ContextWithTrace(req.ctx, req.trace)
 	h.recordTraceStage(req.trace, "agent.dispatched", "accepted", "agent="+name+" broadcast")
+	if h.agyNamePrivateBlocked(name, req.agyPrivate) {
+		results <- newBroadcastAgentResult(req, name, agyPrivateOnlyText, false)
+		return
+	}
 	ag, err := h.getAgent(req.ctx, name)
 	if err != nil {
 		results <- newBroadcastAgentResult(req, name, fmt.Sprintf("Error: %v", err), false)
+		return
+	}
+	if !req.agyPrivate && isAgyACPAgent(name, ag) {
+		results <- newBroadcastAgentResult(req, name, agyPrivateOnlyText, false)
+		return
+	}
+	if isAgyACPAgent(name, ag) {
+		releaseLease()
+		h.startAgyAgentTask(agyAgentTaskOptions{
+			ctx: req.ctx, platformName: req.platformName, accountID: req.accountID,
+			userID: req.userID, routeUserID: req.routeUserID, routeIsGroup: req.routeIsGroup,
+			agyPrivate: true, authorizedIdentity: req.authorizedIdentity, reply: reply,
+			agentName: name, message: req.message, input: cloneAgentMessageInput(req.input),
+			imageLease: req.imageLease, imageLeaseRetained: false, replyPrefix: "[" + name + "] ",
+			agent: ag, progressCfg: h.resolveProgressConfigForAccount(req.platformName, req.accountID, name),
+			trace: req.trace,
+		})
+		results <- newBroadcastAgentResult(req, name, "", true)
 		return
 	}
 	progressCfg := h.resolveProgressConfigForAccount(req.platformName, req.accountID, name)

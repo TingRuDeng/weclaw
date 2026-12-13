@@ -320,6 +320,18 @@ func isInlineCardCommand(choice string) bool {
 		case "help", "ls", "cd", "page", "status", "pwd", "switch", "new":
 			return true
 		}
+	case "/agy":
+		if len(fields) < 2 {
+			return false
+		}
+		switch fields[1] {
+		case "help", "ls", "cd", "page", "status", "pwd", "switch", "new":
+			return true
+		}
+		if len(fields) == 2 {
+			n, err := strconv.Atoi(fields[1])
+			return err == nil && n > 0
+		}
 	case "/ag":
 		if len(fields) == 1 {
 			return true
@@ -354,6 +366,13 @@ func isDeferredCardResultCommand(choice string) bool {
 	if fields[0] == "/pi" {
 		return fields[1] == "switch" || fields[1] == "new"
 	}
+	if fields[0] == "/agy" {
+		if fields[1] == "switch" || fields[1] == "new" || fields[1] == "cd" {
+			return true
+		}
+		n, err := strconv.Atoi(fields[1])
+		return err == nil && n > 0
+	}
 	if fields[0] != "/cx" && fields[0] != "/cc" {
 		return false
 	}
@@ -384,6 +403,15 @@ func deferredCardResultTitle(choice string) string {
 		}
 		return "Antigravity 会话切换结果"
 	}
+	if len(fields) >= 2 && fields[0] == "/agy" {
+		if fields[1] == "new" {
+			return "Agy 新建结果"
+		}
+		if fields[1] == "cd" {
+			return "Agy 工作空间"
+		}
+		return "Agy 会话切换结果"
+	}
 	if len(fields) >= 3 && fields[0] == "/cx" && fields[1] == "account" && fields[2] == "confirm" {
 		return "Codex 账号切换结果"
 	}
@@ -396,6 +424,9 @@ func deferredCardTimeoutText(choice string) string {
 	}
 	if fields := strings.Fields(strings.ToLower(strings.TrimSpace(choice))); len(fields) >= 2 && fields[0] == "/ag" {
 		return "Antigravity 操作等待超时，请发送 /ag status 检查当前绑定与观察状态后重试。"
+	}
+	if fields := strings.Fields(strings.ToLower(strings.TrimSpace(choice))); len(fields) >= 2 && fields[0] == "/agy" {
+		return "Agy 操作等待超时，请发送 /agy status 检查当前状态后重试。"
 	}
 	if deferredCardResultTitle(choice) == "Codex 账号切换结果" {
 		return "Codex 账号切换等待超时，请发送 /cx account status 检查当前状态，确认后再重试。"

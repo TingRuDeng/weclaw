@@ -105,6 +105,12 @@ func validateACPAvailableCommands(commands []acpAvailableCommand) (map[string]st
 }
 
 func (a *ACPAgent) markClaudeSessionLoaded(sessionID string, cwd string) {
+	a.markManagedACPSessionLoaded(sessionID, cwd)
+}
+
+// markManagedACPSessionLoaded 记录当前 runtime 已加载的 Claude/Agy session
+// 及其用于 resume 的协议 cwd。
+func (a *ACPAgent) markManagedACPSessionLoaded(sessionID string, cwd string) {
 	sessionID = strings.TrimSpace(sessionID)
 	cwd = strings.TrimSpace(cwd)
 	if sessionID == "" || cwd == "" {

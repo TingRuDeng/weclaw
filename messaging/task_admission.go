@@ -31,6 +31,13 @@ type activeTaskAdmission struct {
 // bound to the same session gets an explicit busy result and cannot append work
 // to someone else's task lifecycle.
 func (h *Handler) beginOrQueueClaudeTask(ctx context.Context, key string, meta activeTaskMeta, pending pendingAgentTask) activeTaskAdmission {
+	return h.beginOrQueueSessionTask(ctx, key, meta, pending)
+}
+
+// beginOrQueueSessionTask turns the active-task slot into a session writer
+// lease. The same frontend may queue one continuation; another frontend bound
+// to the same session gets an explicit busy result.
+func (h *Handler) beginOrQueueSessionTask(ctx context.Context, key string, meta activeTaskMeta, pending pendingAgentTask) activeTaskAdmission {
 	h.tasks.mu.Lock()
 	defer h.tasks.mu.Unlock()
 	h.ensureActiveTasksLocked()

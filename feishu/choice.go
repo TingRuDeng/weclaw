@@ -35,38 +35,46 @@ const (
 	piSessionIDKey               = "pi_session_id"
 	modelSettingPiRevisionKey    = "model_setting_pi_revision"
 	modelSettingPiSessionKey     = "model_setting_pi_session"
+	agyBindingRevisionKey        = "agy_binding_revision"
+	agySessionIDKey              = "agy_session_id"
+	modelSettingAgyRevisionKey   = "model_setting_agy_revision"
+	modelSettingAgySessionKey    = "model_setting_agy_session"
 	cardRevisionValueKey         = "card_revision"
 )
 
 type parsedCardAction struct {
-	Action                 string
-	Choice                 string
-	Kind                   string
-	Label                  string
-	Summary                string
-	TaskCard               string
-	Approval               string
-	Owner                  string
-	Panel                  bool
-	Conv                   string
-	SessionKey             string
-	SessionGroup           bool
-	AgentName              string
-	CodexThreadID          string
-	ClaudeSessionID        string
-	PiBindingRevision      string
-	PiSessionID            string
-	ModelSettingPiRevision string
-	ModelSettingPiSession  string
-	UserID                 string
-	UserAliases            []string
-	ChatID                 string
-	MessageID              string
-	EventID                string
-	CardRevision           string
-	NavigationSnapshot     string
-	TaskControlToken       string
-	Status                 string
+	Action                  string
+	Choice                  string
+	Kind                    string
+	Label                   string
+	Summary                 string
+	TaskCard                string
+	Approval                string
+	Owner                   string
+	Panel                   bool
+	Conv                    string
+	SessionKey              string
+	SessionGroup            bool
+	AgentName               string
+	CodexThreadID           string
+	ClaudeSessionID         string
+	PiBindingRevision       string
+	PiSessionID             string
+	ModelSettingPiRevision  string
+	ModelSettingPiSession   string
+	AgyBindingRevision      string
+	AgySessionID            string
+	ModelSettingAgyRevision string
+	ModelSettingAgySession  string
+	UserID                  string
+	UserAliases             []string
+	ChatID                  string
+	MessageID               string
+	EventID                 string
+	CardRevision            string
+	NavigationSnapshot      string
+	TaskControlToken        string
+	Status                  string
 }
 
 type choiceButtonOptions struct {
@@ -205,7 +213,10 @@ func buildChoiceButtons(choices []platform.Choice, options choiceButtonOptions) 
 		if sessionID := strings.TrimSpace(choice.Metadata[modelSettingClaudeSessionKey]); sessionID != "" {
 			value[modelSettingClaudeSessionKey] = sessionID
 		}
-		for _, key := range []string{piBindingRevisionKey, piSessionIDKey, modelSettingPiRevisionKey, modelSettingPiSessionKey} {
+		for _, key := range []string{
+			piBindingRevisionKey, piSessionIDKey, modelSettingPiRevisionKey, modelSettingPiSessionKey,
+			agyBindingRevisionKey, agySessionIDKey, modelSettingAgyRevisionKey, modelSettingAgySessionKey,
+		} {
 			if raw := strings.TrimSpace(choice.Metadata[key]); raw != "" {
 				value[key] = raw
 			}

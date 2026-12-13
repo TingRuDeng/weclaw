@@ -47,6 +47,7 @@ func (runtime platformMessageRuntime) agentRequest(message string) agentMessageR
 	return agentMessageRequest{
 		ctx: runtime.ctx, platformName: runtime.msg.Platform, accountID: runtime.msg.AccountID,
 		userID: runtime.msg.UserID, routeUserID: runtime.routeUserID, routeIsGroup: runtime.routeIsGroup,
+		agyPrivate:         isAgyPrivateMessage(runtime.msg, runtime.routeUserID),
 		authorizedIdentity: authorizedIdentity,
 		reply:              runtime.reply, message: agentTaskDisplayMessage(message, input), input: input,
 		imageLease: runtime.imageLease, clientID: runtime.clientID, messageKey: runtime.messageKey, trace: runtime.trace,
@@ -136,10 +137,13 @@ func (h *Handler) handlePlatformRawCommand(runtime platformMessageRuntime) bool 
 		return false
 	}
 	if command.Action == "stop" {
+		authorizedIdentity, _ := runtime.msg.AuthorizedIdentity()
 		req := taskCommandRequest{
 			ctx: runtime.ctx, platformName: runtime.msg.Platform, accountID: runtime.msg.AccountID,
 			actorUserID: runtime.msg.UserID, routeUserID: runtime.routeUserID, reply: runtime.reply,
-			messageKey: platformMessageIdentityKey(runtime.msg, runtime.clientID),
+			agyPrivate:         isAgyPrivateMessage(runtime.msg, runtime.routeUserID),
+			authorizedIdentity: authorizedIdentity,
+			messageKey:         platformMessageIdentityKey(runtime.msg, runtime.clientID),
 		}
 		runtime.sendText(h.handleStopActiveTask(req))
 		return true
@@ -378,10 +382,18 @@ func (h *Handler) dispatchParsedAgentMessage(runtime platformMessageRuntime) {
 		h.dispatchDefaultOrAntigravity(runtime)
 		return
 	}
+	private := isAgyPrivateMessage(runtime.msg, runtime.routeUserID)
 	if message == "" && runtime.input.HasImages() {
 		knownNames := h.knownAgentNames(agentNames)
 		if len(knownNames) > 0 {
-			h.clearAntigravityBinding(runtime.msg.AccountID, runtime.routeUserID)
+			agyBlocked := h.agyNamesContainBlocked(knownNames, private)
+			if len(knownNames) == 1 && agyBlocked {
+				runtime.sendText(agyPrivateOnlyText)
+				return
+			}
+			if !agyBlocked {
+				h.clearAntigravityBinding(runtime.msg.AccountID, runtime.routeUserID)
+			}
 			if len(knownNames) == 1 {
 				req := runtime.agentRequest("")
 				req.name = knownNames[0]
@@ -394,7 +406,7 @@ func (h *Handler) dispatchParsedAgentMessage(runtime platformMessageRuntime) {
 	}
 	if message == "" {
 		knownNames := h.knownAgentNames(agentNames)
-		if len(knownNames) > 0 {
+		if len(knownNames) > 0 && !h.agyNamesContainBlocked(knownNames, private) {
 			h.clearAntigravityBinding(runtime.msg.AccountID, runtime.routeUserID)
 		}
 		h.handleAgentSwitchMessage(runtime, agentNames)
@@ -405,7 +417,14 @@ func (h *Handler) dispatchParsedAgentMessage(runtime platformMessageRuntime) {
 		h.dispatchDefaultOrAntigravity(runtime)
 		return
 	}
-	h.clearAntigravityBinding(runtime.msg.AccountID, runtime.routeUserID)
+	agyBlocked := h.agyNamesContainBlocked(knownNames, private)
+	if len(knownNames) == 1 && agyBlocked {
+		runtime.sendText(agyPrivateOnlyText)
+		return
+	}
+	if !agyBlocked {
+		h.clearAntigravityBinding(runtime.msg.AccountID, runtime.routeUserID)
+	}
 	if len(knownNames) == 1 {
 		req := runtime.agentRequest(message)
 		req.name = knownNames[0]
@@ -442,7 +461,14 @@ func (h *Handler) handleAgentSwitchMessage(runtime platformMessageRuntime, names
 		h.dispatchDefaultOrAntigravity(runtime)
 		return
 	}
-	runtime.sendText(h.switchDefault(runtime.ctx, runtime.routeUserID, names[0]))
+	if h.agyNamePrivateBlocked(names[0], isAgyPrivateMessage(runtime.msg, runtime.routeUserID)) {
+		runtime.sendText(agyPrivateOnlyText)
+		return
+	}
+	runtime.sendText(h.switchDefaultWithPrivate(
+		runtime.ctx, runtime.routeUserID, names[0],
+		isAgyPrivateMessage(runtime.msg, runtime.routeUserID),
+	))
 }
 
 // knownAgentNames 过滤未配置的 Agent 名称，保持原始顺序。
@@ -464,6 +490,7 @@ func newBroadcastAgentsRequest(runtime platformMessageRuntime, names []string, m
 	return broadcastAgentsRequest{
 		ctx: runtime.ctx, platformName: runtime.msg.Platform, accountID: runtime.msg.AccountID,
 		userID: runtime.msg.UserID, routeUserID: runtime.routeUserID, routeIsGroup: runtime.routeIsGroup,
+		agyPrivate:         isAgyPrivateMessage(runtime.msg, runtime.routeUserID),
 		authorizedIdentity: authorizedIdentity,
 		replyWriter:        runtime.reply, names: names, message: agentTaskDisplayMessage(message, input),
 		input: input, imageLease: runtime.imageLease,

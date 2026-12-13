@@ -15,10 +15,12 @@ const (
 	feishuWorkspaceChoiceCodex       = "codex"
 	feishuWorkspaceChoiceClaude      = "claude"
 	feishuWorkspaceChoicePi          = "pi"
+	feishuWorkspaceChoiceAgy         = "agy"
 )
 
 type feishuWorkspaceChoiceRecord struct {
 	kind          string
+	accountID     string
 	actorUserID   string
 	bindingKey    string
 	workspaceRoot string
@@ -33,6 +35,10 @@ type feishuWorkspaceChoiceStore struct {
 }
 
 func (s *feishuWorkspaceChoiceStore) issue(kind string, actorUserID string, bindingKey string, workspaceRoot string) string {
+	return s.issueForAccount(kind, "", actorUserID, bindingKey, workspaceRoot)
+}
+
+func (s *feishuWorkspaceChoiceStore) issueForAccount(kind string, accountID string, actorUserID string, bindingKey string, workspaceRoot string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.nowOrDefault()
@@ -42,7 +48,7 @@ func (s *feishuWorkspaceChoiceStore) issue(kind string, actorUserID string, bind
 	}
 	token := feishuWorkspaceChoiceTokenPrefix + strings.ReplaceAll(uuid.NewString(), "-", "")
 	s.records[token] = feishuWorkspaceChoiceRecord{
-		kind: strings.TrimSpace(kind), actorUserID: strings.TrimSpace(actorUserID),
+		kind: strings.TrimSpace(kind), accountID: strings.TrimSpace(accountID), actorUserID: strings.TrimSpace(actorUserID),
 		bindingKey: strings.TrimSpace(bindingKey), workspaceRoot: strings.TrimSpace(workspaceRoot),
 		expiresAt: now.Add(feishuWorkspaceChoiceTTL),
 	}
@@ -71,6 +77,19 @@ func (s *feishuWorkspaceChoiceStore) clearBinding(bindingKey string) {
 	bindingKey = strings.TrimSpace(bindingKey)
 	for token, record := range s.records {
 		if strings.TrimSpace(record.bindingKey) == bindingKey {
+			delete(s.records, token)
+		}
+	}
+}
+
+// clearKindAccount 删除指定机器人账号与 Agent 的短期 token，覆盖尚无持久化绑定的窗口。
+func (s *feishuWorkspaceChoiceStore) clearKindAccount(kind string, accountID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kind = strings.TrimSpace(kind)
+	accountID = strings.TrimSpace(accountID)
+	for token, record := range s.records {
+		if strings.TrimSpace(record.kind) == kind && strings.TrimSpace(record.accountID) == accountID {
 			delete(s.records, token)
 		}
 	}

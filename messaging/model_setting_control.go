@@ -2,6 +2,7 @@ package messaging
 
 import (
 	"context"
+	"strconv"
 	"strings"
 
 	"github.com/fastclaw-ai/weclaw/agent"
@@ -91,10 +92,84 @@ func (c claudeModelSettingController) SetModel(model string, effort string) {
 }
 func (c claudeModelSettingController) DefaultValue() string { return "(Claude Code 默认)" }
 
+type agyModelSettingController struct {
+	control agent.AgyACPModelAgent
+	session *agent.AgySessionConfig
+}
+
+func (c agyModelSettingController) AgentLabel() string { return "Agy" }
+func (c agyModelSettingController) Status() modelSettingStatus {
+	if c.session != nil {
+		return modelSettingStatus{Model: c.session.Model, Effort: c.session.Effort}
+	}
+	if c.control == nil {
+		return modelSettingStatus{}
+	}
+	status := c.control.AgyModelStatus()
+	return modelSettingStatus{Model: status.Model, Effort: status.Effort}
+}
+func (c agyModelSettingController) ListModels(ctx context.Context) ([]modelSettingOption, error) {
+	if c.control == nil {
+		return nil, nil
+	}
+	models, err := c.control.ListAgyModels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]modelSettingOption, 0, len(models))
+	for _, model := range models {
+		result = append(result, modelSettingOption{
+			ID: model.ID, Label: agyModelLabel(model), EffortOptions: model.EffortOptions,
+		})
+	}
+	if c.session == nil {
+		return result, nil
+	}
+	if len(result) == 0 {
+		for _, modelID := range c.session.ModelOptions {
+			if strings.TrimSpace(modelID) != "" {
+				result = append(result, modelSettingOption{ID: modelID, Label: modelID})
+			}
+		}
+	}
+	for index := range result {
+		if result[index].ID == c.session.Model {
+			result[index].EffortOptions = append([]string(nil), c.session.EffortOptions...)
+		}
+	}
+	return result, nil
+}
+func (c agyModelSettingController) SetModel(model string, effort string) {
+	if c.control != nil {
+		c.control.SetAgyModel(model, effort)
+	}
+}
+func (c agyModelSettingController) DefaultValue() string { return "(Agy 默认)" }
+func (c agyModelSettingController) SettingScope() string {
+	if c.session != nil {
+		return "当前会话"
+	}
+	return "新会话默认"
+}
+
+func agyModelLabel(model agent.AgyModel) string {
+	if name := strings.TrimSpace(model.Name); name != "" {
+		return name + " · " + model.ID
+	}
+	return model.ID
+}
+
 func newModelSettingController(name string, ag agent.Agent) (modelSettingController, bool) {
 	if isCodexAgent(name, ag.Info()) {
 		control, ok := ag.(agent.CodexModelControlAgent)
 		return codexModelSettingController{control}, ok
+	}
+	if isAgyACPAgent(name, ag) {
+		control, ok := ag.(agent.AgyACPModelAgent)
+		if !ok {
+			return nil, false
+		}
+		return agyModelSettingController{control: control}, true
 	}
 	if isClaudeAgent(name, ag.Info()) {
 		control, ok := ag.(agent.ClaudeModelControlAgent)
@@ -164,7 +239,11 @@ func (h *Handler) sendFeishuModelSettingCard(ctx context.Context, req modelSetti
 	if req.message.Platform != platform.PlatformFeishu || req.reply == nil || !req.reply.Capabilities().Buttons {
 		return false
 	}
-	name, ag, ok := h.resolveModelAgentForRoute(ctx, req.route)
+	name, ag, blocked, ok := h.resolveModelAgentForRoute(ctx, req.route)
+	if blocked {
+		sendPlatformText(ctx, req.reply, req.message.UserID, agyPrivateOnlyText)
+		return true
+	}
 	if !ok {
 		return false
 	}
@@ -190,6 +269,15 @@ func (h *Handler) sendFeishuModelSettingCard(ctx context.Context, req modelSetti
 	} else if isClaudeAgent(name, ag.Info()) {
 		if ref, ok := h.currentClaudeSessionSettingRef(req.route, name); ok {
 			metadata[modelSettingClaudeSessionMetadataKey] = ref.sessionID
+		}
+	} else if isAgyACPAgent(name, ag) {
+		binding, ok := h.ensureAgySessions().bindingSnapshot(agyBindingKey(req.route.routeUserID, name))
+		if !ok || binding.State != agyBindingBound {
+			return false
+		}
+		metadata[modelSettingAgyRevisionMetadataKey] = strconv.FormatUint(binding.Revision, 10)
+		if binding.SessionID != "" {
+			metadata[modelSettingAgySessionIDMetadataKey] = binding.SessionID
 		}
 	}
 	choices = platformChoicesWithMetadata(choices, metadata)

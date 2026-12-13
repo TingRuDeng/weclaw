@@ -47,6 +47,16 @@ func defaultClaudeACPProbe(ctx context.Context, name string, agentCfg config.Age
 	})
 }
 
+// defaultAgyACPProbe 复用只读 initialize 握手验证 Agy adapter 身份与能力。
+func defaultAgyACPProbe(ctx context.Context, name string, agentCfg config.AgentConfig) error {
+	return probeClaudeACP(doctorACPProbeRequest{
+		ctx: ctx, name: name, agentCfg: agentCfg,
+		factory: func(agentName string, cfg config.AgentConfig) doctorACPClient {
+			return newACPAgentFromConfig(agentName, cfg)
+		},
+	})
+}
+
 // checkClaudeACP 将旧后端或能力握手失败转换为 Doctor 阻断结果。
 func checkClaudeACP(name string, agentCfg config.AgentConfig, deps doctorDeps) doctorResult {
 	result := doctorResult{Name: fmt.Sprintf("agent %q ACP capabilities", name)}
@@ -67,6 +77,29 @@ func checkClaudeACP(name string, agentCfg config.AgentConfig, deps doctorDeps) d
 	}
 	result.Status = doctorOK
 	result.Detail = "ACP initialize verified; session list/resume not probed"
+	return result
+}
+
+// checkAgyACP 只验证 Agy 的 initialize 身份与能力，不探测 session/list。
+func checkAgyACP(name string, agentCfg config.AgentConfig, deps doctorDeps) doctorResult {
+	result := doctorResult{Name: fmt.Sprintf("agent %q ACP capabilities", name)}
+	if agentCfg.Type != "acp" {
+		result.Status = doctorFail
+		result.Detail = "Agy 仅支持 ACP；请运行 weclaw config agent"
+		return result
+	}
+	if deps.agyACPProbe == nil {
+		result.Status = doctorFail
+		result.Detail = "Agy ACP capability probe unavailable"
+		return result
+	}
+	if err := deps.agyACPProbe(context.Background(), name, agentCfg); err != nil {
+		result.Status = doctorFail
+		result.Detail = err.Error()
+		return result
+	}
+	result.Status = doctorOK
+	result.Detail = "agy acp initialize verified; session list/resume not probed"
 	return result
 }
 

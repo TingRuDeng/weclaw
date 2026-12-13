@@ -7,6 +7,7 @@ type sessionService struct {
 	codexAttempts *codexInputAttemptStore
 	claude        *claudeSessionStore
 	pi            *piSessionStore
+	agy           *agySessionStore
 }
 
 func newSessionService() *sessionService {
@@ -16,6 +17,7 @@ func newSessionService() *sessionService {
 		codexAttempts: newCodexInputAttemptStore(),
 		claude:        newClaudeSessionStore(),
 		pi:            newPiSessionStore(),
+		agy:           newAgySessionStore(),
 	}
 }
 
@@ -82,6 +84,15 @@ func (h *Handler) ensurePiSessions() *piSessionStore {
 // SetPiSessionFile 设置原生 Pi 窗口/会话绑定的持久化文件；只载入内存，不启动子进程。
 func (h *Handler) SetPiSessionFile(filePath string) error {
 	return h.ensurePiSessions().SetFilePath(filePath)
+}
+
+func (h *Handler) ensureAgySessions() *agySessionStore {
+	return h.ensureSessionService().agy
+}
+
+// SetAgySessionFile 设置 Agy 窗口绑定文件；只载入内存，不启动子进程。
+func (h *Handler) SetAgySessionFile(filePath string) error {
+	return h.ensureAgySessions().SetFilePath(filePath)
 }
 
 func (h *Handler) ensureWorkspaceRegistry() *workspaceRegistry {

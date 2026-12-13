@@ -15,6 +15,8 @@ const (
 	modelSettingAgentMetadataKey         = "model_setting_agent"
 	modelSettingThreadMetadataKey        = "model_setting_codex_thread"
 	modelSettingClaudeSessionMetadataKey = "model_setting_claude_session"
+	modelSettingAgyRevisionMetadataKey   = "model_setting_agy_revision"
+	modelSettingAgySessionIDMetadataKey  = "model_setting_agy_session"
 )
 
 type modelAgentRoute struct {
@@ -27,7 +29,14 @@ type modelAgentRoute struct {
 	modelSettingClaudeSessionID string
 	modelSettingPiSessionID     string
 	modelSettingPiRevision      string
+	modelSettingAgySessionID    string
+	modelSettingAgyRevision     string
+	agyPrivate                  bool
 	authorizedIdentity          string
+	// resolved* 缓存入口已解析的 Agent，避免门禁与启动之间重复读取默认值。
+	resolved      bool
+	resolvedName  string
+	resolvedAgent agent.Agent
 }
 
 type modelSettingCardRequest struct {
@@ -48,10 +57,23 @@ func isModelSettingCommand(command string) bool {
 // handleModelSettingPlatformCommand 统一模型设置文本命令和飞书卡片入口。
 func (h *Handler) handleModelSettingPlatformCommand(ctx context.Context, req platformCommandRequest) bool {
 	msg := req.Message
-	if !h.modelSettingCardAgentMatches(ctx, req) {
+	route := modelAgentRoute{
+		routeUserID:  req.RouteUserID,
+		platform:     msg.Platform,
+		accountID:    msg.AccountID,
+		routeIsGroup: platformMessageIsGroup(msg, req.RouteUserID),
+		agyPrivate:   isAgyPrivateMessage(msg, req.RouteUserID),
+	}
+	name, ag, blocked, resolved := h.resolveModelAgentForRoute(ctx, route)
+	if blocked {
+		sendPlatformText(ctx, req.Reply, msg.UserID, agyPrivateOnlyText)
+		return true
+	}
+	if !h.modelSettingCardMatchesResolved(req, route, name, ag, resolved) {
 		sendPlatformText(ctx, req.Reply, msg.UserID, expiredModelSettingCardText())
 		return true
 	}
+	route.resolved, route.resolvedName, route.resolvedAgent = true, name, ag
 	setting, prefix := modelSettingModel, "/model"
 	switch {
 	case strings.HasPrefix(req.Trimmed, "/reasoning"):
@@ -60,12 +82,6 @@ func (h *Handler) handleModelSettingPlatformCommand(ctx context.Context, req pla
 		setting, prefix = modelSettingFast, "/fast"
 	}
 	arg := strings.TrimSpace(strings.TrimPrefix(req.Trimmed, prefix))
-	route := modelAgentRoute{
-		routeUserID:  req.RouteUserID,
-		platform:     msg.Platform,
-		accountID:    msg.AccountID,
-		routeIsGroup: platformMessageIsGroup(msg, req.RouteUserID),
-	}
 	authorizedIdentity, _ := msg.AuthorizedIdentity()
 	route.authorizedIdentity = authorizedIdentity
 	if command := msg.RawCommand; command != nil && command.Action == "choice" {
@@ -74,9 +90,11 @@ func (h *Handler) handleModelSettingPlatformCommand(ctx context.Context, req pla
 		route.modelSettingClaudeSessionID = strings.TrimSpace(command.Value[modelSettingClaudeSessionMetadataKey])
 		route.modelSettingPiSessionID = strings.TrimSpace(command.Value[modelSettingPiSessionIDMetadataKey])
 		route.modelSettingPiRevision = strings.TrimSpace(command.Value[modelSettingPiRevisionMetadataKey])
+		route.modelSettingAgySessionID = strings.TrimSpace(command.Value[modelSettingAgySessionIDMetadataKey])
+		route.modelSettingAgyRevision = strings.TrimSpace(command.Value[modelSettingAgyRevisionMetadataKey])
 	}
 	if page, ok := parsePiModelPageArg(arg); ok && setting == modelSettingModel {
-		if pageName, pageAgent, resolved := h.resolveModelAgentForRoute(ctx, route); resolved && isPiRPCAgent(pageName, pageAgent) {
+		if pageName, pageAgent, _, resolved := h.resolveModelAgentForRoute(ctx, route); resolved && isPiRPCAgent(pageName, pageAgent) {
 			if h.sendFeishuModelSettingCard(ctx, modelSettingCardRequest{
 				message: msg, reply: req.Reply, setting: setting, route: route,
 				page: page, snapshot: feishuNavigationSnapshotFromMessage(msg),
@@ -112,8 +130,14 @@ func expiredModelSettingCardText() string {
 	return "该会话设置卡片已失效，请重新发送 /model、/reasoning 或 /fast。"
 }
 
-// modelSettingCardAgentMatches 拒绝缺少目标或已切换 Agent 的旧模型卡片。
-func (h *Handler) modelSettingCardAgentMatches(ctx context.Context, req platformCommandRequest) bool {
+// modelSettingCardMatchesResolved 使用入口已解析的 Agent 拒绝旧模型卡片。
+func (h *Handler) modelSettingCardMatchesResolved(
+	req platformCommandRequest,
+	route modelAgentRoute,
+	current string,
+	ag agent.Agent,
+	resolved bool,
+) bool {
 	command := req.Message.RawCommand
 	if command == nil || command.Action != "choice" {
 		return true
@@ -122,18 +146,11 @@ func (h *Handler) modelSettingCardAgentMatches(ctx context.Context, req platform
 	if expected == "" {
 		return false
 	}
-	current := h.defaultAgentNameForRoute(req.RouteUserID, req.Message.Platform, req.Message.AccountID)
 	if expected != current {
 		return false
 	}
-	ag, err := h.getAgent(ctx, current)
-	if err != nil || ag == nil {
+	if !resolved || ag == nil {
 		return false
-	}
-	route := modelAgentRoute{
-		routeUserID: req.RouteUserID,
-		platform:    req.Message.Platform,
-		accountID:   req.Message.AccountID,
 	}
 	if isCodexAgent(current, ag.Info()) {
 		expectedThread := strings.TrimSpace(command.Value[modelSettingThreadMetadataKey])
@@ -161,6 +178,16 @@ func (h *Handler) modelSettingCardAgentMatches(ctx context.Context, req platform
 			modelSettingPiSessionID: strings.TrimSpace(command.Value[modelSettingPiSessionIDMetadataKey]),
 		}, binding)
 	}
+	if isAgyACPAgent(current, ag) {
+		binding, ok := h.ensureAgySessions().bindingSnapshot(agyBindingKey(req.RouteUserID, current))
+		if !ok || binding.State != agyBindingBound {
+			return false
+		}
+		return agyCardMatchesSettingRoute(modelAgentRoute{
+			modelSettingAgyRevision:  strings.TrimSpace(command.Value[modelSettingAgyRevisionMetadataKey]),
+			modelSettingAgySessionID: strings.TrimSpace(command.Value[modelSettingAgySessionIDMetadataKey]),
+		}, binding)
+	}
 	return true
 }
 
@@ -174,7 +201,10 @@ func (h *Handler) handleModelCommandForAccount(ctx context.Context, platformName
 }
 
 func (h *Handler) handleModelCommandForRoute(ctx context.Context, route modelAgentRoute, arg string) string {
-	name, ag, ok := h.resolveModelAgentForRoute(ctx, route)
+	name, ag, blocked, ok := h.resolveModelAgentForRoute(ctx, route)
+	if blocked {
+		return agyPrivateOnlyText
+	}
 	if !ok {
 		return "当前没有可用的默认 Agent。"
 	}
@@ -192,6 +222,11 @@ func (h *Handler) handleModelCommandForRoute(ctx context.Context, route modelAge
 	if arg == "" {
 		return renderModelOverview(ctx, control)
 	}
+	if reply, handled := h.setCurrentAgySessionSetting(agyModelSettingRequest{
+		ctx: ctx, route: route, name: name, agent: ag, model: arg,
+	}); handled {
+		return reply
+	}
 	if reply, handled := h.setCurrentPiSessionSetting(piModelSettingRequest{
 		ctx: ctx, route: route, name: name, agent: ag, model: arg,
 	}); handled {
@@ -205,6 +240,9 @@ func (h *Handler) handleModelCommandForRoute(ctx context.Context, route modelAge
 	if reply, handled := h.setCurrentCodexSessionSetting(codexModelSettingRequest{
 		ctx: ctx, route: route, name: name, agent: ag, model: arg,
 	}); handled {
+		return reply
+	}
+	if reply, handled := h.setAgyDefaultModelSetting(ctx, route, name, ag, arg, ""); handled {
 		return reply
 	}
 	control.SetModel(arg, "")
@@ -224,7 +262,10 @@ func (h *Handler) handleReasoningCommandForAccount(ctx context.Context, platform
 }
 
 func (h *Handler) handleReasoningCommandForRoute(ctx context.Context, route modelAgentRoute, arg string) string {
-	name, ag, ok := h.resolveModelAgentForRoute(ctx, route)
+	name, ag, blocked, ok := h.resolveModelAgentForRoute(ctx, route)
+	if blocked {
+		return agyPrivateOnlyText
+	}
 	if !ok {
 		return "当前没有可用的默认 Agent。"
 	}
@@ -242,6 +283,11 @@ func (h *Handler) handleReasoningCommandForRoute(ctx context.Context, route mode
 	if arg == "" {
 		return renderReasoningOverview(ctx, control)
 	}
+	if reply, handled := h.setCurrentAgySessionSetting(agyModelSettingRequest{
+		ctx: ctx, route: route, name: name, agent: ag, effort: arg,
+	}); handled {
+		return reply
+	}
 	if reply, handled := h.setCurrentPiSessionSetting(piModelSettingRequest{
 		ctx: ctx, route: route, name: name, agent: ag, effort: arg,
 	}); handled {
@@ -257,6 +303,9 @@ func (h *Handler) handleReasoningCommandForRoute(ctx context.Context, route mode
 	}); handled {
 		return reply
 	}
+	if reply, handled := h.setAgyDefaultModelSetting(ctx, route, name, ag, "", arg); handled {
+		return reply
+	}
 	control.SetModel("", arg)
 	return wechatCommandText(
 		"已将 "+name+" 推理强度切换为: "+arg,
@@ -264,16 +313,27 @@ func (h *Handler) handleReasoningCommandForRoute(ctx context.Context, route mode
 	)
 }
 
-func (h *Handler) resolveModelAgentForRoute(ctx context.Context, route modelAgentRoute) (string, agent.Agent, bool) {
+// resolveModelAgentForRoute 只读取一次窗口默认 Agent，并在启动前后各自校验
+// Agy 私聊边界，避免配置热重载把门禁与启动拆到两次读取之间。
+func (h *Handler) resolveModelAgentForRoute(ctx context.Context, route modelAgentRoute) (string, agent.Agent, bool, bool) {
+	if route.resolved {
+		return route.resolvedName, route.resolvedAgent, false, route.resolvedAgent != nil
+	}
 	name := h.defaultAgentNameForRoute(route.routeUserID, route.platform, route.accountID)
 	if strings.TrimSpace(name) == "" {
-		return "", nil, false
+		return "", nil, false, false
+	}
+	if h.agyNamePrivateBlocked(name, route.agyPrivate) {
+		return name, nil, true, false
 	}
 	ag, err := h.getAgent(ctx, name)
 	if err != nil || ag == nil {
-		return "", nil, false
+		return name, nil, false, false
 	}
-	return name, ag, true
+	if !route.agyPrivate && isAgyACPAgent(name, ag) {
+		return name, ag, true, false
+	}
+	return name, ag, false, true
 }
 
 // groupModelSettingTargetsBoundSession 保证群聊内的修改只落在当前 route 已绑定的会话上。

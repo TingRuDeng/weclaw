@@ -11,6 +11,8 @@ func agentDisplayName(name string) string {
 		return "Claude"
 	case strings.Contains(lower, "codex"):
 		return "Codex"
+	case lower == "agy":
+		return "Agy"
 	case trimmed != "":
 		return trimmed
 	default:

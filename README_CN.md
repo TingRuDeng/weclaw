@@ -17,7 +17,7 @@
 - **远程同步本地任务**：离开电脑后，从微信或飞书继续 Codex、Claude 会话。
 - **上下文不中断**：复用 Codex workspace/thread 和 Claude ACP session，不把每条消息当成新对话。
 - **过程可见、结果可达**：飞书使用 CardKit 实时更新，微信提供输入状态和任务结果。
-- **共享原任务**：macOS App 共享适配保留官方工具与界面，消息端和官方 CLI 连接同一个会话服务；配合配套 IDE 插件与 `weclaw ag-sidecar` 可在飞书私聊桥接 Antigravity 桌面会话（`/ag`）。
+- **共享原任务**：macOS App 共享适配保留官方工具与界面，消息端和官方 CLI 连接同一个会话服务；配合配套 IDE 插件与 `weclaw ag-sidecar` 可在飞书私聊桥接 Antigravity 桌面会话（`/ag`）。官方 Agy CLI 通过独立的 `agy acp` 接入（`/agy`），不依赖桌面 Sidecar，仅对已授权私聊开放：飞书提供交互卡片，微信提供文本命令。
 - **安全边界可配置**：平台或机器人用户白名单、管理员私聊授权变更、审计日志和 Codex 权限档位均可独立配置；个人的多个已授权账号具有相同管理能力。
 
 ## 快速开始
@@ -246,6 +246,7 @@ WeClaw 通过 `platform` 抽象统一命令、会话、任务和审批，再按�
 | Codex | 官方 daemon 协议客户端；旧模式显式兼容 | Workspace + thread | 是 | 原生 CLI 独立连接；同一执行端可 steer |
 | Claude | 单一共享 ClaudeHost（ACP） | ACP session + writer lease | ✅ | 禁止 |
 | Pi 原生 | `pi --mode rpc` 子进程；`pi_rpc` 配置按 conversation 懒启动 | Pi session（同 sessionPath 单写者） | 是 | 历史会话空闲时允许切换接管 |
+| Agy CLI | 官方 `agy acp` ACP 子进程；与桌面 `/ag` Sidecar 独立 | ACP session（按私聊窗口绑定与懒恢复） | ✅ | 取决于 Agy 会话 |
 | 其他 Agent | ACP / HTTP | 取决于协议能力 | 取决于 Agent | 取决于配置 |
 
 ## 聊天命令
@@ -278,6 +279,10 @@ WeClaw 通过 `platform` 抽象统一命令、会话、任务和审批，再按�
 | `/pi switch <编号\|ID\|路径>`、`/pi <编号>` | 切换当前窗口 Pi 会话，支持终端离线会话接力 |
 | `/pi new`、`/pi cd <编号\|名称\|路径\|..>` | 新建 Pi 会话或切换 Pi 工作空间 |
 | `/pi status`、`/pi rename <名称>`、`/pi compact [说明]` | 查看 Pi 状态、重命名或压缩当前 Pi 会话 |
+| `/agy ls`、`/agy page <页码>` | 查看或翻页当前工作空间的 Agy CLI 会话；飞书首次展示工作空间按钮，选中后直接展开会话卡片 |
+| `/agy switch <编号\|sessionId>`、`/agy <编号>` | 切换当前窗口的 Agy CLI 会话 |
+| `/agy new`、`/agy cd <编号\|名称\|路径\|..>` | 新建 Agy 会话或切换工作空间 |
+| `/agy pwd`、`/agy status` | 查看 Agy 工作空间、绑定与只读会话配置 |
 | `/ag help` | 在飞书私聊中查看并使用 Antigravity 桌面桥接命令（需配合 `weclaw ag-sidecar`） |
 | `/update`、`/restart [--force]` | 已授权账号在机器人私聊中远程更新或重启 WeClaw |
 
@@ -313,6 +318,30 @@ Pi（要求 `type: "pi_rpc"`）：`/pi ls`、`/pi page <页码>`、`/pi switch <
 `/ag ls`（或 `/ag`）列出本机 Antigravity 项目与会话，`/ag <编号>` / `/ag switch <会话ID>` 绑定目标桌面会话，`/ag new` 新建会话，`/ag status` 查看当前绑定与桥接状态，`/ag release` 解除当前飞书私聊窗口绑定并停止同步，`/ag help` 查看完整用法。
 
 Antigravity 桥接需通过随仓配套插件（`contrib/antigravity-plugin/weclaw-ag`）启动 `weclaw ag-sidecar`，仅对已授权飞书私聊开放。
+
+</details>
+
+<details>
+<summary>Agy CLI（/agy）私聊</summary>
+
+`/agy` 接入官方 `agy acp`，与桌面 Antigravity 的 `/ag` Sidecar 相互独立，仅对已授权私聊（飞书与微信）开放；飞书提供工作空间与会话卡片，微信使用文本命令，群聊、过期卡片和撤权身份都会被拒绝。`/agy ls` 在飞书首次展示工作空间卡片，点击后由服务端短期 opaque token 切换工作空间并直接展开会话列表；`/agy <编号>` / `/agy switch <编号|sessionId>` 切换会话，`/agy new` 新建会话，`/agy cd <编号|名称|路径|..>` 切换工作空间，`/agy page <页码>` 翻页，`/agy pwd`、`/agy status` 查看绑定与只读会话配置。
+
+`/model`、`/reasoning` 对当前已绑定 Agy 会话实时生效；切换会话或解绑后，旧设置卡会失效且不会修改新会话或默认值。配置示例使用通用命令名与占位路径：
+
+```json
+{
+  "agents": {
+    "agy": {
+      "type": "acp",
+      "command": "agy",
+      "args": ["acp"],
+      "cwd": "/path/to/project"
+    }
+  }
+}
+```
+
+`weclaw doctor` 对 Agy 只做只读 `initialize` 握手，校验官方身份以及 `session/list`、`session/resume` 能力；它不会探测真实会话目录，也不会代替 `agy` 登录。
 
 </details>
 
@@ -393,7 +422,7 @@ weclaw doctor
 
 `weclaw web` 默认只监听 `127.0.0.1:39282`，通过不会发送到服务端的 URL fragment 注入 token，并打开浏览器。Agent、进度、平台或机器人白名单和工作目录等软配置支持热重载；平台启用、凭证或账号拓扑变化需要重启。配置页会携带版本指纹；如果后台配置已被命令行或消息端修改，旧页面保存会明确提示冲突，需要重新加载后再提交，避免覆盖最新白名单。内置服务不提供 TLS；非回环监听默认拒绝，确需在可信内网暴露时必须显式使用 `--allow-insecure-http`（未指定 `--token` 时仍会自动生成强随机 token），公网访问应通过 HTTPS 隧道或反向代理。
 
-`weclaw doctor` 默认只读，检查 SQLite、Linux bubblewrap、Node.js/npm、Codex app-server、官方 standalone、Claude CLI 和 ACP adapter。native 与显式 daemon/shared 缺少 standalone 时报告依赖失败并给出 doctor --fix --components codex 指引；native 的服务启动仍按需加载 Codex。显式 managed 不要求 standalone。仅影响可选能力的依赖缺失报告警告。
+`weclaw doctor` 默认只读，检查 SQLite、Linux bubblewrap、Node.js/npm、Codex app-server、官方 standalone、Claude CLI、ACP adapter 和 Agy ACP。native 与显式 daemon/shared 缺少 standalone 时报告依赖失败并给出 doctor --fix --components codex 指引；native 的服务启动仍按需加载 Codex。显式 managed 不要求 standalone。仅影响可选能力的依赖缺失报告警告。
 
 首次安装在有控制终端时通过 `/dev/tty` 进入同一个 `weclaw doctor --fix` 向导，不会让 `curl | sh` 的脚本输入被依赖选择消费。没有控制终端时只运行只读检查并打印后续命令；可用 `WECLAW_SKIP_DEPENDENCY_SETUP=1` 显式跳过该检查与向导。非交互安装依赖必须单独同时指定组件和确认，例如 `weclaw doctor --fix --components sqlite3,bubblewrap --yes`，不会默认安装全部组件。
 
@@ -401,7 +430,7 @@ weclaw doctor
 
 Codex 安装脚本先下载到独立临时文件，再以 `CODEX_NON_INTERACTIVE=1` 和固定参数执行，不使用 `curl | sh` 或动态 shell 拼接。系统依赖只使用已识别的 `apt-get`、`dnf` 或 Homebrew，Linux 需要提权时显式调用 `sudo`；npm 安装禁止 `sudo npm`，普通用户固定使用 `~/.local` prefix，并在当前修复进程中临时加入 `~/.local/bin` 以完成重检和绝对路径配置，退出后恢复原 PATH。WeClaw 不添加第三方 Node 软件源，也不替换 nvm、mise 等版本管理器；系统包安装后仍不满足所选 Claude 依赖的 Node.js 版本要求时，会在执行 npm 前失败并保留真实错误。
 
-安装后会重新探测同一能力，只有验证通过才自动发现并保存新 Agent。Codex 和 Claude 的登录不会自动执行，仍需用户运行对应 CLI 完成官方认证。`weclaw doctor` 对 Claude ACP 的成功检查只证明 `initialize` 握手可用，不会探测 `session/list` 或 `session/resume`；真实会话列举和恢复仍以对应命令的运行结果为准。
+安装后会重新探测同一能力，只有验证通过才自动发现并保存新 Agent。Codex、Claude 和 Agy 的登录不会自动执行，仍需用户运行对应 CLI 完成官方认证。`weclaw doctor` 对 Claude ACP 和 Agy ACP 的成功检查只证明 `initialize` 握手可用（Agy 额外校验 `session/list` 与 `session/resume` 能力声明），不会探测真实会话目录；真实会话列举和恢复仍以对应命令的运行结果为准。
 
 关键安全规则：
 

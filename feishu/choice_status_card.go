@@ -40,8 +40,12 @@ func choicePendingDetail(choice string) string {
 	switch {
 	case command == "/cx cd" || strings.HasPrefix(command, "/cx cd "):
 		return "正在加载中，请稍后……"
+	case command == "/agy cd" || strings.HasPrefix(command, "/agy cd "):
+		return "正在加载中，请稍后……"
 	case command == "/cx switch" || strings.HasPrefix(command, "/cx switch ") ||
 		command == "/cc switch" || strings.HasPrefix(command, "/cc switch "):
+		return "正在切换中，请稍后……"
+	case command == "/agy switch" || strings.HasPrefix(command, "/agy switch "):
 		return "正在切换中，请稍后……"
 	case strings.HasPrefix(command, "/cx account confirm "):
 		return "正在切换中，请稍后……"

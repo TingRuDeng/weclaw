@@ -12,10 +12,18 @@ import (
 
 // switchDefault 切换当前消息会话的默认 Agent，并在目标 Agent 可用后持久化选择。
 func (h *Handler) switchDefault(ctx context.Context, routeUserID string, name string) string {
+	return h.switchDefaultWithPrivate(ctx, routeUserID, name, true)
+}
+
+// switchDefaultWithPrivate 在启动目标 Agent 后再次核对 Agy 私聊边界。
+func (h *Handler) switchDefaultWithPrivate(ctx context.Context, routeUserID string, name string, private bool) string {
 	ag, err := h.getAgent(ctx, name)
 	if err != nil {
 		log.Printf("[handler] failed to switch default to %q: %v", name, err)
 		return fmt.Sprintf("切换到 %q 失败：%v", name, err)
+	}
+	if !private && isAgyACPAgent(name, ag) {
+		return agyPrivateOnlyText
 	}
 	if err := h.ensureAgentSessions().Set(routeUserID, name); err != nil {
 		log.Printf("[handler] failed to save session agent %q for %q: %v", name, routeUserID, err)
@@ -33,6 +41,7 @@ type defaultSessionResetRequest struct {
 	routeUserID        string
 	platform           platform.PlatformName
 	accountID          string
+	agyPrivate         bool
 	reply              platform.Replier
 	admin              bool
 }
@@ -54,9 +63,15 @@ func (h *Handler) resetDefaultSessionForMessage(ctx context.Context, req default
 		routeUserID = actorUserID
 	}
 	name := h.defaultAgentNameForRoute(routeUserID, req.platform, req.accountID)
+	if h.agyNamePrivateBlocked(name, req.agyPrivate) {
+		return agyPrivateOnlyText
+	}
 	ag, err := h.getAgent(ctx, name)
 	if err != nil || ag == nil {
 		return "当前 Agent 不可用，无法新建会话。"
+	}
+	if !req.agyPrivate && isAgyACPAgent(name, ag) {
+		return agyPrivateOnlyText
 	}
 	if isCodexAgent(name, ag.Info()) {
 		return h.resetDefaultCodexSessionForRoute(ctx, defaultCodexSessionCreateRequest{
@@ -69,6 +84,13 @@ func (h *Handler) resetDefaultSessionForMessage(ctx context.Context, req default
 		return h.resetDefaultClaudeSession(claudeDefaultSessionResetRequest{
 			ctx: ctx, actorUserID: actorUserID, userID: routeUserID, agentName: name, agent: ag,
 			admin: req.admin,
+		})
+	}
+	if isAgyACPAgent(name, ag) {
+		return h.resetDefaultAgySession(ctx, agyDefaultSessionResetRequest{
+			actorUserID: actorUserID, routeUserID: routeUserID, agentName: name, agent: ag,
+			authorizedIdentity: req.authorizedIdentity,
+			platform:           req.platform, accountID: req.accountID, reply: req.reply,
 		})
 	}
 	if isPiRPCAgent(name, ag) {

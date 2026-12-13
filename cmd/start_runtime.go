@@ -410,6 +410,9 @@ func configureHandlerState(handler *messaging.Handler) {
 	if err := handler.SetPiSessionFile(messaging.DefaultPiSessionFile()); err != nil {
 		log.Printf("加载 Pi 会话绑定失败：%v", err)
 	}
+	if err := handler.SetAgySessionFile(messaging.DefaultAgySessionFile()); err != nil {
+		log.Printf("加载 Agy 会话绑定失败：%v", err)
+	}
 	if err := handler.SetWorkspaceRegistryFile(messaging.DefaultWorkspaceRegistryFile()); err != nil {
 		log.Printf("加载工作空间登记状态失败：%v", err)
 	}

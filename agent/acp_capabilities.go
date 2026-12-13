@@ -10,6 +10,8 @@ const (
 	canonicalClaudeConfiguredName = "claude"
 	claudeACPAgentName            = "claude-agent-acp"
 	claudeACPScopedAgentName      = "@agentclientprotocol/claude-agent-acp"
+	canonicalAgyConfiguredName    = "agy"
+	agyACPAgentName               = "Antigravity ACP Server"
 )
 
 type acpCapabilitySnapshot struct {
@@ -39,9 +41,14 @@ func (a *ACPAgent) cacheAndValidateACPCapabilities(result json.RawMessage) error
 			return err
 		}
 	}
+	if requiresAgySessionCapabilities(a.configuredName) {
+		if err := validateAgyACPCapabilities(snapshot.AgentInfo, snapshot.Session); err != nil {
+			return err
+		}
+	}
 	a.mu.Lock()
 	identityChanged := a.legacyRuntimeGeneration > 0 &&
-		a.isClaudeACPIdentityLocked() != requiresClaudeSessionCapabilities(a.configuredName, snapshot.AgentInfo)
+		a.identityClassLocked() != classifyACPIdentity(a.configuredName, snapshot.AgentInfo, snapshot.Session)
 	if identityChanged {
 		a.clearLegacyBindingsLocked()
 	}
@@ -60,11 +67,15 @@ func (a *ACPAgent) clearLegacyBindingsLocked() {
 	clear(a.bindingRevisions)
 	clear(a.claudeSessionConfigs)
 	clear(a.claudeConfigRevisions)
+	clear(a.agySessionConfigs)
+	clear(a.agyConfigRevisions)
+	clear(a.agyModels)
+	clear(a.agyProtocolCwds)
 }
 
 // resolvePersistedSessionsLocked 在握手身份确定后一次性恢复或丢弃旧标准 ACP session。
 func (a *ACPAgent) resolvePersistedSessionsLocked() {
-	if a.isClaudeACPIdentityLocked() {
+	if a.isClaudeACPIdentityLocked() || a.isAgyACPIdentityLocked() {
 		clear(a.pendingPersistedSessions)
 		return
 	}
@@ -84,10 +95,61 @@ func requiresClaudeSessionCapabilities(configuredName string, info acpInitialize
 	return isClaudeACPAgentInfo(info)
 }
 
+// requiresAgySessionCapabilities 只按配置名触发 Agy 校验，避免任意 ACP
+// 命令通过握手名称冒充 Agy。
+func requiresAgySessionCapabilities(configuredName string) bool {
+	return strings.EqualFold(strings.TrimSpace(configuredName), canonicalAgyConfiguredName)
+}
+
+// validateAgyACPCapabilities 同时校验官方握手身份与目录/恢复能力。
+func validateAgyACPCapabilities(info acpInitializeAgentInfo, session acpSessionCapabilitySnapshot) error {
+	if strings.TrimSpace(info.Name) != agyACPAgentName {
+		return fmt.Errorf(
+			"agy ACP 身份校验失败：agentInfo.name=%q，要求精确等于 %q；请确认 command 是官方 agy acp",
+			strings.TrimSpace(info.Name), agyACPAgentName,
+		)
+	}
+	missing := make([]string, 0, 2)
+	if !session.List {
+		missing = append(missing, "agentCapabilities.sessionCapabilities.list")
+	}
+	if !session.Resume {
+		missing = append(missing, "agentCapabilities.sessionCapabilities.resume")
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return fmt.Errorf(
+		"Agy ACP 缺少必需能力 %s；WeClaw 要求 sessionCapabilities.list 和 sessionCapabilities.resume",
+		strings.Join(missing, "、"),
+	)
+}
+
 // isClaudeACPAgentInfo 接受官方 scoped 名，并兼容既有 unscoped 名。
 func isClaudeACPAgentInfo(info acpInitializeAgentInfo) bool {
 	name := strings.ToLower(strings.TrimSpace(info.Name))
 	return name == claudeACPAgentName || name == claudeACPScopedAgentName
+}
+
+type acpIdentityClass int
+
+const (
+	acpIdentityGeneric acpIdentityClass = iota
+	acpIdentityClaude
+	acpIdentityAgy
+)
+
+// classifyACPIdentity 把握手结果收敛为三类互斥身份，用于检测切换并清缓存。
+func classifyACPIdentity(configuredName string, info acpInitializeAgentInfo, session acpSessionCapabilitySnapshot) acpIdentityClass {
+	if requiresClaudeSessionCapabilities(configuredName, info) {
+		return acpIdentityClaude
+	}
+	if requiresAgySessionCapabilities(configuredName) &&
+		strings.TrimSpace(info.Name) == agyACPAgentName &&
+		session.List && session.Resume {
+		return acpIdentityAgy
+	}
+	return acpIdentityGeneric
 }
 
 // acpCapabilitiesSnapshot 返回不可变的初始化能力快照。
@@ -109,7 +171,7 @@ func parseACPCapabilitySnapshot(result json.RawMessage) (acpCapabilitySnapshot, 
 			initialized.ProtocolVersion, acpProtocolVersion,
 		)
 	}
-	session, err := parseACPSessionCapabilities(initialized.AgentCapabilities.Session)
+	session, err := parseACPSessionCapabilities(initialized.AgentCapabilities.Session, initialized.AgentCapabilities.SessionSnake)
 	if err != nil {
 		return acpCapabilitySnapshot{}, err
 	}
@@ -121,8 +183,13 @@ func parseACPCapabilitySnapshot(result json.RawMessage) (acpCapabilitySnapshot, 
 	}, nil
 }
 
-// parseACPSessionCapabilities 要求已声明的 list/resume 能力都是 JSON object。
-func parseACPSessionCapabilities(source acpInitializeSessionCapabilities) (acpSessionCapabilitySnapshot, error) {
+// parseACPSessionCapabilities 优先使用 sessionCapabilities；该字段缺失时
+// 回退解析 Agy 的 session_capabilities 下划线键。
+func parseACPSessionCapabilities(raw json.RawMessage, fallback json.RawMessage) (acpSessionCapabilitySnapshot, error) {
+	source, err := decodeACPSessionCapabilities(raw, fallback)
+	if err != nil {
+		return acpSessionCapabilitySnapshot{}, err
+	}
 	list, err := parseACPObjectCapability(source.List, "agentCapabilities.sessionCapabilities.list")
 	if err != nil {
 		return acpSessionCapabilitySnapshot{}, err
@@ -132,6 +199,26 @@ func parseACPSessionCapabilities(source acpInitializeSessionCapabilities) (acpSe
 		return acpSessionCapabilitySnapshot{}, err
 	}
 	return acpSessionCapabilitySnapshot{List: list, Resume: resume}, nil
+}
+
+// decodeACPSessionCapabilities 只接受 JSON object，显式 null 视为未声明。
+func decodeACPSessionCapabilities(raw json.RawMessage, fallback json.RawMessage) (acpInitializeSessionCapabilities, error) {
+	selected := raw
+	if len(selected) == 0 || string(selected) == "null" {
+		selected = fallback
+	}
+	if len(selected) == 0 || string(selected) == "null" {
+		return acpInitializeSessionCapabilities{}, nil
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(selected, &object); err != nil || object == nil {
+		return acpInitializeSessionCapabilities{}, fmt.Errorf("agentCapabilities.sessionCapabilities 必须是 JSON object")
+	}
+	var source acpInitializeSessionCapabilities
+	if err := json.Unmarshal(selected, &source); err != nil {
+		return acpInitializeSessionCapabilities{}, fmt.Errorf("解析 agentCapabilities.sessionCapabilities 失败: %w", err)
+	}
+	return source, nil
 }
 
 // parseACPObjectCapability 区分字段缺失与显式但格式错误的能力声明。

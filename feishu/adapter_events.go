@@ -478,6 +478,18 @@ func regularCardActionValue(action parsedCardAction) map[string]string {
 	if action.ModelSettingPiSession != "" {
 		value[modelSettingPiSessionKey] = action.ModelSettingPiSession
 	}
+	if action.AgyBindingRevision != "" {
+		value[agyBindingRevisionKey] = action.AgyBindingRevision
+	}
+	if action.AgySessionID != "" {
+		value[agySessionIDKey] = action.AgySessionID
+	}
+	if action.ModelSettingAgyRevision != "" {
+		value[modelSettingAgyRevisionKey] = action.ModelSettingAgyRevision
+	}
+	if action.ModelSettingAgySession != "" {
+		value[modelSettingAgySessionKey] = action.ModelSettingAgySession
+	}
 	if action.Kind != "" {
 		value[platform.ChoiceMetadataInteractionKind] = action.Kind
 	}

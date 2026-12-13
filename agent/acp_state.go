@@ -122,7 +122,7 @@ func (a *ACPAgent) snapshotPersistedState() (acpPersistedState, string, bool) {
 		Threads:  make(map[string]string, len(a.threads)),
 		Updated:  time.Now().UTC().Format(time.RFC3339),
 	}
-	if !a.isClaudeACPIdentityLocked() {
+	if !a.isClaudeACPIdentityLocked() && !a.isAgyACPIdentityLocked() {
 		for k, v := range a.pendingPersistedSessions {
 			state.Sessions[k] = v
 		}
@@ -142,6 +142,28 @@ func (a *ACPAgent) isClaudeACPIdentityLocked() bool {
 		return false
 	}
 	return requiresClaudeSessionCapabilities(a.configuredName, a.capabilities.AgentInfo)
+}
+
+// isAgyACPIdentityLocked 要求配置名、握手名称与会话能力同时成立。
+func (a *ACPAgent) isAgyACPIdentityLocked() bool {
+	if a.protocol != protocolLegacyACP {
+		return false
+	}
+	if !requiresAgySessionCapabilities(a.configuredName) {
+		return false
+	}
+	if strings.TrimSpace(a.capabilities.AgentInfo.Name) != agyACPAgentName {
+		return false
+	}
+	return a.capabilities.Session.List && a.capabilities.Session.Resume
+}
+
+// identityClassLocked 在持有 a.mu 时返回当前已提交的互斥身份类别。
+func (a *ACPAgent) identityClassLocked() acpIdentityClass {
+	if a.protocol != protocolLegacyACP {
+		return acpIdentityGeneric
+	}
+	return classifyACPIdentity(a.configuredName, a.capabilities.AgentInfo, a.capabilities.Session)
 }
 
 func writeACPStateAtomically(stateFile string, data []byte) error {

@@ -347,6 +347,72 @@ type ClaudeSessionConfigAgent interface {
 	SetClaudeSessionConfig(ctx context.Context, update ClaudeSessionConfigUpdate) error
 }
 
+// ACPSessionEntry 描述标准 ACP session/list 返回的一条会话目录记录。
+// ProtocolCwd 保留服务端原始 cwd（Agy 可能已百分号编码），用于原样回传
+// session/resume；LocalCwd 是解码后的本地路径，用于展示与工作区匹配。
+type ACPSessionEntry struct {
+	ID          string
+	ProtocolCwd string
+	LocalCwd    string
+	Title       string
+	UpdatedAt   string
+}
+
+// AgyACPSessionAgent 暴露 Agy ACP 的会话目录与绑定能力。
+type AgyACPSessionAgent interface {
+	IsAgyACP() bool
+	ListAgySessions(ctx context.Context) ([]ACPSessionEntry, error)
+	UseAgySession(ctx context.Context, conversationID string, sessionID string) error
+	CurrentAgySession(conversationID string) (string, bool)
+	ClearAgySession(conversationID string)
+	NewAgySession(ctx context.Context, conversationID string, localCwd string) (string, error)
+}
+
+// AgyACPSessionRestoreAgent 供分片 2 在重启后恢复 pending_resume 绑定。
+type AgyACPSessionRestoreAgent interface {
+	RestoreAgySessionBinding(conversationID string, sessionID string, protocolCwd string) error
+}
+
+// AgyModelStatus 表示后续新建 Agy ACP session 使用的显式默认配置。
+type AgyModelStatus struct {
+	Model  string
+	Effort string
+}
+
+// AgyModel 表示 Agy session configOptions 公布的一个模型选项。
+type AgyModel struct {
+	ID            string
+	Name          string
+	Description   string
+	EffortOptions []string
+}
+
+// AgySessionConfig 是当前绑定 Agy session 的只读配置快照。
+type AgySessionConfig struct {
+	Model         string
+	Effort        string
+	Mode          string
+	ModelOptions  []string
+	EffortOptions []string
+}
+
+// AgySessionConfigUpdate 只更新当前绑定 session 的模型与思考强度。
+type AgySessionConfigUpdate struct {
+	ConversationID string
+	Model          string
+	Effort         string
+}
+
+// AgyACPModelAgent 暴露 Agy 的模型与 session configOptions 控制能力。
+type AgyACPModelAgent interface {
+	AgyModelStatus() AgyModelStatus
+	SetAgyModel(model string, effort string)
+	ResetAgyModel()
+	ListAgyModels(ctx context.Context) ([]AgyModel, error)
+	AgySessionConfig(conversationID string) (AgySessionConfig, bool)
+	SetAgySessionConfig(ctx context.Context, update AgySessionConfigUpdate) error
+}
+
 // ClaudeModelStatus 表示当前 WeClaw 传给 Claude Code 的模型配置。
 type ClaudeModelStatus struct {
 	Model  string

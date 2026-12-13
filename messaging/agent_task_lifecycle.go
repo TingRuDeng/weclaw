@@ -49,6 +49,8 @@ type agentTaskAdmissionNotice struct {
 	executionKey   string
 	task           *activeAgentTask
 	guideSupported bool
+	// sessionBusyText 覆盖跨窗口 writer 冲突提示；为空时使用 Claude 文案。
+	sessionBusyText string
 }
 
 // startAgentTaskLifecycle 创建三类 Agent 共用的进度和终态交付器。
@@ -176,6 +178,10 @@ func (h *Handler) replyAgentTaskAdmission(notice agentTaskAdmissionNotice, statu
 		return
 	}
 	if status == activeTaskForeignWriter {
+		if notice.sessionBusyText != "" {
+			sendPlatformText(notice.ctx, notice.reply, notice.userID, notice.sessionBusyText)
+			return
+		}
 		sendPlatformText(notice.ctx, notice.reply, notice.userID, "当前 Claude session 正由另一个窗口执行任务，请等待该任务结束后重试。")
 		return
 	}

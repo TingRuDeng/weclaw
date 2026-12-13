@@ -65,6 +65,14 @@ Pi（原生 pi_rpc）：
 
 /pi status 查看 Pi 会话状态
 
+Agy（仅私聊，与桌面 /ag 独立）：
+
+/agy ls 查看当前工作空间会话或工作空间列表
+
+/agy <编号> 或 /agy switch <编号|sessionId> 切换会话，/agy new 新建
+
+/agy cd <编号|名称|路径|..> 切换工作空间，/agy status 查看绑定与只读会话配置
+
 Claude：
 
 /cc ls 查看列表（编号从 1 开始）

@@ -21,6 +21,7 @@ type taskCommandRequest struct {
 	authorizedIdentity string
 	actorUserID        string
 	routeUserID        string
+	agyPrivate         bool
 	reply              platform.Replier
 	clientID           string
 	messageKey         string
@@ -102,7 +103,7 @@ func (h *Handler) handleGuideCommand(req taskCommandRequest) {
 	}
 	// 原 pending 已从任务槽位移除；新任务在入口 retain 后会持有独立引用，
 	// 因此这里发送完成即可释放本次替换前的租约。
-	h.sendToNamedAgent(agentMessageRequest{ctx: req.ctx, platformName: req.platformName, accountID: req.accountID, userID: req.actorUserID, routeUserID: req.routeUserID, authorizedIdentity: req.authorizedIdentity, reply: req.reply, name: target.name, message: pending.message, input: pendingTaskInput(pending), imageLease: pending.imageLease, clientID: req.clientID, messageKey: req.messageKey})
+	h.sendToNamedAgent(agentMessageRequest{ctx: req.ctx, platformName: req.platformName, accountID: req.accountID, userID: req.actorUserID, routeUserID: req.routeUserID, agyPrivate: req.agyPrivate, authorizedIdentity: req.authorizedIdentity, reply: req.reply, name: target.name, message: pending.message, input: pendingTaskInput(pending), imageLease: pending.imageLease, clientID: req.clientID, messageKey: req.messageKey})
 	pending.discard()
 
 }
@@ -321,9 +322,15 @@ func (h *Handler) cancelActiveTaskExpected(key string, actor string, expectation
 // resolveTaskCommandTarget 按当前窗口 Agent 定位任务，避免 Claude 控制命令误发给 Codex。
 func (h *Handler) resolveTaskCommandTarget(req taskCommandRequest) (taskCommandTarget, error) {
 	if strings.TrimSpace(req.targetKey) != "" && strings.TrimSpace(req.targetAgentName) != "" {
+		if h.agyNamePrivateBlocked(req.targetAgentName, req.agyPrivate) {
+			return taskCommandTarget{}, errors.New(agyPrivateOnlyText)
+		}
 		ag, err := h.getAgent(req.ctx, req.targetAgentName)
 		if err != nil {
 			return taskCommandTarget{}, fmt.Errorf("%s Agent 不可用: %w", req.targetAgentName, err)
+		}
+		if !req.agyPrivate && isAgyACPAgent(req.targetAgentName, ag) {
+			return taskCommandTarget{}, errors.New(agyPrivateOnlyText)
 		}
 		return taskCommandTarget{name: req.targetAgentName, agent: ag, key: req.targetKey}, nil
 	}
@@ -331,9 +338,15 @@ func (h *Handler) resolveTaskCommandTarget(req taskCommandRequest) (taskCommandT
 	if strings.TrimSpace(name) == "" {
 		return taskCommandTarget{}, fmt.Errorf("当前窗口没有可控制的 Agent")
 	}
+	if h.agyNamePrivateBlocked(name, req.agyPrivate) {
+		return taskCommandTarget{}, errors.New(agyPrivateOnlyText)
+	}
 	ag, err := h.getAgent(req.ctx, name)
 	if err != nil {
 		return taskCommandTarget{}, fmt.Errorf("Agent %q 不可用: %v", name, err)
+	}
+	if !req.agyPrivate && isAgyACPAgent(name, ag) {
+		return taskCommandTarget{}, errors.New(agyPrivateOnlyText)
 	}
 	key := h.agentExecutionKeyForRoute(req.actorUserID, req.routeUserID, name, ag)
 	return taskCommandTarget{name: name, agent: ag, key: key}, nil

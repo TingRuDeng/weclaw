@@ -257,18 +257,33 @@ func (a *ACPAgent) cacheClaudeSessionConfigAt(sessionID string, options []acpSes
 	if _, ok := claudeConfigFromOptions(options); !ok {
 		return fmt.Errorf("Claude session 配置缺少模型选项")
 	}
-	a.mu.Lock()
-	if sequence > 0 && a.claudeConfigRevisions[sessionID] > sequence {
-		a.mu.Unlock()
+	if !a.storeACPSessionConfigAt(a.claudeSessionConfigs, a.claudeConfigRevisions, sessionID, options, sequence) {
 		return nil
 	}
-	a.claudeSessionConfigs[sessionID] = cloneACPConfigOptions(options)
-	if sequence > 0 {
-		a.claudeConfigRevisions[sessionID] = sequence
-	}
-	a.mu.Unlock()
 	a.cacheClaudeConfigOptions(options)
 	return nil
+}
+
+// storeACPSessionConfigAt 用单调 wire 序列保护同一 session 的配置快照，
+// 旧序列不得覆盖新序列。
+func (a *ACPAgent) storeACPSessionConfigAt(
+	configs map[string][]acpSessionConfigOption,
+	revisions map[string]uint64,
+	sessionID string,
+	options []acpSessionConfigOption,
+	sequence uint64,
+) bool {
+	a.mu.Lock()
+	if sequence > 0 && revisions[sessionID] > sequence {
+		a.mu.Unlock()
+		return false
+	}
+	configs[sessionID] = cloneACPConfigOptions(options)
+	if sequence > 0 {
+		revisions[sessionID] = sequence
+	}
+	a.mu.Unlock()
+	return true
 }
 
 // validateClaudeConfigOptions 在写缓存前校验完整配置状态的唯一性和当前值。
@@ -306,6 +321,14 @@ func (a *ACPAgent) claudeSessionConfigSnapshot(sessionID string) []acpSessionCon
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return cloneACPConfigOptions(a.claudeSessionConfigs[sessionID])
+}
+
+// cacheManagedResumeConfig 按当前已提交身份缓存 Claude 或 Agy resume 配置。
+func (a *ACPAgent) cacheManagedResumeConfig(sessionID string, result json.RawMessage, sequence uint64) error {
+	if a.IsAgyACP() {
+		return a.cacheAgyResumeConfig(sessionID, result, sequence)
+	}
+	return a.cacheClaudeResumeConfig(sessionID, result, sequence)
 }
 
 func claudeConfigFromOptions(options []acpSessionConfigOption) (ClaudeSessionConfig, bool) {

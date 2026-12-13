@@ -17,7 +17,7 @@ Use local Codex and Claude through WeChat and Feishu, preserving workspaces and 
 - **Synchronize local work remotely**: continue Codex and Claude sessions from WeChat or Feishu after leaving your computer.
 - **Keep the original context**: reuse Codex workspaces/threads and Claude ACP sessions instead of starting a new conversation for every message.
 - **See progress and receive results**: Feishu uses CardKit updates, while WeChat provides typing state and task results.
-- **Share the original task**: the macOS App adapter preserves official tools and interfaces while messaging clients and the official CLI connect to the same session service; with the companion IDE plugin and `weclaw ag-sidecar`, Feishu direct chats can also bridge Antigravity desktop sessions (`/ag`).
+- **Share the original task**: the macOS App adapter preserves official tools and interfaces while messaging clients and the official CLI connect to the same session service; with the companion IDE plugin and `weclaw ag-sidecar`, Feishu direct chats can also bridge Antigravity desktop sessions (`/ag`). The official Agy CLI connects independently through `agy acp` (`/agy`) without the desktop Sidecar and is limited to authorized direct chats: Feishu uses interactive cards, while WeChat uses text commands.
 - **Configure security boundaries**: platform or bot user allowlists, direct-chat authorized controls, audit logs, and Codex permission levels are independent controls; one person's authorized accounts have the same management capability.
 
 ## Quick Start
@@ -246,6 +246,7 @@ WeClaw uses the `platform` abstraction to share commands, sessions, tasks, and a
 | Codex | Official daemon protocol client; explicit legacy compatibility | Workspace + thread | Yes | Native CLI connects independently; same-service steer |
 | Claude | Single shared ClaudeHost (ACP) | ACP session + writer lease | Yes | Disabled |
 | Native Pi | `pi --mode rpc` subprocess; `pi_rpc` config starts lazily per conversation | Pi session (single writer per sessionPath) | Yes | Idle historical session can be taken over |
+| Agy CLI | Official `agy acp` ACP subprocess; independent of the desktop `/ag` Sidecar | ACP session (bound and lazily resumed per direct-chat window) | Yes | Depends on the Agy session |
 | Other agents | ACP / HTTP | Protocol-dependent | Agent-dependent | Configuration-dependent |
 
 ## Chat Commands
@@ -278,6 +279,10 @@ WeClaw uses the `platform` abstraction to share commands, sessions, tasks, and a
 | `/pi switch <number\|ID\|path>`, `/pi <number>` | Switch the current window's Pi session, including offline terminal sessions |
 | `/pi new`, `/pi cd <number\|name\|path\|..>` | Create a Pi session or switch the Pi workspace |
 | `/pi status`, `/pi rename <name>`, `/pi compact [instructions]` | Inspect status, rename, or compact the current Pi session |
+| `/agy ls`, `/agy page <page>` | List or page Agy CLI sessions in the current workspace; Feishu first shows workspace buttons and then opens the session card |
+| `/agy switch <number\|sessionId>`, `/agy <number>` | Switch the current window's Agy CLI session |
+| `/agy new`, `/agy cd <number\|name\|path\|..>` | Create an Agy session or switch workspaces |
+| `/agy pwd`, `/agy status` | Inspect the Agy workspace, binding, and read-only session configuration |
 | `/ag help` | Inspect and use Antigravity desktop bridge commands in a Feishu direct chat (with `weclaw ag-sidecar`) |
 | `/update`, `/restart [--force]` | Remotely update or restart WeClaw from an authorized direct message |
 
@@ -311,6 +316,30 @@ Other commands: `/cx whoami`, `/cx ls`, `/cx ..`, `/cx cd <workspace|..>`, `/cx 
 `/ag ls` (or `/ag`) lists local Antigravity projects and sessions, `/ag <number>` / `/ag switch <sessionId>` binds a desktop session, `/ag new` creates a session, `/ag status` inspects the active binding and bridge state, `/ag release` unbinds the current Feishu direct chat and stops synchronization, and `/ag help` prints full usage.
 
 Antigravity bridging runs via `weclaw ag-sidecar` paired with the bundled plugin (`contrib/antigravity-plugin/weclaw-ag`) and is restricted to authorized Feishu direct chats.
+
+</details>
+
+<details>
+<summary>Agy CLI (/agy) direct chats</summary>
+
+`/agy` connects to the official `agy acp` and is independent of the desktop Antigravity `/ag` Sidecar. It is limited to authorized direct chats on Feishu and WeChat; Feishu provides workspace and session cards, while WeChat uses text commands. Group chats, expired cards, and revoked identities are rejected. On Feishu, `/agy ls` first shows a workspace card; clicking it uses a short-lived server-side opaque token to switch workspaces and immediately opens the session list. Use `/agy <number>` or `/agy switch <number|sessionId>` to switch sessions, `/agy new` to create one, `/agy cd <number|name|path|..>` to switch workspaces, `/agy page <page>` to page, and `/agy pwd` or `/agy status` to inspect the binding and read-only session configuration.
+
+`/model` and `/reasoning` apply to the currently bound Agy session in real time. Switching sessions or unbinding invalidates old setting cards without changing the new session or defaults. The configuration example uses a generic command name and a placeholder path:
+
+```json
+{
+  "agents": {
+    "agy": {
+      "type": "acp",
+      "command": "agy",
+      "args": ["acp"],
+      "cwd": "/path/to/project"
+    }
+  }
+}
+```
+
+`weclaw doctor` performs only a read-only `initialize` handshake for Agy, verifying the official identity and the declared `session/list` and `session/resume` capabilities. It does not probe the real session catalog or perform Agy login.
 
 </details>
 
@@ -389,7 +418,7 @@ Before the Agent produces its first effective non-command progress event, a Feis
 
 `weclaw web` binds to `127.0.0.1:39282` by default, injects the token through a URL fragment that is never sent to the server, and opens the browser. Soft settings such as agents, progress, platform or bot allowlists, and workspace roots support hot reload. Platform enablement, credentials, or account topology changes require a restart. The configuration view carries a revision fingerprint: if a CLI or messaging command has changed the configuration in the meantime, a stale page is rejected and must be reloaded instead of overwriting the latest allowlist. The built-in server has no TLS: non-loopback listeners are rejected by default and require an explicit `--allow-insecure-http` opt-in on a trusted LAN (a strong random token is still generated when `--token` is omitted); use an HTTPS tunnel or reverse proxy for public access.
 
-`weclaw doctor` is read-only and checks SQLite, Linux bubblewrap, Node.js/npm, Codex app-server, official standalone, Claude CLI, and the ACP adapter. Missing standalone is a dependency failure for native and explicit daemon/shared, with doctor --fix --components codex guidance; native service startup still loads Codex on demand. Explicit managed does not require standalone. Dependencies affecting optional capabilities produce warnings.
+`weclaw doctor` is read-only and checks SQLite, Linux bubblewrap, Node.js/npm, Codex app-server, official standalone, Claude CLI, the ACP adapter, and Agy ACP. Missing standalone is a dependency failure for native and explicit daemon/shared, with doctor --fix --components codex guidance; native service startup still loads Codex on demand. Explicit managed does not require standalone. Dependencies affecting optional capabilities produce warnings.
 
 When a controlling terminal exists, first installation connects the same `weclaw doctor --fix` wizard through `/dev/tty`, so dependency choices cannot consume the `curl | sh` script input. Without a controlling terminal the installer performs only the read-only check and prints follow-up commands. Set `WECLAW_SKIP_DEPENDENCY_SETUP=1` to skip both the check and wizard explicitly. Non-interactive dependency installation must be a separate explicit command with both components and consent, for example `weclaw doctor --fix --components sqlite3,bubblewrap --yes`; it never defaults to installing everything.
 
@@ -397,7 +426,7 @@ When a controlling terminal exists, first installation connects the same `weclaw
 
 The Codex installer is downloaded to a private temporary file and then executed with fixed arguments and `CODEX_NON_INTERACTIVE=1`; Doctor does not use `curl | sh` or dynamic shell composition. System dependencies use only a detected `apt-get`, `dnf`, or Homebrew installation. Linux privilege escalation is an explicit `sudo` command. npm installation never uses `sudo npm`: non-root users use the `~/.local` prefix, and the repair process temporarily prepends `~/.local/bin` while it rechecks capabilities and saves absolute Agent paths, then restores the original PATH. WeClaw does not add third-party Node repositories or replace nvm, mise, or another version manager. If the system package still does not satisfy Claude's selected Node.js requirement, repair stops before npm runs and reports the real failure.
 
-After installation, WeClaw repeats the same capability probes and saves newly discovered Agent configuration only after verification. It never performs Codex or Claude login; run the corresponding CLI to complete official authentication. A successful Claude ACP check proves only that the `initialize` handshake works. It does not probe `session/list` or `session/resume`; use the real session commands to verify listing and recovery.
+After installation, WeClaw repeats the same capability probes and saves newly discovered Agent configuration only after verification. It never performs Codex, Claude, or Agy login; run the corresponding CLI to complete official authentication. A successful Claude ACP check proves only that the `initialize` handshake works. For Agy, the check also validates the declared `session/list` and `session/resume` capabilities but still does not probe the real session catalog; use the real session commands to verify listing and recovery.
 
 Key security rules:
 

@@ -107,9 +107,15 @@ type ACPAgent struct {
 	claudeModels          []ClaudeModel
 	claudeSessionConfigs  map[string][]acpSessionConfigOption
 	claudeConfigRevisions map[string]uint64
+	agyModels             []AgyModel
+	agySessionConfigs     map[string][]acpSessionConfigOption
+	agyConfigRevisions    map[string]uint64
+	// agyProtocolCwds 保存 session/list 返回的原始 cwd，懒恢复时原样回传。
+	agyProtocolCwds       map[string]string
 	capabilities          acpCapabilitySnapshot
 	stateSaveMu           sync.Mutex
 	claudeConfigMu        sync.Mutex
+	agyConfigMu           sync.Mutex
 	claudeQuotaMu         sync.Mutex
 	claudeHostControlMu   sync.Mutex
 	claudeLoadedSessions  map[string]claudeLoadedSessionState

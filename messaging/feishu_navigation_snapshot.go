@@ -92,6 +92,19 @@ func (s *feishuNavigationSnapshotStore) clearPiAccount(accountID string) {
 	}
 }
 
+// clearAgyAccount 删除指定账号下的全部 Agy 导航快照。
+func (s *feishuNavigationSnapshotStore) clearAgyAccount(accountID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	accountID = strings.TrimSpace(accountID)
+	for token, record := range s.records {
+		if strings.TrimSpace(record.scope.AccountID) == accountID &&
+			strings.TrimSpace(record.scope.AgentKind) == feishuWorkspaceChoiceAgy {
+			delete(s.records, token)
+		}
+	}
+}
+
 func (s *feishuNavigationSnapshotStore) purgeExpiredLocked(now time.Time) {
 	for token, record := range s.records {
 		if !record.expiresAt.After(now) {

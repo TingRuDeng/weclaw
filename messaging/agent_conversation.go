@@ -22,6 +22,13 @@ func (h *Handler) agentExecutionKeyForRoute(ownerUserID string, routeUserID stri
 	if isCodexAgent(agentName, info) {
 		return h.codexConversationRouteForSession(ownerUserID, routeUserID, agentName, ag).conversationID
 	}
+	if isAgyACPAgent(agentName, ag) {
+		if binding, ok := h.ensureAgySessions().bindingSnapshot(agyBindingKey(routeUserID, agentName)); ok &&
+			strings.TrimSpace(binding.SessionID) != "" {
+			return agySessionExecutionKey(binding.SessionID)
+		}
+		return agyRouteExecutionKey(routeUserID, agentName)
+	}
 	if isClaudeAgent(agentName, info) {
 		bindingKey := claudeBindingKey(routeUserID, agentName)
 		if binding, ok := h.ensureClaudeSessions().bindingSnapshot(bindingKey); ok && strings.TrimSpace(binding.SessionID) != "" {
@@ -79,6 +86,11 @@ func (h *Handler) allowedAttachmentRoots(routeUserID string, agentName string) [
 				workspaceRoot = binding.WorkspaceRoot
 			}
 		}
+		if workspaceRoot == "" {
+			if binding, ok := h.ensureAgySessions().bindingSnapshot(agyBindingKey(routeUserID, agentName)); ok {
+				workspaceRoot = binding.WorkspaceRoot
+			}
+		}
 	}
 	return h.allowedAttachmentRootsForWorkspace(agentName, workspaceRoot)
 }
@@ -115,6 +127,9 @@ func (h *Handler) resolveAgentConversationIDForRoute(ctx context.Context, ownerU
 	}
 	if isCodexAgent(agentName, ag.Info()) {
 		return h.resolveCodexConversationIDForRoute(ctx, ownerUserID, routeUserID, agentName, ag)
+	}
+	if isAgyACPAgent(agentName, ag) {
+		return h.resolveAgyConversationIDForRoute(ctx, ownerUserID, routeUserID, agentName, ag)
 	}
 	if isClaudeAgent(agentName, ag.Info()) {
 		return h.resolveClaudeConversationIDForRoute(ctx, ownerUserID, routeUserID, agentName, ag)

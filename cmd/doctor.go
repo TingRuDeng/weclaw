@@ -54,6 +54,7 @@ type doctorDeps struct {
 	feishuCredsOK        func(string) error
 	sudoProbe            func(user string) error
 	claudeACPProbe       func(context.Context, string, config.AgentConfig) error
+	agyACPProbe          func(context.Context, string, config.AgentConfig) error
 	piRPCProbe           func(context.Context, string, config.AgentConfig) error
 	terminalOutboxStatus func() (messaging.TerminalOutboxStatus, error)
 }
@@ -79,6 +80,7 @@ func defaultDoctorDeps() doctorDeps {
 			return exec.Command("sudo", "-n", "-u", user, "true").Run()
 		},
 		claudeACPProbe: defaultClaudeACPProbe,
+		agyACPProbe:    defaultAgyACPProbe,
 		piRPCProbe:     defaultPiRPCProbe,
 		terminalOutboxStatus: func() (messaging.TerminalOutboxStatus, error) {
 			return messaging.InspectTerminalOutbox(messaging.DefaultTerminalOutboxFile())
@@ -254,6 +256,9 @@ func checkAgents(cfg *config.Config, deps doctorDeps) []doctorResult {
 		results = append(results, binaryResult)
 		if name == "claude" && (agCfg.Type != "acp" || binaryResult.Status == doctorOK) {
 			results = append(results, checkClaudeACP(name, agCfg, deps))
+		}
+		if name == "agy" && (agCfg.Type != "acp" || binaryResult.Status == doctorOK) {
+			results = append(results, checkAgyACP(name, agCfg, deps))
 		}
 		if agCfg.Type == "pi_rpc" && binaryResult.Status == doctorOK {
 			results = append(results, checkPiRPC(name, agCfg, deps))

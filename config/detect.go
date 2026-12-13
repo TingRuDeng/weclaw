@@ -28,6 +28,8 @@ type agentCandidate struct {
 var agentCandidates = []agentCandidate{
 	// claude: ACP-only，原生 CLI 只作为额度查询回退的 local_command 使用
 	{Name: "claude", Binary: "claude-agent-acp", Type: "acp", Model: "sonnet"},
+	// agy: 仅自动注册为显式 Agent，绝不进入 defaultOrder 抢占全局默认。
+	{Name: "agy", Binary: "agy", Args: []string{"acp"}, Type: "acp", Model: ""},
 	// codex: only shared app-server backends are valid remote runtimes
 	{Name: "codex", Binary: "codex-acp", Type: "acp", Model: ""},
 	{Name: "codex", Binary: "codex", Args: []string{"app-server", "--listen", "stdio://"}, CheckArgs: []string{"app-server", "--help"}, Type: "acp", Model: ""},

@@ -180,12 +180,7 @@ func (h *Handler) handlePendingTaskControlChoice(runtime platformMessageRuntime)
 		runtime.sendText("该暂存消息已处理，或操作卡片已经过期。")
 		return true
 	}
-	req := taskCommandRequest{
-		ctx: runtime.ctx, platformName: runtime.msg.Platform, accountID: runtime.msg.AccountID,
-		actorUserID: runtime.msg.UserID, routeUserID: runtime.routeUserID, reply: runtime.reply,
-		messageKey: platformMessageIdentityKey(runtime.msg, runtime.clientID),
-		targetKey:  record.executionKey, targetAgentName: record.agentName, expectation: record.expectation,
-	}
+	req := newPendingTaskControlRequest(runtime, record)
 	switch strings.TrimSpace(command.Value["choice"]) {
 	case "/guide":
 		if !record.guideSupported {
@@ -201,6 +196,18 @@ func (h *Handler) handlePendingTaskControlChoice(runtime platformMessageRuntime)
 		runtime.sendText("无法识别该任务操作。")
 	}
 	return true
+}
+
+// newPendingTaskControlRequest 保留审计身份，供 /guide 重发时复核最新授权。
+func newPendingTaskControlRequest(runtime platformMessageRuntime, record pendingTaskControlRecord) taskCommandRequest {
+	authorizedIdentity, _ := runtime.msg.AuthorizedIdentity()
+	return taskCommandRequest{
+		ctx: runtime.ctx, platformName: runtime.msg.Platform, accountID: runtime.msg.AccountID,
+		actorUserID: runtime.msg.UserID, routeUserID: runtime.routeUserID, reply: runtime.reply,
+		agyPrivate: isAgyPrivateMessage(runtime.msg, runtime.routeUserID), authorizedIdentity: authorizedIdentity,
+		messageKey: platformMessageIdentityKey(runtime.msg, runtime.clientID),
+		targetKey:  record.executionKey, targetAgentName: record.agentName, expectation: record.expectation,
+	}
 }
 
 func (h *Handler) matchesPendingTaskControl(record pendingTaskControlRecord) bool {

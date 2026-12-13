@@ -19,6 +19,7 @@ type agentMessageRequest struct {
 	userID             string
 	routeUserID        string
 	routeIsGroup       bool
+	agyPrivate         bool
 	authorizedIdentity string
 	reply              platform.Replier
 	name               string
@@ -78,10 +79,18 @@ func (h *Handler) sendToDefaultAgent(req agentMessageRequest) {
 		sendPlatformText(req.ctx, req.reply, req.userID, "未配置默认 Agent，请先配置或选择 Agent。")
 		return
 	}
+	if h.agyNamePrivateBlocked(req.name, req.agyPrivate) {
+		sendPlatformText(req.ctx, req.reply, req.userID, agyPrivateOnlyText)
+		return
+	}
 	ag, err := h.getAgent(req.ctx, req.name)
 	if err != nil {
 		log.Printf("[handler] default agent %q not available: %v", req.name, err)
 		sendPlatformText(req.ctx, req.reply, req.userID, "Agent 启动失败："+friendlyAgentError(err))
+		return
+	}
+	if !req.agyPrivate && isAgyACPAgent(req.name, ag) {
+		sendPlatformText(req.ctx, req.reply, req.userID, agyPrivateOnlyText)
 		return
 	}
 	h.dispatchAgentMessage(req, ag, "")
@@ -89,10 +98,18 @@ func (h *Handler) sendToDefaultAgent(req agentMessageRequest) {
 
 // sendToNamedAgent 向指定 Agent 发送消息，并保留名称前缀用于多 Agent 场景。
 func (h *Handler) sendToNamedAgent(req agentMessageRequest) {
+	if h.agyNamePrivateBlocked(req.name, req.agyPrivate) {
+		sendPlatformText(req.ctx, req.reply, req.userID, agyPrivateOnlyText)
+		return
+	}
 	ag, err := h.getAgent(req.ctx, req.name)
 	if err != nil {
 		log.Printf("[handler] agent %q not available: %v", req.name, err)
 		sendPlatformText(req.ctx, req.reply, req.userID, fmt.Sprintf("Agent %q 不可用：%s", req.name, friendlyAgentError(err)))
+		return
+	}
+	if !req.agyPrivate && isAgyACPAgent(req.name, ag) {
+		sendPlatformText(req.ctx, req.reply, req.userID, agyPrivateOnlyText)
 		return
 	}
 	h.dispatchAgentMessage(req, ag, "["+req.name+"] ")
@@ -103,12 +120,20 @@ func (h *Handler) dispatchAgentMessage(req agentMessageRequest, ag agent.Agent, 
 	req.trace = req.trace.Branch(req.name)
 	req.ctx = observability.ContextWithTrace(req.ctx, req.trace)
 	h.recordTraceStage(req.trace, "agent.dispatched", "accepted", "agent="+req.name)
+	if isAgyACPAgent(req.name, ag) && !req.agyPrivate {
+		sendPlatformText(req.ctx, req.reply, req.userID, agyPrivateOnlyText)
+		return
+	}
 	runtime := agentDispatchRuntime{
 		req: req, agent: ag, prefix: prefix,
 		progressCfg: h.resolveProgressConfigForAccount(req.platformName, req.accountID, req.name),
 	}
 	if isCodexAgent(req.name, ag.Info()) {
 		h.startCodexAgentTask(newCodexAgentTaskOptions(runtime))
+		return
+	}
+	if isAgyACPAgent(req.name, ag) {
+		h.startAgyAgentTask(newAgyAgentTaskOptions(runtime))
 		return
 	}
 	if isPiRPCAgent(req.name, ag) {

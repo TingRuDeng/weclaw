@@ -10,7 +10,10 @@ import (
 )
 
 func (h *Handler) handleFastCommandForRoute(ctx context.Context, route modelAgentRoute, arg string) string {
-	name, ag, ok := h.resolveModelAgentForRoute(ctx, route)
+	name, ag, blocked, ok := h.resolveModelAgentForRoute(ctx, route)
+	if blocked {
+		return agyPrivateOnlyText
+	}
 	if !ok {
 		return "当前没有可用的默认 Agent。"
 	}

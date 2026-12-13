@@ -41,7 +41,7 @@ func (a *ACPAgent) chatWithPromptEntries(ctx context.Context, conversationID str
 	if err != nil {
 		return "", fmt.Errorf("session error: %w", err)
 	}
-	if err := a.resumeClaudeSessionIfStale(ctx, conversationID, sessionID); err != nil {
+	if err := a.resumeManagedACPSessionIfStale(ctx, conversationID, sessionID); err != nil {
 		return "", err
 	}
 

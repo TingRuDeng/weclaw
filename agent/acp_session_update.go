@@ -17,9 +17,15 @@ func (a *ACPAgent) handleSessionUpdateAt(params json.RawMessage, sequence uint64
 	}
 	p.Update.Sequence = sequence
 	claudeACP := a.isClaudeACP()
+	agyACP := a.IsAgyACP()
 	if p.Update.SessionUpdate == "config_option_update" && claudeACP {
 		if err := a.cacheClaudeSessionConfigAt(p.SessionID, p.Update.ConfigOptions, sequence); err != nil {
 			log.Printf("[acp] ignored invalid config_option_update (session=%s): %v", p.SessionID, err)
+		}
+	}
+	if p.Update.SessionUpdate == "config_option_update" && agyACP {
+		if err := a.cacheAgySessionConfigAt(p.SessionID, p.Update.ConfigOptions, sequence); err != nil {
+			log.Printf("[acp] ignored invalid Agy config_option_update (session=%s): %v", p.SessionID, err)
 		}
 	}
 	if claudeACP {

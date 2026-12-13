@@ -62,6 +62,7 @@ func (h *Handler) routeServicePlatformCommand(ctx context.Context, req platformC
 			routeUserID:        routeUserID,
 			platform:           msg.Platform,
 			accountID:          msg.AccountID,
+			agyPrivate:         isAgyPrivateMessage(msg, routeUserID),
 			reply:              req.Reply,
 			admin:              h.isAdminMessage(msg),
 		}))
@@ -89,6 +90,8 @@ func (h *Handler) routeSessionPlatformCommand(ctx context.Context, req platformC
 	case isClaudeSessionCommand(req.Trimmed):
 		h.clearAntigravityBinding(msg.AccountID, routeUserID)
 		return h.handleClaudeSessionPlatformCommand(ctx, req, routeUserID)
+	case isAgySessionCommand(req.Trimmed):
+		return h.handleAgySessionPlatformCommand(ctx, req, routeUserID)
 	case isCodexSessionCommand(req.Trimmed):
 		h.clearAntigravityBinding(msg.AccountID, routeUserID)
 		return h.handleCodexSessionPlatformCommand(ctx, req, routeUserID)
@@ -179,7 +182,8 @@ func newTaskCommandRequest(ctx context.Context, req platformCommandRequest, rout
 		ctx: ctx, platformName: req.Message.Platform, accountID: req.Message.AccountID,
 		authorizedIdentity: authorizedIdentity,
 		actorUserID:        req.Message.UserID, routeUserID: routeUserID,
-		reply: req.Reply, clientID: req.ClientID,
+		agyPrivate: isAgyPrivateMessage(req.Message, routeUserID),
+		reply:      req.Reply, clientID: req.ClientID,
 		messageKey: req.MessageKey,
 	}
 }

@@ -337,8 +337,26 @@ func validateAgentInteractionRoute(opts agentInteractionContextOptions) error {
 	if actor == "" || route == "" || opts.reply == nil {
 		return fmt.Errorf("Agent 交互缺少授权路由")
 	}
-	if route != actor && !strings.HasPrefix(route, string(platform.PlatformFeishu)+":") {
-		return fmt.Errorf("用户 %s 无权处理路由 %s 的 Agent 交互", actor, route)
+	if route == actor || strings.HasPrefix(route, string(platform.PlatformFeishu)+":") {
+		return nil
 	}
-	return nil
+	if isWeChatPrivateRouteForActor(route, actor) {
+		return nil
+	}
+	return fmt.Errorf("用户 %s 无权处理路由 %s 的 Agent 交互", actor, route)
+}
+
+// isWeChatPrivateRouteForActor 只放行严格指向当前操作者的微信用户私聊路由。
+func isWeChatPrivateRouteForActor(route string, actor string) bool {
+	if route == "wechat:"+actor {
+		return true
+	}
+	if !strings.HasPrefix(route, "wechat:") || strings.Contains(strings.ToLower(route), ":group:") {
+		return false
+	}
+	parts := strings.Split(route, ":")
+	if len(parts) != 3 || parts[1] == "" || strings.EqualFold(parts[1], "group") {
+		return false
+	}
+	return parts[2] == actor
 }

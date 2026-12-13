@@ -44,8 +44,11 @@ type acpInitializeAgentInfo struct {
 }
 
 type acpAgentCapabilities struct {
-	Session acpInitializeSessionCapabilities `json:"sessionCapabilities"`
-	Prompt  acpInitializePromptCapabilities  `json:"promptCapabilities"`
+	// Session 保留原始声明，便于区分字段缺失与显式空对象，并兼容
+	// Agy 使用的 session_capabilities 下划线键。
+	Session      json.RawMessage                 `json:"sessionCapabilities"`
+	SessionSnake json.RawMessage                 `json:"session_capabilities"`
+	Prompt       acpInitializePromptCapabilities `json:"promptCapabilities"`
 }
 
 type acpInitializePromptCapabilities struct {
