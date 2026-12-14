@@ -250,6 +250,9 @@ func (a *ACPAgent) registerLegacySessionChannels(sessionID string, notify chan *
 	if _, exists := a.turnCh[sessionID]; exists {
 		return false
 	}
+	if _, replaying := a.loadReplayObservers[sessionID]; replaying {
+		return false
+	}
 	a.notifyCh[sessionID] = notify
 	a.turnCh[sessionID] = approval
 	return true

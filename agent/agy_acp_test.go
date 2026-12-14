@@ -714,7 +714,7 @@ func newReadyAgyTestAgent(t *testing.T) *ACPAgent {
 func agyCapabilityPayload(image bool) json.RawMessage {
 	return json.RawMessage(fmt.Sprintf(
 		`{"protocolVersion":1,"agentInfo":{"name":%q,"title":"Antigravity","version":"1.0.0"},`+
-			`"agentCapabilities":{"sessionCapabilities":{"list":{},"resume":{}},"promptCapabilities":{"image":%t}}}`,
+			`"agentCapabilities":{"sessionCapabilities":{"list":{},"resume":{},"load":{}},"promptCapabilities":{"image":%t}}}`,
 		agyACPAgentName, image,
 	))
 }

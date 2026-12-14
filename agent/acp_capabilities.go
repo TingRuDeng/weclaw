@@ -28,6 +28,7 @@ type acpPromptCapabilitySnapshot struct {
 type acpSessionCapabilitySnapshot struct {
 	List   bool
 	Resume bool
+	Load   bool
 }
 
 // cacheAndValidateACPCapabilities 解析并缓存标准 ACP initialize 能力声明。
@@ -178,8 +179,14 @@ func parseACPCapabilitySnapshot(result json.RawMessage) (acpCapabilitySnapshot, 
 	return acpCapabilitySnapshot{
 		ProtocolVersion: initialized.ProtocolVersion,
 		AgentInfo:       initialized.AgentInfo,
-		Session:         session,
-		Prompt:          acpPromptCapabilitySnapshot{Image: initialized.AgentCapabilities.Prompt.Image},
+		Session: acpSessionCapabilitySnapshot{
+			List:   session.List,
+			Resume: session.Resume,
+			Load: session.Load ||
+				initialized.AgentCapabilities.LoadSession ||
+				initialized.AgentCapabilities.LoadSessionSnake,
+		},
+		Prompt: acpPromptCapabilitySnapshot{Image: initialized.AgentCapabilities.Prompt.Image},
 	}, nil
 }
 
@@ -198,7 +205,11 @@ func parseACPSessionCapabilities(raw json.RawMessage, fallback json.RawMessage) 
 	if err != nil {
 		return acpSessionCapabilitySnapshot{}, err
 	}
-	return acpSessionCapabilitySnapshot{List: list, Resume: resume}, nil
+	load, err := parseOptionalACPObjectCapability(source.Load, "agentCapabilities.sessionCapabilities.load")
+	if err != nil {
+		return acpSessionCapabilitySnapshot{}, err
+	}
+	return acpSessionCapabilitySnapshot{List: list, Resume: resume, Load: load}, nil
 }
 
 // decodeACPSessionCapabilities 只接受 JSON object，显式 null 视为未声明。
@@ -231,6 +242,15 @@ func parseACPObjectCapability(raw json.RawMessage, path string) (bool, error) {
 		return false, fmt.Errorf("%s 必须是 JSON object", path)
 	}
 	return true, nil
+}
+
+// parseOptionalACPObjectCapability 将缺失或显式 null 视为未声明；其他非
+// object 值仍 fail-closed，避免把错误的能力声明误判为支持。
+func parseOptionalACPObjectCapability(raw json.RawMessage, path string) (bool, error) {
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return false, nil
+	}
+	return parseACPObjectCapability(raw, path)
 }
 
 // validateClaudeACPCapabilities 阻止缺少目录或恢复能力的 Claude adapter 启动。

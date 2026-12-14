@@ -130,6 +130,7 @@ type ACPAgent struct {
 	// notifications channel for session/update events
 	notifyMu                sync.Mutex
 	notifyCh                map[string]chan *sessionUpdate // sessionID -> channel
+	loadReplayObservers     map[string]*acpLoadReplayObserver
 	turnCh                  map[string]chan *codexTurnEvent
 	turnObservers           map[string]map[uint64]*codexTurnObserverMailbox
 	turnObserverNext        uint64

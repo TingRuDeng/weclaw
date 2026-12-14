@@ -34,6 +34,16 @@ func (a *ACPAgent) handleSessionUpdateAt(params json.RawMessage, sequence uint64
 		}
 	}
 
+	a.notifyMu.Lock()
+	observer, replaying := a.loadReplayObservers[p.SessionID]
+	a.notifyMu.Unlock()
+	if replaying {
+		if observer != nil && observer.fn != nil {
+			observer.fn(&p.Update)
+		}
+		return
+	}
+
 	// Only log non-streaming events (skip chunks to reduce noise)
 	switch p.Update.SessionUpdate {
 	case "agent_message_chunk", "agent_thought_chunk":
@@ -53,4 +63,44 @@ func (a *ACPAgent) handleSessionUpdateAt(params json.RawMessage, sequence uint64
 			log.Printf("[acp] notification channel full, dropping update (session=%s)", p.SessionID)
 		}
 	}
+}
+
+// acpLoadReplayObserver 用唯一指针身份保护注销，避免旧事务误删后来者。
+type acpLoadReplayObserver struct {
+	fn func(*sessionUpdate)
+}
+
+// registerLoadReplayObserver 让 session/load 的回放事件绕过有界实时通道，
+// 同步交给单次 load 事务的归约器。实时 prompt 通道或另一回放存在时拒绝注册。
+func (a *ACPAgent) registerLoadReplayObserver(
+	sessionID string,
+	observer func(*sessionUpdate),
+) (func(), bool) {
+	a.notifyMu.Lock()
+	if _, exists := a.notifyCh[sessionID]; exists {
+		a.notifyMu.Unlock()
+		return nil, false
+	}
+	if _, exists := a.turnCh[sessionID]; exists {
+		a.notifyMu.Unlock()
+		return nil, false
+	}
+	if _, replaying := a.loadReplayObservers[sessionID]; replaying {
+		a.notifyMu.Unlock()
+		return nil, false
+	}
+	if a.loadReplayObservers == nil {
+		a.loadReplayObservers = make(map[string]*acpLoadReplayObserver)
+	}
+	entry := &acpLoadReplayObserver{fn: observer}
+	a.loadReplayObservers[sessionID] = entry
+	a.notifyMu.Unlock()
+	unregister := func() {
+		a.notifyMu.Lock()
+		if a.loadReplayObservers[sessionID] == entry {
+			delete(a.loadReplayObservers, sessionID)
+		}
+		a.notifyMu.Unlock()
+	}
+	return unregister, true
 }

@@ -110,6 +110,7 @@ func buildACPAgent(cfg ACPAgentConfig, options acpAgentOptions) *ACPAgent {
 		claudeSessionTitles:        make(map[string]claudeSessionTitleState),
 		claudeCommandChanged:       make(chan struct{}),
 		notifyCh:                   make(map[string]chan *sessionUpdate),
+		loadReplayObservers:        make(map[string]*acpLoadReplayObserver),
 		turnCh:                     make(map[string]chan *codexTurnEvent),
 		turnObservers:              make(map[string]map[uint64]*codexTurnObserverMailbox),
 		pendingTurnInteractions:    make(map[string]map[string]*codexTurnEvent),

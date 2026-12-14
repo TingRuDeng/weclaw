@@ -37,6 +37,9 @@ type fakeAgyAgent struct {
 	chatEntered      chan struct{}
 	chatBlock        <-chan struct{}
 	newSessionHook   func()
+	historyHook      func()
+	latestReply      string
+	historyCalls     []agyHistoryCall
 	enteredOnce      sync.Once
 	clearCalls       int
 }
@@ -61,6 +64,11 @@ type agyChatCall struct {
 	conversationID string
 	text           string
 	images         int
+}
+
+type agyHistoryCall struct {
+	conversationID string
+	sessionID      string
 }
 
 func newFakeAgyAgent() *fakeAgyAgent {
@@ -168,6 +176,22 @@ func (f *fakeAgyAgent) UseAgySession(_ context.Context, conversationID string, s
 		}
 	}
 	return nil
+}
+
+func (f *fakeAgyAgent) UseAgySessionWithLatestReply(ctx context.Context, conversationID string, sessionID string) (string, error) {
+	f.mu.Lock()
+	f.historyCalls = append(f.historyCalls, agyHistoryCall{
+		conversationID: conversationID, sessionID: sessionID,
+	})
+	reply, hook := f.latestReply, f.historyHook
+	f.mu.Unlock()
+	if err := f.UseAgySession(ctx, conversationID, sessionID); err != nil {
+		return "", err
+	}
+	if hook != nil {
+		hook()
+	}
+	return reply, nil
 }
 
 func (f *fakeAgyAgent) CurrentAgySession(conversationID string) (string, bool) {
@@ -286,6 +310,12 @@ func (f *fakeAgyAgent) useCallsSnapshot() []agyUseCall {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]agyUseCall(nil), f.useCalls...)
+}
+
+func (f *fakeAgyAgent) historyCallsSnapshot() []agyHistoryCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]agyHistoryCall(nil), f.historyCalls...)
 }
 
 func (f *fakeAgyAgent) newCallsSnapshot() []agyNewCall {

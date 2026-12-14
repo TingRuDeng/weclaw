@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -291,6 +292,109 @@ func (a *ACPAgent) UseAgySession(ctx context.Context, conversationID string, ses
 		sessionID: selected.ID, cwd: selected.LocalCwd, protocolCwd: selected.ProtocolCwd,
 	}
 	return a.commitBindingIntent(conversationID, revision, commit)
+}
+
+// UseAgySessionWithLatestReply 通过标准 ACP session/load 绑定会话，并在
+// 回放期间归约最新一轮助手最终答复。任何失败都不提交绑定或返回正文。
+func (a *ACPAgent) UseAgySessionWithLatestReply(
+	ctx context.Context,
+	conversationID string,
+	sessionID string,
+) (string, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return "", fmt.Errorf("sessionId 不能为空")
+	}
+	revision := a.beginBindingIntent(conversationID)
+	sessions, err := a.ListAgySessions(ctx)
+	if err != nil {
+		return "", err
+	}
+	selected, ok := findACPSessionEntry(sessions, sessionID)
+	if !ok {
+		return "", fmt.Errorf("session/list 中不存在 sessionId %q", sessionID)
+	}
+	if !a.acpCapabilitiesSnapshot().Session.Load {
+		return "", a.UseAgySession(ctx, conversationID, sessionID)
+	}
+
+	a.claudeHostControlMu.Lock()
+	collector := &agyReplayLatestReplyCollector{}
+	unregister, ok := a.registerLoadReplayObserver(selected.ID, collector.Observe)
+	if !ok {
+		a.claudeHostControlMu.Unlock()
+		return "", a.UseAgySession(ctx, conversationID, sessionID)
+	}
+	defer a.claudeHostControlMu.Unlock()
+	defer unregister()
+
+	params := acpSessionResumeParams{
+		SessionID: selected.ID, Cwd: selected.ProtocolCwd, McpServers: []interface{}{},
+	}
+	result, sequence, err := a.rpcWithSequence(ctx, "session/load", params)
+	if err != nil {
+		return "", fmt.Errorf("session/load 失败: %w", err)
+	}
+	if err := validateACPObjectResult(result, "session/load"); err != nil {
+		return "", err
+	}
+	if err := a.cacheAgySessionConfigResult(selected.ID, "session/load", result, sequence); err != nil {
+		return "", err
+	}
+	a.markManagedACPSessionLoaded(selected.ID, selected.ProtocolCwd)
+	commit := conversationBindingCommit{
+		sessionID: selected.ID, cwd: selected.LocalCwd, protocolCwd: selected.ProtocolCwd,
+	}
+	if err := a.commitBindingIntent(conversationID, revision, commit); err != nil {
+		return "", err
+	}
+	return collector.LatestReply(), nil
+}
+
+// agyReplayLatestReplyCollector 以不累积历史的方式消费 session/load 的无界回放流。
+// 它只保留最新 user turn 当前工具段之后的助手文本；工具后没有新文本时，
+// lastTurnReply 会保留工具前旁白，避免丢失唯一可见答复。
+type agyReplayLatestReplyCollector struct {
+	mu             sync.Mutex
+	currentSegment strings.Builder
+	lastTurnReply  string
+}
+
+func (c *agyReplayLatestReplyCollector) Observe(update *sessionUpdate) {
+	if update == nil {
+		return
+	}
+	switch update.SessionUpdate {
+	case "user_message_chunk":
+		c.mu.Lock()
+		c.currentSegment.Reset()
+		c.lastTurnReply = ""
+		c.mu.Unlock()
+	case "agent_message_chunk":
+		var content struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if len(update.Content) == 0 || json.Unmarshal(update.Content, &content) != nil {
+			return
+		}
+		if (content.Type != "" && content.Type != "text") || content.Text == "" {
+			return
+		}
+		c.mu.Lock()
+		c.currentSegment.WriteString(content.Text)
+		c.lastTurnReply = strings.TrimSpace(c.currentSegment.String())
+		c.mu.Unlock()
+	case "tool_call", "tool_call_update":
+		c.mu.Lock()
+		c.currentSegment.Reset()
+		c.mu.Unlock()
+	}
+}
+
+func (c *agyReplayLatestReplyCollector) LatestReply() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastTurnReply
 }
 
 // reusableClaudeSession reports whether this process-resident ClaudeHost has

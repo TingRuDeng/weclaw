@@ -15,6 +15,7 @@ const (
 
 var (
 	_ AgyACPSessionAgent        = (*ACPAgent)(nil)
+	_ AgyACPSessionHistoryAgent = (*ACPAgent)(nil)
 	_ AgyACPSessionRestoreAgent = (*ACPAgent)(nil)
 	_ AgyACPModelAgent          = (*ACPAgent)(nil)
 )
@@ -242,14 +243,19 @@ func (a *ACPAgent) cacheAgySessionConfigAt(sessionID string, options []acpSessio
 }
 
 func (a *ACPAgent) cacheAgyResumeConfig(sessionID string, result json.RawMessage, sequence uint64) error {
+	return a.cacheAgySessionConfigResult(sessionID, "session/resume", result, sequence)
+}
+
+// cacheAgySessionConfigResult 缓存 session/resume 或 session/load 返回的完整配置。
+func (a *ACPAgent) cacheAgySessionConfigResult(sessionID string, method string, result json.RawMessage, sequence uint64) error {
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(result, &envelope); err != nil || envelope == nil {
-		return fmt.Errorf("session/resume result 必须是非 null JSON object")
+		return fmt.Errorf("%s result 必须是非 null JSON object", method)
 	}
 	if _, exists := envelope["configOptions"]; !exists {
-		return fmt.Errorf("session/resume 响应缺少完整 configOptions")
+		return fmt.Errorf("%s 响应缺少完整 configOptions", method)
 	}
-	options, err := requireClaudeConfigOptions(result, "session/resume")
+	options, err := requireClaudeConfigOptions(result, method)
 	if err != nil {
 		return err
 	}

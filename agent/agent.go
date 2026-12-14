@@ -368,6 +368,11 @@ type AgyACPSessionAgent interface {
 	NewAgySession(ctx context.Context, conversationID string, localCwd string) (string, error)
 }
 
+// AgyACPSessionHistoryAgent 通过标准 ACP session/load 绑定会话并返回最新已落盘答复。
+type AgyACPSessionHistoryAgent interface {
+	UseAgySessionWithLatestReply(ctx context.Context, conversationID string, sessionID string) (string, error)
+}
+
 // AgyACPSessionRestoreAgent 供分片 2 在重启后恢复 pending_resume 绑定。
 type AgyACPSessionRestoreAgent interface {
 	RestoreAgySessionBinding(conversationID string, sessionID string, protocolCwd string) error

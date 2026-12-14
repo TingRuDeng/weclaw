@@ -17,7 +17,22 @@ import (
 const (
 	agyBindingRevisionMetadataKey = "agy_binding_revision"
 	agySessionIDMetadataKey       = "agy_session_id"
+	agyLatestReplyMaxRunes        = 6000
+	agyLatestReplyTruncatedSuffix = "\n……（回复较长已截断）"
 )
+
+// formatAgyLatestReplyPreview 去掉首尾空白，并按 UTF-8 rune 边界限制长度。
+func formatAgyLatestReplyPreview(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	runes := []rune(text)
+	if len(runes) <= agyLatestReplyMaxRunes {
+		return text
+	}
+	return string(runes[:agyLatestReplyMaxRunes]) + agyLatestReplyTruncatedSuffix
+}
 
 // validateAgyCardMetadata 拒绝缺少目标或绑定已变化的过期 Agy 卡片。
 func validateAgyCardMetadata(msg platform.IncomingMessage, binding agySessionBinding) bool {
@@ -671,10 +686,23 @@ func (h *Handler) handleAgySwitch(req agySessionCommandRequest, target string) s
 	}
 	h.clearAgyRuntimeSession(req)
 	conversationID := buildAgyConversationID(req.routeUserID, req.agentName)
-	if err := sessionAgent.UseAgySession(req.ctx, conversationID, selected.ID); err != nil {
+	var latestReply string
+	var switchErr error
+	if _, targetBusy := h.activeTask(agySessionExecutionKey(selected.ID)); !targetBusy {
+		if historyAgent, ok := req.agent.(agent.AgyACPSessionHistoryAgent); ok {
+			latestReply, switchErr = historyAgent.UseAgySessionWithLatestReply(
+				req.ctx, conversationID, selected.ID,
+			)
+		} else {
+			switchErr = sessionAgent.UseAgySession(req.ctx, conversationID, selected.ID)
+		}
+	} else {
+		switchErr = sessionAgent.UseAgySession(req.ctx, conversationID, selected.ID)
+	}
+	if switchErr != nil {
 		h.clearAgyRuntimeSession(req)
 		return h.rollbackAgyBinding(binding.BindingKey, binding.Revision, oldBinding, hadOldBinding,
-			"切换 Agy 会话失败："+friendlyAgentError(err))
+			"切换 Agy 会话失败："+friendlyAgentError(switchErr))
 	}
 	if !h.agyCommandAuthorized(req) {
 		h.clearAgyRuntimeSession(req)
@@ -694,7 +722,11 @@ func (h *Handler) handleAgySwitch(req agySessionCommandRequest, target string) s
 		return h.rollbackAgyBinding(binding.BindingKey, committedRevision, oldBinding, hadOldBinding,
 			"保存窗口默认 Agent 失败："+friendlyAgentError(err))
 	}
-	return "已切换 Agy 会话：" + firstNonBlank(selected.Title, selected.ID)
+	reply := "已切换 Agy 会话：" + firstNonBlank(selected.Title, selected.ID)
+	if preview := formatAgyLatestReplyPreview(latestReply); preview != "" {
+		reply += "\n\n最近答复：\n" + preview
+	}
+	return reply
 }
 
 // agyCommandAuthorized 在 Agy 控制命令的 RPC 前后复核账号授权。
