@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/TingRuDeng/weclaw/config"
 )
 
 // TestFeishuMessageAgeChangeRequiresRestart 验证运行时参数变化不会被误报为热加载完成。

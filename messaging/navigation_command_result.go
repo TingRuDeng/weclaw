@@ -1,6 +1,6 @@
 package messaging
 
-import "github.com/fastclaw-ai/weclaw/platform"
+import "github.com/TingRuDeng/weclaw/platform"
 
 // navigationCommandResult 显式区分命令文本与是否允许展示导航卡片。
 type navigationCommandResult struct {

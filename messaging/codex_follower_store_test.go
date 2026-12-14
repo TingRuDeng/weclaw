@@ -3,8 +3,8 @@ package messaging
 import (
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/platform"
-	"github.com/fastclaw-ai/weclaw/platform/platformtest"
+	"github.com/TingRuDeng/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform/platformtest"
 )
 
 type codexFollowerRouteReplier struct {

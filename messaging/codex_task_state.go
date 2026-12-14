@@ -1,6 +1,6 @@
 package messaging
 
-import "github.com/fastclaw-ai/weclaw/agent"
+import "github.com/TingRuDeng/weclaw/agent"
 
 type codexTaskPhase string
 

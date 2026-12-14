@@ -4,7 +4,7 @@ import (
 	"context"
 	"net/http"
 
-	"github.com/fastclaw-ai/weclaw/internal/remotefetch"
+	"github.com/TingRuDeng/weclaw/internal/remotefetch"
 )
 
 // downloadFile 使用共享远程下载器获取消息附件，保留 messaging 的内容类型推断逻辑。

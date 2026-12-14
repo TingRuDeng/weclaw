@@ -7,7 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/observability"
+	"github.com/TingRuDeng/weclaw/observability"
 )
 
 type traceQueryStub struct {

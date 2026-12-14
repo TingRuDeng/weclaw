@@ -6,8 +6,8 @@ import (
 	"log"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 // handleModePlatformCommand 为飞书无参数 /mode 提供选择卡；共享窗口按真实操作者隔离 YOLO。

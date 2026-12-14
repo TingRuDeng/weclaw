@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"reflect"
 
-	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/TingRuDeng/weclaw/config"
 )
 
 // secretMask 表示"该密钥保持不变"。读取时密钥被替换为该值，写回时该值表示沿用原密钥。

@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 // 1. 群聊任务控制命令不得拉起 Agy 子进程。

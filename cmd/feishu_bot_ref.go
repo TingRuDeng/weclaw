@@ -3,7 +3,7 @@ package cmd
 import (
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/TingRuDeng/weclaw/config"
 )
 
 // resolveFeishuBotName 将用户输入的内部 ID、展示名或别名解析为稳定的 bot name。

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/TingRuDeng/weclaw/config"
 )
 
 const doctorDependencyProbeTimeout = 10 * time.Second

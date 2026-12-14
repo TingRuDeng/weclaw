@@ -201,7 +201,7 @@ build_assets() {
     goarch="${target#*/}"
     output="$out_dir/weclaw_${goos}_${goarch}"
     CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
-      go build -trimpath -ldflags="-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=$TAG" -o "$output" .
+      go build -trimpath -ldflags="-s -w -X github.com/TingRuDeng/weclaw/cmd.Version=$TAG" -o "$output" .
 	done
 
 	# update 命令依赖 checksums.txt 校验资产完整性，本地和 Actions 产物必须保持同名格式。

@@ -6,7 +6,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/codexauth"
+	"github.com/TingRuDeng/weclaw/codexauth"
 )
 
 // ensureCodexAppServerStartedForTurn 修复 app-server 在仅 resume 后退出的场景：

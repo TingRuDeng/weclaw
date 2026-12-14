@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 // trySendAgyFeishuCards 渲染 `/agy ls`、翻页和工作空间导航卡片；其他命令保持文本。

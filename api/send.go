@@ -11,9 +11,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/fastclaw-ai/weclaw/messaging"
-	"github.com/fastclaw-ai/weclaw/observability"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/messaging"
+	"github.com/TingRuDeng/weclaw/observability"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 const maxSendRequestBytes = 1 * 1024 * 1024

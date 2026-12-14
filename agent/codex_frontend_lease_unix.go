@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"syscall"
 
-	"github.com/fastclaw-ai/weclaw/config"
-	"github.com/fastclaw-ai/weclaw/internal/securefile"
+	"github.com/TingRuDeng/weclaw/config"
+	"github.com/TingRuDeng/weclaw/internal/securefile"
 )
 
 var (

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/TingRuDeng/weclaw/config"
 )
 
 func (h *Handler) renderFeishuIdentityViewsForAccount(title string, pendingOnly bool, accountID string) string {

@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/wechat"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/wechat"
 )
 
 const (

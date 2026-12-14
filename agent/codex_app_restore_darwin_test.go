@@ -11,7 +11,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/internal/securefile"
+	"github.com/TingRuDeng/weclaw/internal/securefile"
 )
 
 func TestRestoreCodexAppEnvironmentPreservesLaterUserChanges(t *testing.T) {

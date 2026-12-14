@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/TingRuDeng/weclaw/config"
 )
 
 func TestRunUsersApproveCodeWritesWechatAllowedUser(t *testing.T) {

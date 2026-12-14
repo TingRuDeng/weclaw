@@ -5,7 +5,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/agent"
 )
 
 type stoppableFakeAgent struct {

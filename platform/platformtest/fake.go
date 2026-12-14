@@ -4,7 +4,7 @@ import (
 	"context"
 	"sync"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 // Replier 是测试用回复器，记录业务层发出的所有回复意图。

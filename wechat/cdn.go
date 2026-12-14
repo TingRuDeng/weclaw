@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/ilink"
+	"github.com/TingRuDeng/weclaw/ilink"
 )
 
 const defaultCDNBaseURL = "https://novac2c.cdn.weixin.qq.com/c2c"

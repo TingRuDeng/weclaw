@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/platform"
-	"github.com/fastclaw-ai/weclaw/platform/platformtest"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform/platformtest"
 )
 
 // TestFeishuCodexShortNavigationKeepsCardState 验证短编号导航不会丢失结构化卡片状态。

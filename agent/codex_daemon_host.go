@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/codexauth"
+	"github.com/TingRuDeng/weclaw/codexauth"
 )
 
 const (

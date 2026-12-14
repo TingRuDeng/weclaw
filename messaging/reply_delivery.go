@@ -5,8 +5,8 @@ import (
 	"log"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/observability"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/observability"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 // sendReplyWithMedia sends a text reply and any extracted image URLs.

@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/ilink"
+	"github.com/TingRuDeng/weclaw/ilink"
 )
 
 type recordedCalls struct {

@@ -1,6 +1,6 @@
 package messaging
 
-import "github.com/fastclaw-ai/weclaw/agent"
+import "github.com/TingRuDeng/weclaw/agent"
 
 // bindCodexThreadActivityEvents 把 Agent 的 thread 状态变化收敛为
 // follower reconciler 的非阻塞唤醒。权威状态仍在调和中重新读取。

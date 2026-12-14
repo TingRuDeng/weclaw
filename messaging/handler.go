@@ -9,11 +9,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/config"
-	"github.com/fastclaw-ai/weclaw/internal/auththrottle"
-	"github.com/fastclaw-ai/weclaw/observability"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/config"
+	"github.com/TingRuDeng/weclaw/internal/auththrottle"
+	"github.com/TingRuDeng/weclaw/observability"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 // AgentFactory creates an agent by config name. Returns nil if the name is unknown.

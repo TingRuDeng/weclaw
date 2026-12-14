@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	feishuplatform "github.com/fastclaw-ai/weclaw/feishu"
-	"github.com/fastclaw-ai/weclaw/messaging"
+	feishuplatform "github.com/TingRuDeng/weclaw/feishu"
+	"github.com/TingRuDeng/weclaw/messaging"
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	contact "github.com/larksuite/oapi-sdk-go/v3/service/contact/v3"
 )

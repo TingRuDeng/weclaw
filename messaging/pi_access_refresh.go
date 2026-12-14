@@ -5,8 +5,8 @@ import (
 	"log"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 // detachUnauthorizedPiBindings 取消撤权窗口的 Pi 任务、交互和绑定。

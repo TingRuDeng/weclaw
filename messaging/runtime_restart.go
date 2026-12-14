@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/config"
-	"github.com/fastclaw-ai/weclaw/internal/securefile"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/config"
+	"github.com/TingRuDeng/weclaw/internal/securefile"
 )
 
 var ErrRuntimeRestartBlocked = errors.New("运行时重启条件不满足")

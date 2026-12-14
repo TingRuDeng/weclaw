@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 
-	"github.com/fastclaw-ai/weclaw/internal/securefile"
+	"github.com/TingRuDeng/weclaw/internal/securefile"
 )
 
 const writeLockFilename = ".write.lock"

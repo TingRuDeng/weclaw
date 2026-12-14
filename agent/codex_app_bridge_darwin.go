@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/internal/securefile"
+	"github.com/TingRuDeng/weclaw/internal/securefile"
 )
 
 func codexAppSharedBundlePath() string {

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/agent"
 )
 
 // TestApprovalChoiceLabelDistinguishesClaudeAllowScopes 验证 Claude 的持久授权和单次授权不会显示为相同文案。

@@ -8,7 +8,7 @@ import (
 	"os"
 	"syscall"
 
-	"github.com/fastclaw-ai/weclaw/internal/securefile"
+	"github.com/TingRuDeng/weclaw/internal/securefile"
 )
 
 type runtimeLock struct {

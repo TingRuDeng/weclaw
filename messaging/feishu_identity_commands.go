@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/config"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/config"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 const feishuIdentityCommandDeniedText = "当前账号未授权管理飞书用户身份，请将该身份加入当前机器人的 allowed_users。"

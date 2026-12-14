@@ -46,7 +46,7 @@ ai_summary:
 
 ## Key facts
 
-- 本仓库是 Go 单仓库，模块名在 `go.mod` 中声明为 `github.com/fastclaw-ai/weclaw`。
+- 本仓库是 Go 单仓库，模块名在 `go.mod` 中声明为 `github.com/TingRuDeng/weclaw`。
 - WeClaw 把微信个人号和飞书消息接入 AI Agent；业务层尽量通过 `platform` 抽象隔离平台差异。
 - `cmd/start.go` 负责启动命令、配置加载与预检；`cmd/start_runtime.go` 负责创建 `messaging.Handler`、Trace、HTTP API 与平台 registry，并管理排空和关闭顺序。
 - `messaging/handler.go` 是命令路由、会话、审批、进度、任务状态和 Agent 调用的主要业务入口。

@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/messaging"
+	"github.com/TingRuDeng/weclaw/messaging"
 )
 
 const maxTerminalOutboxRequestBytes = 4 * 1024

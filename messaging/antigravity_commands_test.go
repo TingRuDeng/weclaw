@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/internal/antigravity"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/internal/antigravity"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 func runAntigravityCommand(t *testing.T, h *Handler, client *antigravityFakeClient, msg platform.IncomingMessage, routeUserID, command string) *antigravityFakeReplier {

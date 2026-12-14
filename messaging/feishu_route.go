@@ -3,7 +3,7 @@ package messaging
 import (
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 // isLegacyFeishuGroupRouteKey 仅用于兼容未显式携带 RouteIsGroup 的旧持久化状态或旧入站测试消息。

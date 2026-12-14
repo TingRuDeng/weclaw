@@ -7,7 +7,7 @@ import (
 	"os"
 	"sync"
 
-	"github.com/fastclaw-ai/weclaw/internal/securefile"
+	"github.com/TingRuDeng/weclaw/internal/securefile"
 )
 
 const (

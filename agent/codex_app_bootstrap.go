@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/internal/securefile"
+	"github.com/TingRuDeng/weclaw/internal/securefile"
 )
 
 const codexAppToolsEnabledKey = "plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled="

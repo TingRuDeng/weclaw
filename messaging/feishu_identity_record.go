@@ -4,7 +4,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 func mergeOpenIDRecord(record feishuIdentityRecord, records map[string]feishuIdentityRecord, identity feishuIdentityCandidate) feishuIdentityRecord {

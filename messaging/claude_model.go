@@ -6,7 +6,7 @@ import (
 	"log"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/agent"
 )
 
 // handleClaudeModelCommand 处理 Claude 模型目录与新会话默认配置查询命令。

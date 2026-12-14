@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 type cardKitUpdateCall struct {

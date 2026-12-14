@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/internal/securefile"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/internal/securefile"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 const adminRestartNotificationFile = "admin-restart-notifications.json"

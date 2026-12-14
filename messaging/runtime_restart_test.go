@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/internal/securefile"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/internal/securefile"
 )
 
 func TestRecoverRuntimeRestartKeepsIncompleteOfflineForce(t *testing.T) {

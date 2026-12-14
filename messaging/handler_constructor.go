@@ -4,9 +4,9 @@ import (
 	"context"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/config"
-	"github.com/fastclaw-ai/weclaw/internal/auththrottle"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/config"
+	"github.com/TingRuDeng/weclaw/internal/auththrottle"
 )
 
 // NewHandler creates a new message handler.

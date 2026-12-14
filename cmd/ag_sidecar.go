@@ -10,7 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/fastclaw-ai/weclaw/internal/antigravity"
+	"github.com/TingRuDeng/weclaw/internal/antigravity"
 )
 
 var agSidecarSocket string

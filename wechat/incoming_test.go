@@ -3,8 +3,8 @@ package wechat
 import (
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/ilink"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/ilink"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 func TestIncomingFromWeixinText(t *testing.T) {

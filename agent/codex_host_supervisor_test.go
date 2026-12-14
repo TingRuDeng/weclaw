@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/codexauth"
+	"github.com/TingRuDeng/weclaw/codexauth"
 )
 
 func TestCodexHostSupervisorRejectsStalePIDIdentityAndLooseMetadata(t *testing.T) {

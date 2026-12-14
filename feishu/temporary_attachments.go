@@ -4,7 +4,7 @@ import (
 	"os"
 	"sync"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 // newTemporaryAttachmentCleanup 返回幂等清理函数，确保延迟分发和取消竞态不会重复处理。

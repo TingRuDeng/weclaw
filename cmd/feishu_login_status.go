@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/feishu"
+	"github.com/TingRuDeng/weclaw/feishu"
 )
 
 // runFeishuLogin 校验飞书凭证后保存到专用凭证文件，避免 secret 进入 config.json。

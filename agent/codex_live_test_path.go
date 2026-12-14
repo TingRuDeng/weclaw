@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/codexauth"
+	"github.com/TingRuDeng/weclaw/codexauth"
 )
 
 var errCodexLiveTestPathLeak = errors.New("Codex 配置引用了 WeClaw 真实协议测试临时目录")

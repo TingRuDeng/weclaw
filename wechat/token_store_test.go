@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/ilink"
-	"github.com/fastclaw-ai/weclaw/internal/accountstore"
+	"github.com/TingRuDeng/weclaw/ilink"
+	"github.com/TingRuDeng/weclaw/internal/accountstore"
 )
 
 func TestContextTokenStorePersistsAndLoads(t *testing.T) {

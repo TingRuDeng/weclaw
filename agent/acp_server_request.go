@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/observability"
+	"github.com/TingRuDeng/weclaw/observability"
 )
 
 const rpcMethodNotFound = -32601

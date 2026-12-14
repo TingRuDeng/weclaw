@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/config"
-	"github.com/fastclaw-ai/weclaw/messaging"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/config"
+	"github.com/TingRuDeng/weclaw/messaging"
 )
 
 func TestCommandsRefuseUnsupportedLegacyRuntimeEvenWithForce(t *testing.T) {

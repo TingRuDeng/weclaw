@@ -5,10 +5,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/config"
-	"github.com/fastclaw-ai/weclaw/platform"
-	"github.com/fastclaw-ai/weclaw/platform/platformtest"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/config"
+	"github.com/TingRuDeng/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform/platformtest"
 )
 
 func TestCodexUnboundMessageDoesNotOpenProgress(t *testing.T) {

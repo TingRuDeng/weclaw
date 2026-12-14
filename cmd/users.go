@@ -5,8 +5,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/config"
-	"github.com/fastclaw-ai/weclaw/messaging"
+	"github.com/TingRuDeng/weclaw/config"
+	"github.com/TingRuDeng/weclaw/messaging"
 	"github.com/spf13/cobra"
 )
 

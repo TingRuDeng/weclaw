@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/internal/securefile"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/internal/securefile"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 const maxWeChatAttachmentBytes int64 = 32 * 1024 * 1024

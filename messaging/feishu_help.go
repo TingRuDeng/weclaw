@@ -5,7 +5,7 @@ import (
 	"log"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 // handleFeishuHelpCommand 将飞书 /help 升级为分级按钮卡片，保留微信端文本帮助。

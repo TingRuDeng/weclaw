@@ -5,7 +5,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 func TestFakeReplierRecordsText(t *testing.T) {

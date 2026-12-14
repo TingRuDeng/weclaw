@@ -90,7 +90,7 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
         run: |
-          go build -trimpath -ldflags="-s -w -X github.com/fastclaw-ai/weclaw/cmd.Version=${{ steps.version.outputs.version }}" \
+          go build -trimpath -ldflags="-s -w -X github.com/TingRuDeng/weclaw/cmd.Version=${{ steps.version.outputs.version }}" \
             -o weclaw_${{ matrix.goos }}_${{ matrix.goarch }} .
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0

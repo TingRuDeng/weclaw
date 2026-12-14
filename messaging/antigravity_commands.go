@@ -10,8 +10,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/fastclaw-ai/weclaw/internal/antigravity"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/internal/antigravity"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 const (

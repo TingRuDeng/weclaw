@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/agent"
 )
 
 // fakeClaudeSessionCreateAgent 模拟真实 ACP：session/new 成功后会立即更新 conversation runtime。

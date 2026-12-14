@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/agent"
 )
 
 // reconcileInterruptedCodexTurn 仅通过原 thread 和 turn 的 rollout 核对待确认中断。

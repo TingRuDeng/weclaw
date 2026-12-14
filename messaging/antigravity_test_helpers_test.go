@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/internal/antigravity"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/internal/antigravity"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 type antigravityFakeClient struct {

@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/codexauth"
+	"github.com/TingRuDeng/weclaw/codexauth"
 )
 
 var errCodexProviderMigrationDeferred = fmt.Errorf("%w: Codex provider 迁移等待 Host 空闲", ErrCodexWriterBusy)

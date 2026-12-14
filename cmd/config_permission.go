@@ -7,7 +7,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/TingRuDeng/weclaw/config"
 	"github.com/spf13/cobra"
 )
 

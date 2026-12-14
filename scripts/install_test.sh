@@ -443,7 +443,7 @@ test_release_gate_runs_install_tests() {
     WECLAW_RELEASE_SOURCE_ONLY=1 source "$1/scripts/release.sh"
     go() {
       if [ "${1:-}" = "list" ]; then
-        printf "%s\n" "github.com/fastclaw-ai/weclaw"
+        printf "%s\n" "github.com/TingRuDeng/weclaw"
       fi
     }
     git() { :; }

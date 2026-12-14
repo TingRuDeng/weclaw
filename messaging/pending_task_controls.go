@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 	"github.com/google/uuid"
 )
 

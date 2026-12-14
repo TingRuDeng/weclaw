@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/messaging"
+	"github.com/TingRuDeng/weclaw/messaging"
 )
 
 func TestRunFeishuUsersListPrintsContactName(t *testing.T) {

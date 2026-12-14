@@ -12,10 +12,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/internal/auththrottle"
-	"github.com/fastclaw-ai/weclaw/messaging"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/internal/auththrottle"
+	"github.com/TingRuDeng/weclaw/messaging"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 func TestAPIHTTPServerHasSlowClientTimeouts(t *testing.T) {

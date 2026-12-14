@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/TingRuDeng/weclaw/config"
 )
 
 type fakeDoctorACPClient struct {

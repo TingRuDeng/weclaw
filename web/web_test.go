@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/ilink"
+	"github.com/TingRuDeng/weclaw/ilink"
 )
 
 func TestFrontendDoesNotRenderServerDataWithInnerHTML(t *testing.T) {

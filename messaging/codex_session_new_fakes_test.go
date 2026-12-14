@@ -5,7 +5,7 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/agent"
 )
 
 // fakeCodexSessionCreateAgent 模拟 ResetSession 会先改变 ACP mapping 的创建语义。

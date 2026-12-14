@@ -12,7 +12,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/TingRuDeng/weclaw/config"
 )
 
 func localUpdateFixture(t *testing.T, version string) (string, string, []byte) {

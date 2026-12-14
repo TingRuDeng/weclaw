@@ -8,7 +8,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/internal/auththrottle"
+	"github.com/TingRuDeng/weclaw/internal/auththrottle"
 )
 
 func (s *Server) authorizeRead(w http.ResponseWriter, r *http.Request) bool {

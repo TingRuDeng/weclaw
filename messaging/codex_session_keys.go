@@ -4,7 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 // isWeChatUserRoute 判断 routeUserID 是否属于指定微信发送者的私聊路由（兼容旧单账号与多账号格式）。

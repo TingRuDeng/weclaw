@@ -8,8 +8,8 @@ import (
 	"os"
 	"os/exec"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/config"
 	"github.com/spf13/cobra"
 )
 

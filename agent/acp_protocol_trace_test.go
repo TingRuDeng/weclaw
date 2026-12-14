@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/observability"
+	"github.com/TingRuDeng/weclaw/observability"
 )
 
 type protocolTraceCapture struct {

@@ -14,9 +14,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/codexauth"
-	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/codexauth"
+	"github.com/TingRuDeng/weclaw/config"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )

@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/agent"
 )
 
 func TestLazyDefaultAgentSelectionDoesNotStartRuntime(t *testing.T) {

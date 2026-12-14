@@ -12,14 +12,14 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/api"
-	"github.com/fastclaw-ai/weclaw/config"
-	"github.com/fastclaw-ai/weclaw/ilink"
-	"github.com/fastclaw-ai/weclaw/internal/antigravity"
-	"github.com/fastclaw-ai/weclaw/messaging"
-	"github.com/fastclaw-ai/weclaw/observability"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/api"
+	"github.com/TingRuDeng/weclaw/config"
+	"github.com/TingRuDeng/weclaw/ilink"
+	"github.com/TingRuDeng/weclaw/internal/antigravity"
+	"github.com/TingRuDeng/weclaw/messaging"
+	"github.com/TingRuDeng/weclaw/observability"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 type startRuntime struct {

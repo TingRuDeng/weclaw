@@ -3,7 +3,7 @@ package messaging
 import (
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/TingRuDeng/weclaw/config"
 )
 
 type feishuIdentityAuthorization struct {

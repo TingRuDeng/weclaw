@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/platform"
-	"github.com/fastclaw-ai/weclaw/platform/platformtest"
+	"github.com/TingRuDeng/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform/platformtest"
 )
 
 // TestResolveCwdPathReturnsCanonicalPath 验证工作目录校验后使用真实路径而不是符号链接入口。

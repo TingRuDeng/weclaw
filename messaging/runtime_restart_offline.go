@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/agent"
 )
 
 // ErrOfflineRuntimeRestartIncomplete 表示已记录强制停止意图，不能恢复旧二进制绕过启动门禁。

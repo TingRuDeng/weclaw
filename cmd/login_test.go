@@ -3,8 +3,8 @@ package cmd
 import (
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/config"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/config"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 func TestEnableWeChatPlatformPersistsExplicitSelection(t *testing.T) {

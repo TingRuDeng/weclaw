@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/agent"
 )
 
 func TestCommitCodexFirstTurnReplacementUpdatesSelectionAndActiveTask(t *testing.T) {

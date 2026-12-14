@@ -6,10 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/config"
-	"github.com/fastclaw-ai/weclaw/platform"
-	"github.com/fastclaw-ai/weclaw/wechat"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/config"
+	"github.com/TingRuDeng/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/wechat"
 )
 
 func TestSendToNamedCodexUsesWorkspaceConversationAndRecordsThread(t *testing.T) {

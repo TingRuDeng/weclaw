@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/codexauth"
+	"github.com/TingRuDeng/weclaw/codexauth"
 )
 
 func TestNativeCodexSelectionDoesNotDependOnAppOrStandalonePresence(t *testing.T) {

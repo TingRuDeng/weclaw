@@ -6,8 +6,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/fastclaw-ai/weclaw/ilink"
-	"github.com/fastclaw-ai/weclaw/wechat"
+	"github.com/TingRuDeng/weclaw/ilink"
+	"github.com/TingRuDeng/weclaw/wechat"
 	"github.com/spf13/cobra"
 )
 

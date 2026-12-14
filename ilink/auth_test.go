@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/internal/accountstore"
+	"github.com/TingRuDeng/weclaw/internal/accountstore"
 )
 
 type failingQRStatusClient struct {

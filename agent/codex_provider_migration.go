@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/internal/securefile"
+	"github.com/TingRuDeng/weclaw/internal/securefile"
 )
 
 var codexProviderTokenPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)

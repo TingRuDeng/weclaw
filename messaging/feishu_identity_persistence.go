@@ -6,7 +6,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/internal/securefile"
+	"github.com/TingRuDeng/weclaw/internal/securefile"
 )
 
 func (s *feishuIdentityStore) load() {

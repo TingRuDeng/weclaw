@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/config"
-	"github.com/fastclaw-ai/weclaw/feishu"
-	"github.com/fastclaw-ai/weclaw/ilink"
-	"github.com/fastclaw-ai/weclaw/messaging"
+	"github.com/TingRuDeng/weclaw/config"
+	"github.com/TingRuDeng/weclaw/feishu"
+	"github.com/TingRuDeng/weclaw/ilink"
+	"github.com/TingRuDeng/weclaw/messaging"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )

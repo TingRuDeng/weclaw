@@ -3,7 +3,7 @@ package feishu
 import (
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 func TestTaskControlChoiceCarriesTokenThroughCardAction(t *testing.T) {

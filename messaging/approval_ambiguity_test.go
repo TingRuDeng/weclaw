@@ -4,9 +4,9 @@ import (
 	"context"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/platform"
-	"github.com/fastclaw-ai/weclaw/platform/platformtest"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform/platformtest"
 )
 
 // TestAmbiguousApprovalTextPromptsForCardSelection 验证文本同时匹配多个审批时不会进入普通消息流程。

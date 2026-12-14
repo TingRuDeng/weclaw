@@ -1,4 +1,4 @@
-module github.com/fastclaw-ai/weclaw
+module github.com/TingRuDeng/weclaw
 
 go 1.26.12
 

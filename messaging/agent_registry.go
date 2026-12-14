@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/agent"
 )
 
 // agentStartState 合并同名 agent 的并发启动请求，避免重复拉起外部进程。

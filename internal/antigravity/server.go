@@ -17,7 +17,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/internal/securefile"
+	"github.com/TingRuDeng/weclaw/internal/securefile"
 )
 
 // ServerOptions configures a sidecar instance. Zero values resolve from the

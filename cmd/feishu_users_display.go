@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/messaging"
+	"github.com/TingRuDeng/weclaw/messaging"
 )
 
 // printFeishuIdentityNameWarnings 把可恢复的通讯录查询失败压缩为手动补全提示。

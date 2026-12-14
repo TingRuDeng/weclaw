@@ -5,8 +5,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 // buildStatus 返回用户默认路由的运行状态，供无平台上下文的本地调用使用。

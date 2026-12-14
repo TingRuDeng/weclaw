@@ -4,8 +4,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/ilink"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/ilink"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 // ShouldDispatchWeixinMessage 判断微信入站消息是否应进入业务层，过滤自身回显和非完成态消息。

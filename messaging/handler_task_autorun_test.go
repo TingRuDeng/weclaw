@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/config"
-	"github.com/fastclaw-ai/weclaw/platform"
-	"github.com/fastclaw-ai/weclaw/wechat"
+	"github.com/TingRuDeng/weclaw/config"
+	"github.com/TingRuDeng/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/wechat"
 )
 
 func TestPendingGuideRunsAutomaticallyAfterPreviousTaskFails(t *testing.T) {

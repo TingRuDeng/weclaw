@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/agent"
 )
 
 // renderCodexQuota 查询并渲染 Codex 账号额度。

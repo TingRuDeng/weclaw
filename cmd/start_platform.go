@@ -8,11 +8,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/config"
-	feishuplatform "github.com/fastclaw-ai/weclaw/feishu"
-	"github.com/fastclaw-ai/weclaw/ilink"
-	"github.com/fastclaw-ai/weclaw/platform"
-	"github.com/fastclaw-ai/weclaw/wechat"
+	"github.com/TingRuDeng/weclaw/config"
+	feishuplatform "github.com/TingRuDeng/weclaw/feishu"
+	"github.com/TingRuDeng/weclaw/ilink"
+	"github.com/TingRuDeng/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/wechat"
 )
 
 var feishuStateFileUnsafeChars = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)

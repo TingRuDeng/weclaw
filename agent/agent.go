@@ -9,7 +9,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/TingRuDeng/weclaw/config"
 )
 
 // ErrAgentSessionNotBound 表示当前消息窗口尚未绑定可继续的 Agent 会话。

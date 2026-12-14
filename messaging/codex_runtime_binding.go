@@ -7,7 +7,7 @@ import (
 	"log"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/agent"
 )
 
 type codexRuntimeResolution struct {

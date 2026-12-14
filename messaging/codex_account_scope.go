@@ -3,7 +3,7 @@ package messaging
 import (
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 // isPrivatePlatformMessage 只把可证明为私聊的窗口用于主机级控制命令。

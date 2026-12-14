@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/internal/remotefetch"
+	"github.com/TingRuDeng/weclaw/internal/remotefetch"
 )
 
 func TestExtractImageURLs(t *testing.T) {

@@ -3,8 +3,8 @@ package messaging
 import (
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/config"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/config"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 func (h *Handler) handleProgressCommand(trimmed string) string {

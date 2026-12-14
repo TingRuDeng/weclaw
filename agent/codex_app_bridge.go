@@ -18,8 +18,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/codexauth"
-	"github.com/fastclaw-ai/weclaw/internal/securefile"
+	"github.com/TingRuDeng/weclaw/codexauth"
+	"github.com/TingRuDeng/weclaw/internal/securefile"
 	"github.com/gorilla/websocket"
 )
 

@@ -5,8 +5,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/observability"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/observability"
 )
 
 const maxUserVisibleAgentErrorRunes = 800

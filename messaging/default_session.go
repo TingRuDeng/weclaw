@@ -6,8 +6,8 @@ import (
 	"log"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 // switchDefault 切换当前消息会话的默认 Agent，并在目标 Agent 可用后持久化选择。

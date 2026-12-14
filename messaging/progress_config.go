@@ -5,8 +5,8 @@ import (
 	"log"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/config"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/config"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 // SetProgressConfig 设置全局微信进度反馈配置。

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 )
 

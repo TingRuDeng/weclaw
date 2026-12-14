@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 // feishuDispatchSequencer 保证同一飞书窗口按 adapter 接收顺序进入业务层。

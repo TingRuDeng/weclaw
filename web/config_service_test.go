@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/config"
-	"github.com/fastclaw-ai/weclaw/feishu"
+	"github.com/TingRuDeng/weclaw/config"
+	"github.com/TingRuDeng/weclaw/feishu"
 )
 
 func boolPtr(b bool) *bool { return &b }

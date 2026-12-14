@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/fastclaw-ai/weclaw/ilink"
+	"github.com/TingRuDeng/weclaw/ilink"
 	"github.com/mdp/qrterminal/v3"
 )
 

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 func TestPrepareDetachFromReferenceUsesSynchronizationLanguage(t *testing.T) {

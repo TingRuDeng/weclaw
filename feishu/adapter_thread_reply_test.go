@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 

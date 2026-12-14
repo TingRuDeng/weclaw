@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/config"
-	"github.com/fastclaw-ai/weclaw/feishu"
+	"github.com/TingRuDeng/weclaw/config"
+	"github.com/TingRuDeng/weclaw/feishu"
 )
 
 // TestResolveFeishuMaxMessageAge 验证启动时正确解析默认、自定义和关闭值。

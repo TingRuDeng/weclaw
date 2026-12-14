@@ -5,7 +5,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/fastclaw-ai/weclaw/feishu"
+	"github.com/TingRuDeng/weclaw/feishu"
 	"github.com/spf13/cobra"
 )
 

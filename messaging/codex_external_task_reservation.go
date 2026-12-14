@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/observability"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/observability"
 )
 
 var errExternalCodexTaskReservationConflict = errors.New("当前窗口已有其他 Codex 活动任务")

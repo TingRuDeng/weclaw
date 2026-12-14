@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/agent"
 )
 
 // renderClaudeQuota 查询并渲染 Claude 账号额度。

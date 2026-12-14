@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/internal/auththrottle"
+	"github.com/TingRuDeng/weclaw/internal/auththrottle"
 )
 
 //go:embed static/*

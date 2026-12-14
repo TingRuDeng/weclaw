@@ -6,7 +6,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/codexauth"
+	"github.com/TingRuDeng/weclaw/codexauth"
 )
 
 // CodexCLILaunchOptions describes one interactive CLI frontend attached to the

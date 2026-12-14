@@ -11,8 +11,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/codexauth"
-	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/TingRuDeng/weclaw/codexauth"
+	"github.com/TingRuDeng/weclaw/config"
 )
 
 type cmdAccountKeyring struct {

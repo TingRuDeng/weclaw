@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/observability"
+	"github.com/TingRuDeng/weclaw/observability"
 )
 
 // readLoop reads NDJSON lines from stdout and dispatches to pending requests or notification channels.

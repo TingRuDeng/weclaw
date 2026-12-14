@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/agent"
 )
 
 type offlineRestartControllerFunc func(context.Context, func(agent.CodexRestartSnapshot) error, agent.CodexRestartOptions) (agent.CodexRestartSnapshot, error)

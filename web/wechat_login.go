@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/ilink"
+	"github.com/TingRuDeng/weclaw/ilink"
 	qr "rsc.io/qr"
 )
 

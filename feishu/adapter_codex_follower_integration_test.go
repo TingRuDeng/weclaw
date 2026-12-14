@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/messaging"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/messaging"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 type cardFollowerCodexAgent struct{}

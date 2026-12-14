@@ -3,7 +3,7 @@ package messaging
 import (
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/TingRuDeng/weclaw/config"
 )
 
 func TestFeishuIdentityAuthorizationDoesNotReuseAnotherBotsOpenID(t *testing.T) {

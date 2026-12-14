@@ -4,7 +4,7 @@ import (
 	"context"
 	"sync"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 type serializedReplier struct {

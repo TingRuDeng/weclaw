@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/TingRuDeng/weclaw/config"
 )
 
 // TestCompleteUpdateWithoutRestartDoesNotRunPreparedStart 验证普通更新只预检，不启动服务。

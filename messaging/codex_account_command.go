@@ -8,9 +8,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/agent"
-	"github.com/fastclaw-ai/weclaw/codexauth"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/codexauth"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 const codexAccountPermissionDenied = "Codex 账号是当前 WeClaw 主机的全局设置；只有当前平台或机器人已授权账号的私聊可以查看账号列表或切换。"

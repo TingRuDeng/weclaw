@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/feishu"
+	"github.com/TingRuDeng/weclaw/feishu"
 )
 
 const maxConfigBodyBytes = 1 << 20 // 1 MiB

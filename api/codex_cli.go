@@ -3,7 +3,7 @@ package api
 import (
 	"net/http"
 
-	"github.com/fastclaw-ai/weclaw/observability"
+	"github.com/TingRuDeng/weclaw/observability"
 )
 
 func (s *Server) handleCodexCLIPrepare(w http.ResponseWriter, r *http.Request) {

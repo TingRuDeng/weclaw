@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 func TestAgyBroadcastRejectsNonPrivateWithoutBlockingOtherAgents(t *testing.T) {

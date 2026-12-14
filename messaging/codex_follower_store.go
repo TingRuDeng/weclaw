@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 func codexFollowerFromAcquire(req codexSessionAcquireRequest) (*codexFrontendFollower, bool) {

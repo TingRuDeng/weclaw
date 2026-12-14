@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/codexauth"
+	"github.com/TingRuDeng/weclaw/codexauth"
 )
 
 // inspectCodexAccountStatus 对照 profile 索引、auth.json、Host 元数据和可选的

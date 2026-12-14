@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	weclawconfig "github.com/fastclaw-ai/weclaw/config"
-	"github.com/fastclaw-ai/weclaw/internal/securefile"
+	weclawconfig "github.com/TingRuDeng/weclaw/config"
+	"github.com/TingRuDeng/weclaw/internal/securefile"
 )
 
 const (

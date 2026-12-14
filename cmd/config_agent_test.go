@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/TingRuDeng/weclaw/config"
 )
 
 // TestRunConfigAgentMigratesLegacyClaude 验证旧 CLI 配置可在无法正常加载时原地迁移。

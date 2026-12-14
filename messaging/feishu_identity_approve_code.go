@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/internal/auththrottle"
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/internal/auththrottle"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 type feishuIdentityApproveCodeOptions struct {

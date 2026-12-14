@@ -5,7 +5,7 @@ import (
 	"log"
 	"strings"
 
-	"github.com/fastclaw-ai/weclaw/observability"
+	"github.com/TingRuDeng/weclaw/observability"
 )
 
 func (a *ACPAgent) handleCodexDelta(params json.RawMessage) {

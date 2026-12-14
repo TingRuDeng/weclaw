@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fastclaw-ai/weclaw/platform"
+	"github.com/TingRuDeng/weclaw/platform"
 )
 
 const adminCommandDeniedText = "当前账号未授权执行 WeClaw 管理命令，请将该身份加入当前平台或机器人 allowed_users。"

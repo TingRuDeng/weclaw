@@ -13,7 +13,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/fastclaw-ai/weclaw/web"
+	"github.com/TingRuDeng/weclaw/web"
 	"github.com/spf13/cobra"
 )
 
