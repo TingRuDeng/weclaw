@@ -494,7 +494,11 @@ func stepTranscriptLine(line []byte, offset int64, state *transcriptTaskState) (
 			Offset:     offset,
 		}}, true
 	case "ERROR_MESSAGE":
-		text := sanitizeTranscriptText(content, 200)
+		text := firstJSONString(raw, "error")
+		if strings.TrimSpace(text) == "" {
+			text = content
+		}
+		text = sanitizeTranscriptText(text, 200)
 		if text == "" {
 			text = "Antigravity 报告了一个错误"
 		}

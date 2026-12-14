@@ -118,6 +118,7 @@ type antigravityFakeStream struct {
 	opens       int
 	completed   string
 	failed      string
+	failures    int
 	detached    string
 	superseded  string
 	completeErr error
@@ -141,6 +142,7 @@ func (s *antigravityFakeStream) Fail(_ context.Context, errText string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failed = errText
+	s.failures++
 	return nil
 }
 
@@ -168,6 +170,12 @@ func (s *antigravityFakeStream) openCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.opens
+}
+
+func (s *antigravityFakeStream) failCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.failures
 }
 
 func (s *antigravityFakeStream) initialContent() string {

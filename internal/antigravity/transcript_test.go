@@ -138,21 +138,168 @@ func TestReadTranscriptFastFirstTurnAfterCreate(t *testing.T) {
 	}
 }
 
-func TestReadTranscriptSanitizesErrors(t *testing.T) {
+func TestReadTranscriptParsesAndSanitizesErrors(t *testing.T) {
+	longLine, err := json.Marshal(map[string]string{
+		"type": "ERROR_MESSAGE", "error": "token=abc\n" + strings.Repeat("x", 400),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, testCase := range []struct {
+		name         string
+		line         string
+		want         string
+		wantRunes    int
+		wantContains []string
+		wantMissing  []string
+	}{
+		{
+			name: "real retry error",
+			line: `{"type":"ERROR_MESSAGE","error":"API error (attempt 1): stream read failed: EOF"}`,
+			want: "API error (attempt 1): stream read failed: EOF",
+		},
+		{
+			name: "real non-retry error",
+			line: `{"type":"ERROR_MESSAGE","error":"permission denied: project unavailable"}`,
+			want: "permission denied: project unavailable",
+		},
+		{
+			name: "legacy content",
+			line: `{"type":"ERROR_MESSAGE","content":"legacy content error"}`,
+			want: "legacy content error",
+		},
+		{
+			name: "legacy text",
+			line: `{"type":"ERROR_MESSAGE","text":"legacy text error"}`,
+			want: "legacy text error",
+		},
+		{
+			name: "legacy message",
+			line: `{"type":"ERROR_MESSAGE","message":"legacy message error"}`,
+			want: "legacy message error",
+		},
+		{
+			name: "legacy response",
+			line: `{"type":"ERROR_MESSAGE","response":"legacy response error"}`,
+			want: "legacy response error",
+		},
+		{
+			name: "legacy nested content",
+			line: `{"type":"ERROR_MESSAGE","content":{"text":"nested content error"}}`,
+			want: "nested content error",
+		},
+		{
+			name: "error takes precedence over content",
+			line: `{"type":"ERROR_MESSAGE","error":"real error","content":"old error"}`,
+			want: "real error",
+		},
+		{
+			name:         "redacts and truncates to 200 runes",
+			line:         string(longLine),
+			wantRunes:    201,
+			wantContains: []string{"[redacted]"},
+			wantMissing:  []string{"abc", "\n"},
+		},
+		{
+			name: "falls back without error body",
+			line: `{"type":"ERROR_MESSAGE","error":"   ","content":""}`,
+			want: "Antigravity 报告了一个错误",
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "transcript.jsonl")
+			writeTranscript(t, path, testCase.line+"\n")
+			result, err := ReadTranscript(path, "", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(result.Events) != 1 || result.Events[0].Kind != EventError {
+				t.Fatalf("error events = %+v", result.Events)
+			}
+			got := result.Events[0].Text
+			if testCase.want != "" && got != testCase.want {
+				t.Fatalf("error text = %q, want %q", got, testCase.want)
+			}
+			if testCase.wantRunes > 0 && len([]rune(got)) != testCase.wantRunes {
+				t.Fatalf("error text has %d runes, want %d: %q", len([]rune(got)), testCase.wantRunes, got)
+			}
+			for _, want := range testCase.wantContains {
+				if !strings.Contains(got, want) {
+					t.Fatalf("error text %q missing %q", got, want)
+				}
+			}
+			for _, unwanted := range testCase.wantMissing {
+				if strings.Contains(got, unwanted) {
+					t.Fatalf("error text %q contains %q", got, unwanted)
+				}
+			}
+		})
+	}
+}
+
+func TestReadTranscriptEmitsEveryErrorBeforeReplyAndAdvancesCursor(t *testing.T) {
+	lines := []string{
+		"{\"type\":\"ERROR_MESSAGE\",\"error\":\"API error (attempt 1): EOF\"}\n",
+		"{\"type\":\"ERROR_MESSAGE\",\"error\":\"API error (attempt 2): timeout\"}\n",
+		"{\"type\":\"PLANNER_RESPONSE\",\"content\":\"recovered\"}\n",
+	}
 	path := filepath.Join(t.TempDir(), "transcript.jsonl")
-	writeTranscript(t, path, "{\"type\":\"ERROR_MESSAGE\",\"content\":\"token=abc\\n"+strings.Repeat("x", 400)+"\"}\n")
+	writeTranscript(t, path, lines...)
 	result, err := ReadTranscript(path, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Events) != 1 || result.Events[0].Kind != EventError {
-		t.Fatalf("error events = %+v", result.Events)
+	kinds := make([]string, 0, len(result.Events))
+	for _, event := range result.Events {
+		kinds = append(kinds, event.Kind)
 	}
-	if strings.Contains(result.Events[0].Text, "\n") || len([]rune(result.Events[0].Text)) > 201 {
-		t.Fatalf("error text is not a short single line: %q", result.Events[0].Text)
+	wantKinds := []string{EventError, EventError, EventReply}
+	if strings.Join(kinds, ",") != strings.Join(wantKinds, ",") {
+		t.Fatalf("event kinds = %v, want %v", kinds, wantKinds)
 	}
-	if strings.Contains(result.Events[0].Text, "abc") || !strings.Contains(result.Events[0].Text, "[redacted]") {
-		t.Fatalf("error text is not redacted: %q", result.Events[0].Text)
+	wantOffsets := []int64{0, int64(len(lines[0])), int64(len(lines[0]) + len(lines[1]))}
+	for index, want := range wantOffsets {
+		if result.Events[index].Offset != want {
+			t.Fatalf("event %d offset = %d, want %d", index, result.Events[index].Offset, want)
+		}
+	}
+	if result.Events[0].Text != "API error (attempt 1): EOF" ||
+		result.Events[1].Text != "API error (attempt 2): timeout" ||
+		result.Events[2].Text != "recovered" {
+		t.Fatalf("events = %+v", result.Events)
+	}
+	wantNextOffset := int64(len(strings.Join(lines, "")))
+	if result.NextOffset != wantNextOffset {
+		t.Fatalf("next offset = %d, want %d", result.NextOffset, wantNextOffset)
+	}
+	unchanged, err := ReadTranscript(path, result.NextFileID, result.NextOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unchanged.Events) != 0 {
+		t.Fatalf("cursor reread events = %+v, want none", unchanged.Events)
+	}
+
+	nextLine := "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"next\"}\n"
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(nextLine); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next, err := ReadTranscript(path, result.NextFileID, result.NextOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(next.Events) != 1 || next.Events[0].Kind != EventReply || next.Events[0].Text != "next" {
+		t.Fatalf("next events = %+v", next.Events)
+	}
+	if next.Events[0].Offset != wantNextOffset {
+		t.Fatalf("next event offset = %d, want %d", next.Events[0].Offset, wantNextOffset)
 	}
 }
 
