@@ -6,8 +6,10 @@ import (
 	"errors"
 	"log"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/TingRuDeng/weclaw/platform"
@@ -419,6 +421,12 @@ func TestFeishuWSClientDisablesSDKAutoReconnect(t *testing.T) {
 	if wrapper.autoReconnect {
 		t.Fatal("SDK auto reconnect must stay disabled; Adapter.Run owns reconnect generations")
 	}
+	if wrapper.watchdog == nil {
+		t.Fatal("newFeishuWSClient must initialize the websocket watchdog")
+	}
+	if wrapper.watchdogInterval != 0 {
+		t.Fatalf("watchdogInterval=%v, want zero for default fallback", wrapper.watchdogInterval)
+	}
 }
 
 // TestFeishuWSClientClosesOnceAfterDisconnectSignal 验证断线回调只发信号，关闭发生在 Start 内且只执行一次。
@@ -605,4 +613,513 @@ func TestAdapterRunClosesEachWSGeneration(t *testing.T) {
 	if got := third.closeCount.Load(); got != 1 {
 		t.Fatalf("third generation close count=%d, want 1", got)
 	}
+}
+
+type watchdogFakeRawConnection struct {
+	started    chan struct{}
+	closed     chan struct{}
+	exited     chan struct{}
+	closeOnce  sync.Once
+	closeCount atomic.Int32
+}
+
+func newWatchdogFakeRawConnection() *watchdogFakeRawConnection {
+	return &watchdogFakeRawConnection{
+		started: make(chan struct{}),
+		closed:  make(chan struct{}),
+		exited:  make(chan struct{}),
+	}
+}
+
+func newWatchdogTestFeishuWSClient() *feishuWSClient {
+	return &feishuWSClient{
+		fatalCh:       make(chan error, 1),
+		disconnected:  make(chan struct{}, 1),
+		stopped:       make(chan struct{}),
+		autoReconnect: false,
+		watchdog:      newFeishuWSWatchdog(nil),
+	}
+}
+
+func (f *watchdogFakeRawConnection) Start(ctx context.Context) error {
+	close(f.started)
+	defer close(f.exited)
+	select {
+	case <-f.closed:
+		return errors.New("raw connection closed")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (f *watchdogFakeRawConnection) Close() {
+	f.closeCount.Add(1)
+	f.closeOnce.Do(func() { close(f.closed) })
+}
+
+func waitFeishuWSClientWatchdogExit(t *testing.T, done <-chan error, timeout time.Duration) error {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		t.Fatal("timed out waiting for websocket watchdog exit")
+		return nil
+	}
+}
+
+func startFeishuWSClientForWatchdogTest(t *testing.T) (*feishuWSClient, *watchdogFakeRawConnection, feishuWSSDKLogger, <-chan error) {
+	t.Helper()
+	raw := newWatchdogFakeRawConnection()
+	wrapper := newWatchdogTestFeishuWSClient()
+	if wrapper.watchdog == nil {
+		t.Fatal("test websocket client did not initialize watchdog")
+	}
+	wrapper.raw = raw
+	done := make(chan error, 1)
+	go func() {
+		done <- wrapper.Start(context.Background())
+	}()
+	<-raw.started
+	logger := feishuWSSDKLogger{watchdog: wrapper.watchdog}
+	return wrapper, raw, logger, done
+}
+
+func startWatchdogPingLoop(logger feishuWSSDKLogger) func() {
+	stopCh := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(feishuWSWatchdogInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				logger.Debug(context.Background(), "ping success")
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(stopCh)
+			<-done
+		})
+	}
+}
+
+func TestFeishuWSClientWatchdogExitsOnPongTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wrapper, raw, logger, done := startFeishuWSClientForWatchdogTest(t)
+		wrapper.watchdog.onReady()
+		logger.Debug(context.Background(), "ping success")
+		stopPings := startWatchdogPingLoop(logger)
+		defer stopPings()
+
+		err := waitFeishuWSClientWatchdogExit(t, done, 2*time.Minute)
+		if !errors.Is(err, errFeishuWSUnhealthy) || !strings.Contains(err.Error(), "pong_timeout") {
+			t.Fatalf("Start error=%v, want feishu websocket unhealthy: pong_timeout", err)
+		}
+		select {
+		case <-raw.closed:
+		default:
+			t.Fatal("raw connection was not closed on pong timeout")
+		}
+		<-raw.exited
+		if got := raw.closeCount.Load(); got != 1 {
+			t.Fatalf("raw close count=%d, want 1", got)
+		}
+		wrapper.Close()
+		if got := raw.closeCount.Load(); got != 1 {
+			t.Fatalf("raw close count=%d after repeated Close, want 1", got)
+		}
+		if _, _, _, _, stopped := feishuWatchdogSnapshot(wrapper.watchdog); !stopped {
+			t.Fatal("watchdog was not stopped on pong timeout exit")
+		}
+	})
+}
+
+func TestFeishuWSClientWatchdogExitsOnPingWriteFailed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wrapper, raw, logger, done := startFeishuWSClientForWatchdogTest(t)
+		wrapper.watchdog.onReady()
+		logger.Warn(context.Background(), "ping failed, err: write tcp wss://open.feishu.cn/ws?access_key=secret-token&ticket=secret&conn_id=secret-conn&payload=secret-payload")
+
+		err := waitFeishuWSClientWatchdogExit(t, done, 5*time.Second)
+		if !errors.Is(err, errFeishuWSUnhealthy) || !strings.Contains(err.Error(), "ping_write_failed") {
+			t.Fatalf("Start error=%v, want feishu websocket unhealthy: ping_write_failed", err)
+		}
+		for _, forbidden := range []string{"wss://", "secret-token", "secret-conn", "secret-payload", "payload", "token"} {
+			if strings.Contains(err.Error(), forbidden) {
+				t.Fatalf("Start error leaked %q: %v", forbidden, err)
+			}
+		}
+		select {
+		case <-raw.closed:
+		default:
+			t.Fatal("raw connection was not closed on ping write failure")
+		}
+		<-raw.exited
+		if got := raw.closeCount.Load(); got != 1 {
+			t.Fatalf("raw close count=%d, want 1", got)
+		}
+		wrapper.Close()
+		if got := raw.closeCount.Load(); got != 1 {
+			t.Fatalf("raw close count=%d after repeated Close, want 1", got)
+		}
+		if _, _, _, _, stopped := feishuWatchdogSnapshot(wrapper.watchdog); !stopped {
+			t.Fatal("watchdog was not stopped on ping write failure exit")
+		}
+	})
+}
+
+func TestFeishuWSClientWatchdogConcurrentSignalsAndClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for round := 0; round < 8; round++ {
+			raw := newWatchdogFakeRawConnection()
+			wrapper := newWatchdogTestFeishuWSClient()
+			wrapper.raw = raw
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				done <- wrapper.Start(ctx)
+			}()
+			<-raw.started
+			wrapper.watchdog.onReady()
+			logger := feishuWSSDKLogger{watchdog: wrapper.watchdog}
+			logger.Debug(context.Background(), "ping success")
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(5)
+			go func() {
+				defer wg.Done()
+				<-start
+				logger.Warn(context.Background(), "ping failed, err: dial wss://open.feishu.cn/ws?access_key=secret-token&conn_id=secret-conn")
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				logger.Debug(context.Background(), "receive pong")
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				wrapper.Close()
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				cancel()
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				wrapper.notifyDisconnected()
+			}()
+			close(start)
+			wg.Wait()
+
+			err := waitFeishuWSClientWatchdogExit(t, done, 5*time.Second)
+			if err != nil {
+				if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "wss://") {
+					t.Fatalf("round %d leaked untrusted error details: %v", round, err)
+				}
+				switch {
+				case errors.Is(err, context.Canceled),
+					errors.Is(err, errFeishuWSDisconnected),
+					errors.Is(err, errFeishuWSUnhealthy),
+					err.Error() == "raw connection closed":
+				default:
+					t.Fatalf("round %d unexpected Start error: %v", round, err)
+				}
+			}
+			<-raw.exited
+			if got := raw.closeCount.Load(); got != 1 {
+				t.Fatalf("round %d raw close count=%d, want 1", round, got)
+			}
+			wrapper.Close()
+			if got := raw.closeCount.Load(); got != 1 {
+				t.Fatalf("round %d raw close count=%d after repeated Close, want 1", round, got)
+			}
+			cancel()
+		}
+		synctest.Wait()
+	})
+}
+
+func TestFeishuWSClientWatchdogExitSignalsWinDuringCheck(t *testing.T) {
+	t.Run("context canceled", func(t *testing.T) {
+		raw := newWatchdogFakeRawConnection()
+		wrapper := newWatchdogTestFeishuWSClient()
+		wrapper.raw = raw
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var armed atomic.Bool
+		checkEntered := make(chan struct{})
+		releaseCheck := make(chan struct{})
+		var once sync.Once
+		wrapper.watchdog.now = func() time.Time {
+			if armed.Load() {
+				once.Do(func() { close(checkEntered) })
+				<-releaseCheck
+			}
+			return time.Now()
+		}
+		wrapper.watchdog.onReady()
+		wrapper.watchdog.onPingFailed()
+		armed.Store(true)
+
+		exitCh := make(chan error, 1)
+		go func() {
+			exitCh <- wrapper.Start(ctx)
+		}()
+		<-raw.started
+		<-checkEntered
+		cancel()
+		close(releaseCheck)
+
+		err := waitFeishuWSClientWatchdogExit(t, exitCh, 5*time.Second)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Start error=%v, want context.Canceled (never errFeishuWSUnhealthy)", err)
+		}
+		<-raw.exited
+		if got := raw.closeCount.Load(); got != 1 {
+			t.Fatalf("raw close count=%d, want 1", got)
+		}
+		wrapper.Close()
+		if got := raw.closeCount.Load(); got != 1 {
+			t.Fatalf("raw close count=%d after repeated Close, want 1", got)
+		}
+	})
+
+	readyCases := []struct {
+		name      string
+		trigger   func(*feishuWSClient)
+		wantExit  func(error) bool
+		wantLabel string
+	}{
+		{
+			name:      "disconnected",
+			trigger:   func(wrapper *feishuWSClient) { wrapper.notifyDisconnected() },
+			wantExit:  func(err error) bool { return errors.Is(err, errFeishuWSDisconnected) },
+			wantLabel: errFeishuWSDisconnected.Error(),
+		},
+		{
+			name:      "closed",
+			trigger:   func(wrapper *feishuWSClient) { wrapper.Close() },
+			wantExit:  func(err error) bool { return err == nil },
+			wantLabel: "nil",
+		},
+	}
+	for _, tt := range readyCases {
+		t.Run(tt.name, func(t *testing.T) {
+			for round := 0; round < 20; round++ {
+				raw := newWatchdogStubbornRawConnection()
+				wrapper := newWatchdogTestFeishuWSClient()
+				wrapper.raw = raw
+				wrapper.watchdog.onReady()
+				wrapper.watchdog.onPingFailed()
+				tt.trigger(wrapper)
+
+				exitCh := make(chan error, 1)
+				go func() {
+					exitCh <- wrapper.Start(context.Background())
+				}()
+				<-raw.started
+				err := waitFeishuWSClientWatchdogExit(t, exitCh, 5*time.Second)
+				close(raw.release)
+				<-raw.exited
+				if !tt.wantExit(err) {
+					t.Fatalf("round %d Start error=%v, want %s (never errFeishuWSUnhealthy)", round, err, tt.wantLabel)
+				}
+				if got := raw.closeCount.Load(); got != 1 {
+					t.Fatalf("round %d raw close count=%d, want 1", round, got)
+				}
+				wrapper.Close()
+				if got := raw.closeCount.Load(); got != 1 {
+					t.Fatalf("round %d raw close count=%d after repeated Close, want 1", round, got)
+				}
+			}
+		})
+	}
+}
+
+type watchdogStubbornRawConnection struct {
+	started    chan struct{}
+	release    chan struct{}
+	exited     chan struct{}
+	closeCount atomic.Int32
+}
+
+func newWatchdogStubbornRawConnection() *watchdogStubbornRawConnection {
+	return &watchdogStubbornRawConnection{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		exited:  make(chan struct{}),
+	}
+}
+
+func (f *watchdogStubbornRawConnection) Start(context.Context) error {
+	close(f.started)
+	defer close(f.exited)
+	<-f.release
+	return nil
+}
+
+func (f *watchdogStubbornRawConnection) Close() {
+	f.closeCount.Add(1)
+}
+
+type watchdogAdapterGeneration struct {
+	wrapper *feishuWSClient
+	raw     *watchdogFakeRawConnection
+	logger  feishuWSSDKLogger
+}
+
+func TestAdapterRunReconnectsWatchdogUnhealthyWithControlledLogs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs bytes.Buffer
+		oldOutput := log.Writer()
+		log.SetOutput(&logs)
+		defer log.SetOutput(oldOutput)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		created := make(chan *watchdogAdapterGeneration, 4)
+		adapter := &Adapter{
+			creds:         Credentials{AppID: "cli_a", AppSecret: "secret"},
+			validate:      func(context.Context, Credentials) error { return nil },
+			now:           time.Now,
+			reconnectWait: waitForFeishuReconnect,
+		}
+		adapter.wsFactory = func(*dispatcher.EventDispatcher) wsRunner {
+			raw := newWatchdogFakeRawConnection()
+			wrapper := newWatchdogTestFeishuWSClient()
+			wrapper.raw = raw
+			created <- &watchdogAdapterGeneration{
+				wrapper: wrapper,
+				raw:     raw,
+				logger:  feishuWSSDKLogger{watchdog: wrapper.watchdog},
+			}
+			return wrapper
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- adapter.Run(ctx, func(context.Context, platform.IncomingMessage, platform.Replier) {})
+		}()
+
+		first := <-created
+		<-first.raw.started
+		first.wrapper.watchdog.onReady()
+		first.logger.Debug(context.Background(), "ping success")
+		stopFirstPings := startWatchdogPingLoop(first.logger)
+		defer stopFirstPings()
+
+		secondTimer := time.NewTimer(2 * time.Minute)
+		var second *watchdogAdapterGeneration
+		select {
+		case second = <-created:
+			secondTimer.Stop()
+		case <-secondTimer.C:
+			t.Fatal("Adapter.Run did not reconnect after watchdog pong timeout")
+		}
+		stopFirstPings()
+		<-second.raw.started
+		if first.wrapper.watchdog == second.wrapper.watchdog {
+			t.Fatal("reconnected generation reused the previous watchdog")
+		}
+		if got := first.raw.closeCount.Load(); got != 1 {
+			t.Fatalf("first generation close count=%d, want 1", got)
+		}
+		if _, _, _, _, stopped := feishuWatchdogSnapshot(first.wrapper.watchdog); !stopped {
+			t.Fatal("first generation watchdog was not stopped before reconnect")
+		}
+
+		second.wrapper.watchdog.onReady()
+		second.logger.Debug(context.Background(), "ping success")
+		second.logger.Warn(context.Background(), "ping failed, err: dial wss://open.feishu.cn/ws?access_key=secret-token&ticket=secret&conn_id=secret-conn&payload=secret-payload")
+
+		thirdTimer := time.NewTimer(5 * time.Second)
+		var third *watchdogAdapterGeneration
+		select {
+		case third = <-created:
+			thirdTimer.Stop()
+		case <-thirdTimer.C:
+			t.Fatal("Adapter.Run did not reconnect after watchdog ping write failure")
+		}
+		<-third.raw.started
+		if third.wrapper.watchdog == first.wrapper.watchdog || third.wrapper.watchdog == second.wrapper.watchdog {
+			t.Fatal("third generation reused an earlier watchdog")
+		}
+		for i, generation := range []*watchdogAdapterGeneration{first, second} {
+			if got := generation.raw.closeCount.Load(); got != 1 {
+				t.Fatalf("generation %d close count=%d, want 1", i+1, got)
+			}
+		}
+
+		third.wrapper.watchdog.onReady()
+		third.logger.Debug(context.Background(), "ping success")
+		pendingAt, missed, unhealthy, ready, stopped := feishuWatchdogSnapshot(third.wrapper.watchdog)
+		if pendingAt.IsZero() || missed != 0 || unhealthy != feishuWSHealthy || !ready || stopped {
+			t.Fatalf("third generation state=(pending=%v missed=%d unhealthy=%v ready=%v stopped=%v)", pendingAt, missed, unhealthy, ready, stopped)
+		}
+
+		first.logger.Warn(context.Background(), "ping failed, err: wss://open.feishu.cn/ws?access_key=secret-token&conn_id=secret-conn")
+		first.logger.Debug(context.Background(), "receive pong")
+		first.wrapper.notifyDisconnected()
+		first.wrapper.Close()
+		second.logger.Warn(context.Background(), "ping failed, err: wss://open.feishu.cn/ws?access_key=secret-token&conn_id=secret-conn")
+		second.logger.Debug(context.Background(), "receive pong")
+		second.wrapper.notifyDisconnected()
+		second.wrapper.Close()
+
+		pendingAt, missed, unhealthy, ready, stopped = feishuWatchdogSnapshot(third.wrapper.watchdog)
+		if pendingAt.IsZero() || missed != 0 || unhealthy != feishuWSHealthy || !ready || stopped {
+			t.Fatalf("earlier generation callbacks mutated third state=(pending=%v missed=%d unhealthy=%v ready=%v stopped=%v)", pendingAt, missed, unhealthy, ready, stopped)
+		}
+		for i, generation := range []*watchdogAdapterGeneration{first, second} {
+			if got := generation.raw.closeCount.Load(); got != 1 {
+				t.Fatalf("generation %d close count=%d after repeated Close, want 1", i+1, got)
+			}
+		}
+
+		cancel()
+		if err := waitFeishuWSClientWatchdogExit(t, done, 5*time.Second); err != nil {
+			t.Fatalf("Run error=%v, want nil after cancellation", err)
+		}
+		<-first.raw.exited
+		<-second.raw.exited
+		<-third.raw.exited
+		if got := third.raw.closeCount.Load(); got != 1 {
+			t.Fatalf("third generation close count=%d, want 1", got)
+		}
+		third.wrapper.Close()
+		if got := third.raw.closeCount.Load(); got != 1 {
+			t.Fatalf("third generation close count=%d after repeated Close, want 1", got)
+		}
+
+		output := logs.String()
+		if !strings.Contains(output, "feishu websocket unhealthy: pong_timeout") {
+			t.Fatalf("logs missing controlled pong_timeout reason: %q", output)
+		}
+		if !strings.Contains(output, "feishu websocket unhealthy: ping_write_failed") {
+			t.Fatalf("logs missing controlled ping_write_failed reason: %q", output)
+		}
+		for _, forbidden := range []string{"wss://", "access_key=", "secret", "conn_id=", "payload"} {
+			if strings.Contains(output, forbidden) {
+				t.Fatalf("logs leaked %q: %q", forbidden, output)
+			}
+		}
+	})
 }

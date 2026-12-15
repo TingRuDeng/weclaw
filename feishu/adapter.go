@@ -3,6 +3,7 @@ package feishu
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"sync"
@@ -29,11 +30,13 @@ type feishuWSRawConnection interface {
 var errFeishuWSDisconnected = errors.New("feishu websocket disconnected")
 
 type feishuWSClient struct {
-	raw          feishuWSRawConnection
-	fatalCh      chan error
-	disconnected chan struct{}
-	stopOnce     sync.Once
-	stopped      chan struct{}
+	raw              feishuWSRawConnection
+	watchdog         *feishuWSWatchdog
+	watchdogInterval time.Duration
+	fatalCh          chan error
+	disconnected     chan struct{}
+	stopOnce         sync.Once
+	stopped          chan struct{}
 	// autoReconnect 记录传给 SDK 的自动重连选项值。
 	autoReconnect bool
 }
@@ -43,23 +46,81 @@ func (c *feishuWSClient) Start(ctx context.Context) error {
 	go func() {
 		startErrCh <- c.raw.Start(ctx)
 	}()
+	err, shouldClose := c.waitForTermination(ctx, startErrCh)
+	if shouldClose {
+		c.Close()
+	}
+	return err
+}
+
+func (c *feishuWSClient) waitForTermination(ctx context.Context, startErrCh <-chan error) (err error, shouldClose bool) {
+	interval := c.watchdogInterval
+	if interval <= 0 {
+		interval = feishuWSWatchdogInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	var wakeCh <-chan struct{}
+	if c.watchdog != nil {
+		wakeCh = c.watchdog.wake
+	}
+	for {
+		select {
+		case err := <-startErrCh:
+			return err, true
+		case err := <-c.fatalCh:
+			return err, true
+		case <-c.disconnected:
+			return errFeishuWSDisconnected, true
+		case <-c.stopped:
+			return nil, false
+		case <-ctx.Done():
+			return ctx.Err(), true
+		case <-ticker.C:
+		case <-wakeCh:
+		}
+		if done, closeIt, err := c.pendingExit(ctx, startErrCh); done {
+			return err, closeIt
+		}
+		if c.watchdog != nil {
+			reason, unhealthy := c.watchdog.check()
+			if done, closeIt, exitErr := c.pendingExit(ctx, startErrCh); done {
+				return exitErr, closeIt
+			}
+			if unhealthy {
+				return fmt.Errorf("%w: %s", errFeishuWSUnhealthy, reason), true
+			}
+		}
+	}
+}
+
+func (c *feishuWSClient) pendingExit(ctx context.Context, startErrCh <-chan error) (done bool, shouldClose bool, err error) {
+	select {
+	case <-ctx.Done():
+		return true, true, ctx.Err()
+	default:
+	}
+	select {
+	case <-c.stopped:
+		return true, false, nil
+	default:
+	}
+	select {
+	case <-c.disconnected:
+		return true, true, errFeishuWSDisconnected
+	default:
+	}
+	select {
+	case err := <-c.fatalCh:
+		return true, true, err
+	default:
+	}
 	select {
 	case err := <-startErrCh:
-		c.Close()
-		return err
-	case err := <-c.fatalCh:
-		c.Close()
-		return err
-	case <-c.disconnected:
-		// SDK 已关闭底层连接；本代在此退出，重连由 Adapter.Run 统一负责。
-		c.Close()
-		return errFeishuWSDisconnected
-	case <-c.stopped:
-		return nil
-	case <-ctx.Done():
-		c.Close()
-		return ctx.Err()
+		return true, true, err
+	default:
 	}
+	return false, false, nil
 }
 
 // notifyFatal 只投递一次致命错误信号，不因重复回调阻塞 SDK。
@@ -72,6 +133,9 @@ func (c *feishuWSClient) notifyFatal(err error) {
 
 // notifyDisconnected 只在 SDK 回调内做非阻塞通知；Close 必须由 Start 在回调外执行。
 func (c *feishuWSClient) notifyDisconnected() {
+	if c.watchdog != nil {
+		c.watchdog.stop()
+	}
 	select {
 	case c.disconnected <- struct{}{}:
 	default:
@@ -80,6 +144,9 @@ func (c *feishuWSClient) notifyDisconnected() {
 
 func (c *feishuWSClient) Close() {
 	c.stopOnce.Do(func() {
+		if c.watchdog != nil {
+			c.watchdog.stop()
+		}
 		close(c.stopped)
 		c.raw.Close()
 	})
@@ -175,13 +242,15 @@ func newFeishuWSClient(creds Credentials, eventDispatcher *dispatcher.EventDispa
 		disconnected:  make(chan struct{}, 1),
 		stopped:       make(chan struct{}),
 		autoReconnect: false,
+		watchdog:      newFeishuWSWatchdog(nil),
 	}
 	opts := []larkws.ClientOption{
 		larkws.WithEventHandler(eventDispatcher),
-		larkws.WithLogger(silentFeishuSDKLogger{}),
+		larkws.WithLogger(feishuWSSDKLogger{watchdog: client.watchdog}),
 		// 单代生命周期由本文件的 Start 管理，SDK 不得在底层自行重连。
 		larkws.WithAutoReconnect(false),
 		larkws.WithOnReady(func() {
+			client.watchdog.onReady()
 			log.Printf("[feishu] websocket connected account=%s", creds.AppID)
 		}),
 		larkws.WithOnReconnecting(func() {
