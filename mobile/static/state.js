@@ -219,6 +219,11 @@ export function pendingCount(inbox) {
   return inboxSections(inbox).pending.length;
 }
 
+export function pickInitialSession(inbox) {
+  const sections = inboxSections(inbox);
+  return sections.pending[0] || sections.running[0] || sections.recent[0] || null;
+}
+
 export function sourceWarnings(inbox) {
   const sources = (inbox && inbox.sources) || {};
   const warnings = [];

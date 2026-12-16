@@ -10,6 +10,7 @@ import {
   formatRelativeTime,
   formatUpdatedAt,
   inboxSections,
+  pickInitialSession,
   shortProjectName,
   validatePairCode,
 } from "./state.js";
@@ -764,7 +765,11 @@ test("web 配对、收件箱分组、会话往返与 Antigravity 关联协作抽
   assert.match(env.root.textContent, /待处理 \(1\)/);
   assert.match(env.root.textContent, /运行中 \(1\)/);
   assert.match(env.root.textContent, /最近活跃 \(1\)/);
-  assert.equal(findByClass(env.root, "nav-badge").textContent, "1");
+  assert.equal(env.app.getState().screen, "session");
+  assert.equal(env.app.getState().sessionKey, "codex/thread-1");
+  const sidebarToggleDot = findByClass(env.root, "sidebar-pending-dot");
+  assert.ok(sidebarToggleDot);
+  assert.equal(sidebarToggleDot.hidden, false);
 
   const pendingItem = find(
     env.root,
@@ -801,21 +806,13 @@ test("web 配对、收件箱分组、会话往返与 Antigravity 关联协作抽
   assert.match(env.root.textContent, /步骤一/);
   assert.equal(find(env.root, (node) => node.tagName === "STRONG").textContent, "回复");
 
-  const backButton = findAction(env.root, "back");
-  assert.ok(backButton);
-  backButton.click();
-  await flush();
-  assert.equal(codexStream.closed, true);
-  assert.equal(env.EventSource.active().length, 1);
-  const inboxStream2 = env.EventSource.latest();
-  assert.equal(inboxStream2.url, "/mobile/v1/inbox/events");
-  inboxStream2.emit("snapshot", {
-    sources: { codex: { status: "ok", available: true } },
-    items: [
-      { kind: "antigravity", id: "conv-a", title: "AG 会话", state: "idle", attention: "none" },
-    ],
-  });
-  await flush();
+  const sessionTop = findByClass(env.root, "session-top");
+  const openSidebarButton = find(
+    sessionTop,
+    (node) => node.getAttribute("data-action") === "open-sidebar",
+  );
+  assert.ok(openSidebarButton);
+  openSidebarButton.click();
   const agItem = find(
     env.root,
     (node) =>
@@ -826,6 +823,8 @@ test("web 配对、收件箱分组、会话往返与 Antigravity 关联协作抽
   assert.ok(agItem);
   agItem.click();
   await flush();
+  assert.equal(codexStream.closed, true);
+  assert.equal(env.EventSource.active().length, 1);
   assert.equal(env.app.getState().screen, "session");
   const agStream = env.EventSource.latest();
   assert.equal(agStream.url, "/mobile/v1/sessions/antigravity/conv-a/events");
@@ -862,16 +861,13 @@ test("web 配对、收件箱分组、会话往返与 Antigravity 关联协作抽
   assert.equal(agDialog.open, false);
   assert.equal(agStream.closed, false);
 
-  const backButton2 = findAction(env.root, "back");
-  backButton2.click();
-  await flush();
-  assert.equal(agStream.closed, true);
-  const inboxStream3 = env.EventSource.latest();
-  inboxStream3.emit("snapshot", {
-    sources: {},
-    items: [{ kind: "codex", id: "thread-2", title: "二号会话", state: "idle", attention: "none" }],
-  });
-  await flush();
+  const sessionTop2 = findByClass(env.root, "session-top");
+  const openSidebarButton2 = find(
+    sessionTop2,
+    (node) => node.getAttribute("data-action") === "open-sidebar",
+  );
+  assert.ok(openSidebarButton2);
+  openSidebarButton2.click();
   const nextSession = find(
     env.root,
     (node) =>
@@ -879,8 +875,10 @@ test("web 配对、收件箱分组、会话往返与 Antigravity 关联协作抽
       node.getAttribute("data-kind") === "codex" &&
       node.getAttribute("data-id") === "thread-2",
   );
+  assert.ok(nextSession);
   nextSession.click();
   await flush();
+  assert.equal(agStream.closed, true);
   assert.equal(env.EventSource.active().length, 1);
   assert.equal(env.EventSource.latest().url, "/mobile/v1/sessions/codex/thread-2/events");
   assert.equal(env.app.getState().sessionKey, "codex/thread-2");
@@ -911,6 +909,7 @@ test("鸿蒙壳双轨鉴权、#pair= 立即清理、Fetch SSE 解码与 session.
   let pairHistoryCallsAtFetch = -1;
   let stream = null;
   let streamCall = null;
+  let sessionStream = null;
   const fetchHandler = async (request) => {
     if (request.url === "https://mobile.example.com/mobile/v1/pair" && request.method === "POST") {
       pairHashAtFetch = mounted.location.hash;
@@ -926,6 +925,13 @@ test("鸿蒙壳双轨鉴权、#pair= 立即清理、Fetch SSE 解码与 session.
       streamCall = request;
       stream = new FakeStream();
       return streamResponse(stream);
+    }
+    if (
+      request.url === "https://mobile.example.com/mobile/v1/sessions/codex/t1/events" &&
+      request.method === "GET"
+    ) {
+      sessionStream = new FakeStream();
+      return streamResponse(sessionStream);
     }
     return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
   };
@@ -974,9 +980,11 @@ test("鸿蒙壳双轨鉴权、#pair= 立即清理、Fetch SSE 解码与 session.
   );
   await flush();
   assert.match(env.root.textContent, /Native 流/);
-  assert.equal(env.app.getState().screen, "inbox");
+  assert.equal(env.app.getState().screen, "session");
+  assert.equal(env.app.getState().sessionKey, "codex/t1");
+  assert.ok(sessionStream);
 
-  stream.push('event: session.revoked\ndata: {"reason":"revoked"}\n\n');
+  sessionStream.push('event: session.revoked\ndata: {"reason":"revoked"}\n\n');
   await flush();
   assert.equal(nativeCalls.clearToken, 1);
   assert.equal(token, "");
@@ -1100,18 +1108,24 @@ test("切换会话立即取消在途请求，迟到响应与错误不覆盖新�
   assert.ok(sendCallA);
   assert.equal(sendCallA.signal.aborted, false);
 
-  findAction(env.root, "back").click();
+  const sessionToggle = find(
+    findByClass(env.root, "session-top"),
+    (node) => node.getAttribute("data-action") === "open-sidebar",
+  );
+  assert.ok(sessionToggle);
+  sessionToggle.click();
+  const convBItem = find(
+    env.root,
+    (node) =>
+      node.tagName === "BUTTON" &&
+      node.getAttribute("data-kind") === "antigravity" &&
+      node.getAttribute("data-id") === "conv-b",
+  );
+  assert.ok(convBItem);
+  convBItem.click();
   await flush();
   assert.equal(relatedCallA.signal.aborted, true);
   assert.equal(sendCallA.signal.aborted, true);
-  const inboxStream2 = env.EventSource.latest();
-  inboxStream2.emit("snapshot", {
-    sources: {},
-    items: [{ kind: "antigravity", id: "conv-b", title: "B 会话", state: "idle", attention: "none" }],
-  });
-  await flush();
-  find(env.root, (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === "conv-b").click();
-  await flush();
   assert.equal(env.app.getState().sessionKey, "antigravity/conv-b");
   env.EventSource.latest().emit("snapshot", {
     kind: "antigravity",
@@ -1746,7 +1760,10 @@ test("协作大盘：筛选、Diff 按需加载、抽屉关闭重开与切 run �
   assert.match(env.root.textContent, /主仓/);
   assert.equal(findAll(env.root, (node) => node.tagName === "BUTTON" && hasClass(node, "run-card")).length, 3);
 
-  const projectSelect = find(env.root, (node) => node.tagName === "SELECT");
+  const projectSelect = find(
+    env.root,
+    (node) => node.tagName === "SELECT" && node.getAttribute("aria-label") === "按项目筛选",
+  );
   projectSelect.value = "weclaw";
   fire(projectSelect, "change");
   assert.equal(findAll(env.root, (node) => node.tagName === "BUTTON" && hasClass(node, "run-card")).length, 2);
@@ -1754,7 +1771,10 @@ test("协作大盘：筛选、Diff 按需加载、抽屉关闭重开与切 run �
   fire(projectSelect, "change");
   findButton(env.root, "运行中").click();
   assert.equal(findAll(env.root, (node) => node.tagName === "BUTTON" && hasClass(node, "run-card")).length, 1);
-  findButton(env.root, "全部").click();
+  find(
+    env.root,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-filter") === "all",
+  ).click();
   assert.equal(findAll(env.root, (node) => node.tagName === "BUTTON" && hasClass(node, "run-card")).length, 3);
 
   const findRunCard = (key) =>
@@ -1863,11 +1883,30 @@ test("协作大盘轮询按可视性与 activeCount 节流，并中止在途请�
         runs: [{ runId: "run-b", title: "刷新后任务", status: "idle", project: "weclaw" }],
       });
     }
+    if (request.url === "/mobile/v1/inbox" && request.method === "GET") {
+      return jsonResponse(200, {
+        sources: {},
+        items: [
+          { kind: "codex", id: "thread-x", title: "线程 X", state: "idle", attention: "none" },
+        ],
+      });
+    }
     return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
   };
   const env = mountApp({ fetchHandler });
   t.after(() => env.app.dispose());
   await env.ready;
+  await flush();
+  const inboxStream = env.EventSource.latest();
+  assert.equal(inboxStream.url, "/mobile/v1/inbox/events");
+  inboxStream.emit("snapshot", { sources: {}, items: [] });
+  await flush();
+  inboxStream.emit("inbox.updated", {
+    sources: {},
+    items: [
+      { kind: "codex", id: "thread-x", title: "线程 X", state: "idle", attention: "none" },
+    ],
+  });
   await flush();
   find(env.root, (node) => node.tagName === "BUTTON" && node.getAttribute("data-tab") === "runs").click();
   await flush();
@@ -1906,9 +1945,22 @@ test("协作大盘轮询按可视性与 activeCount 节流，并中止在途请�
     env.scheduler.pending().map((timer) => timer.delay),
     [6000],
   );
-  find(env.root, (node) => node.tagName === "BUTTON" && node.getAttribute("data-tab") === "inbox").click();
+  const sidebarToggle = find(
+    findByClass(env.root, "app-header"),
+    (node) => node.getAttribute("data-action") === "open-sidebar",
+  );
+  assert.ok(sidebarToggle);
+  sidebarToggle.click();
   await flush();
-  assert.equal(env.app.getState().screen, "inbox");
+  const threadItem = find(
+    env.root,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === "thread-x",
+  );
+  assert.ok(threadItem);
+  threadItem.click();
+  await flush();
+  assert.equal(env.app.getState().screen, "session");
+  assert.equal(env.app.getState().sessionKey, "codex/thread-x");
   assert.equal(env.scheduler.pending().length, 0);
   assert.equal(runsCalls, 3);
 });
@@ -2039,6 +2091,39 @@ test("桥接解析、状态纯函数与 XSS 安全渲染回归", () => {
   assert.equal(icon.getAttribute("stroke-width"), "1.8");
   assert.equal(icon.getAttribute("aria-hidden"), "true");
   assert.ok(icon.childNodes.length > 0);
+  for (const name of ["sidebar", "refresh", "close"]) {
+    const namedIcon = svgIcon(document, name);
+    assert.equal(namedIcon.tagName, "SVG");
+    assert.ok(namedIcon.childNodes.length > 0);
+  }
+
+  assert.equal(pickInitialSession({ items: [] }), null);
+  const picked = pickInitialSession({
+    items: [
+      {
+        kind: "codex",
+        id: "running-1",
+        state: "running",
+        attention: "none",
+        updatedAt: "2026-12-16T01:00:00Z",
+      },
+      {
+        kind: "codex",
+        id: "pending-1",
+        state: "running",
+        attention: "approval",
+        updatedAt: "2026-12-16T00:00:00Z",
+      },
+      {
+        kind: "codex",
+        id: "recent-1",
+        state: "idle",
+        attention: "none",
+        updatedAt: "2026-12-16T02:00:00Z",
+      },
+    ],
+  });
+  assert.equal(picked.id, "pending-1");
 });
 
 test("收件箱：来源筛选、搜索过滤、短项目名与最近活跃 15 条折叠展开", async (t) => {
@@ -2256,9 +2341,21 @@ test("会话页：隐藏外层顶栏、空进度隐藏、Antigravity 隐藏停�
   assert.match(progressDetails.textContent, /执行步骤 \(1\)/);
   assert.match(progressDetails.textContent, /步骤一/);
 
-  findAction(env.root, "back").click();
-  await flush();
-  find(env.root, (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === "codex-thread-uuid-9999").click();
+  const sidebarToggle = find(
+    sessionTop,
+    (node) => node.getAttribute("data-action") === "open-sidebar",
+  );
+  assert.ok(sidebarToggle);
+  sidebarToggle.click();
+  const codexItem = find(
+    env.root,
+    (node) =>
+      node.tagName === "BUTTON" &&
+      node.getAttribute("data-kind") === "codex" &&
+      node.getAttribute("data-id") === "codex-thread-uuid-9999",
+  );
+  assert.ok(codexItem);
+  codexItem.click();
   await flush();
   env.EventSource.latest().emit("snapshot", {
     kind: "codex",
@@ -2361,7 +2458,10 @@ test("协作大盘：按 selectedRunKey 拉取真实详情、切换/关闭取消
   assert.ok(find(env.root, (node) => hasClass(node, "run-pulse")));
   assert.match(env.root.textContent, /刚刚/);
 
-  const projectSelect = find(env.root, (node) => node.tagName === "SELECT");
+  const projectSelect = find(
+    env.root,
+    (node) => node.tagName === "SELECT" && node.getAttribute("aria-label") === "按项目筛选",
+  );
   assert.deepEqual(
     findAll(projectSelect, (node) => node.tagName === "OPTION").map((node) => node.textContent),
     ["全部项目", "other", "weclaw"],
@@ -2912,7 +3012,11 @@ test("收件箱按项目筛选、组合过滤、项目消失自动回退与登�
     workspace: "/Users/a/Projects/other-app",
     updatedAt: new Date(now - 3 * 60 * 60 * 1000).toISOString(),
   };
-  env.EventSource.latest().emit("snapshot", {
+  const inboxStream = env.EventSource.latest();
+  assert.equal(inboxStream.url, "/mobile/v1/inbox/events");
+  inboxStream.emit("snapshot", { sources: {}, items: [] });
+  await flush();
+  inboxStream.emit("inbox.updated", {
     sources: {},
     items: [codexLogin, agCheck, codexDocs, codexLoginTest],
   });
@@ -3025,8 +3129,9 @@ test("顶栏 ··· 菜单抽屉：主题切换持久化、退出吊销会话并
   t.after(() => env.app.dispose());
   await env.ready;
   await flush();
-  const moreButton = findAction(env.root, "open-menu");
+  const moreButton = findByClass(env.root, "more-button");
   assert.ok(moreButton);
+  assert.equal(moreButton.getAttribute("data-action"), "open-menu");
   assert.ok(hasClass(moreButton, "more-button"));
   assert.equal(moreButton.getAttribute("aria-label"), "更多操作");
   moreButton.click();
@@ -3173,13 +3278,26 @@ test("会话发送成功即时展示用户气泡并跨快照保留，失败不�
   assert.equal(bubbles.length, 10);
   assert.equal(bubbles[0].textContent, "批量 2");
 
-  findAction(env.root, "back").click();
+  const sidebarToggle = find(
+    findByClass(env.root, "session-top"),
+    (node) => node.getAttribute("data-action") === "open-sidebar",
+  );
+  assert.ok(sidebarToggle);
+  sidebarToggle.click();
+  const thread2Item = find(
+    env.root,
+    (node) =>
+      node.tagName === "BUTTON" &&
+      node.getAttribute("data-kind") === "codex" &&
+      node.getAttribute("data-id") === "thread-2",
+  );
+  assert.ok(thread2Item);
+  thread2Item.click();
   await flush();
-  assert.equal(env.app.getState().screen, "inbox");
+  assert.equal(env.app.getState().screen, "session");
+  assert.equal(env.app.getState().sessionKey, "codex/thread-2");
   assert.equal(env.app.getState().sessionSentMessages.length, 0);
   assert.equal(findAll(env.root, (node) => hasClass(node, "user-bubble")).length, 0);
-  find(env.root, (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === "thread-2").click();
-  await flush();
   env.EventSource.latest().emit("snapshot", {
     kind: "codex",
     id: "thread-2",
@@ -3191,4 +3309,489 @@ test("会话发送成功即时展示用户气泡并跨快照保留，失败不�
   await flush();
   assert.equal(env.app.getState().sessionSentMessages.length, 0);
   assert.equal(findAll(env.root, (node) => hasClass(node, "user-bubble")).length, 0);
+});
+
+test("启动自动直达最高优先最近活跃会话，关闭收件箱流并打开会话流", async (t) => {
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: false },
+      });
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  const inboxStream = env.EventSource.latest();
+  assert.equal(inboxStream.url, "/mobile/v1/inbox/events");
+  assert.equal(env.app.getState().screen, "inbox");
+  assert.equal(env.app.getState().autoOpenSession, true);
+
+  inboxStream.emit("snapshot", {
+    sources: {},
+    items: [
+      {
+        kind: "codex",
+        id: "recent-1",
+        title: "旧会话",
+        state: "idle",
+        attention: "none",
+        updatedAt: "2026-12-15T01:00:00Z",
+      },
+      {
+        kind: "codex",
+        id: "running-1",
+        title: "运行一",
+        state: "running",
+        attention: "none",
+        updatedAt: "2026-12-15T03:00:00Z",
+      },
+      {
+        kind: "codex",
+        id: "running-2",
+        title: "运行二",
+        state: "running",
+        attention: "none",
+        updatedAt: "2026-12-15T04:00:00Z",
+      },
+      {
+        kind: "antigravity",
+        id: "pending-1",
+        title: "待处理一",
+        state: "running",
+        attention: "approval",
+        updatedAt: "2026-12-15T02:00:00Z",
+      },
+      {
+        kind: "codex",
+        id: "pending-2",
+        title: "待处理二",
+        state: "running",
+        attention: "user_input",
+        updatedAt: "2026-12-15T05:00:00Z",
+      },
+    ],
+  });
+  await flush();
+  assert.equal(env.app.getState().screen, "session");
+  assert.equal(env.app.getState().sessionKey, "codex/pending-2");
+  assert.equal(env.app.getState().autoOpenSession, false);
+  assert.equal(inboxStream.closed, true);
+  assert.equal(env.EventSource.active().length, 1);
+  const sessionStream = env.EventSource.latest();
+  assert.equal(sessionStream.url, "/mobile/v1/sessions/codex/pending-2/events");
+  assert.equal(sessionStream.closed, false);
+});
+
+test("启动首个收件箱快照为空时停留在空态舞台并保持收件箱流监听", async (t) => {
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: true },
+      });
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  const inboxStream = env.EventSource.latest();
+  inboxStream.emit("snapshot", { sources: {}, items: [] });
+  await flush();
+  assert.equal(env.app.getState().screen, "inbox");
+  assert.equal(env.app.getState().autoOpenSession, false);
+  assert.equal(env.app.getState().inboxLoaded, true);
+  assert.equal(inboxStream.closed, false);
+  assert.equal(env.EventSource.active().length, 1);
+  const stage = findByClass(env.root, "inbox-stage");
+  assert.ok(stage);
+  assert.match(stage.textContent, /暂无活跃会话/);
+  const runsShortcut = findAction(env.root, "inbox-runs");
+  assert.ok(runsShortcut);
+  assert.equal(runsShortcut.hidden, false);
+
+  inboxStream.emit("inbox.updated", {
+    sources: {},
+    items: [{ kind: "codex", id: "thread-new", title: "新会话", state: "idle", attention: "none" }],
+  });
+  await flush();
+  assert.equal(env.app.getState().screen, "inbox");
+  assert.equal(inboxStream.closed, false);
+  assert.match(stage.textContent, /在侧边栏选择会话/);
+  const newItem = find(
+    env.root,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === "thread-new",
+  );
+  assert.ok(newItem);
+});
+
+test("侧边栏按需刷新、活跃高亮、当前会话原地收起与在途请求取消保护", async (t) => {
+  const refresh1 = deferred();
+  const refresh2 = deferred();
+  let inboxCalls = 0;
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: true },
+      });
+    }
+    if (request.url === "/mobile/v1/inbox" && request.method === "GET") {
+      inboxCalls += 1;
+      if (inboxCalls === 1) {
+        return refresh1.promise;
+      }
+      if (inboxCalls === 2) {
+        return refresh2.promise;
+      }
+      return jsonResponse(500, { error: { code: "daemon_unavailable", message: "刷新失败" } });
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  const inboxStream = env.EventSource.latest();
+  inboxStream.emit("snapshot", {
+    sources: {},
+    items: [
+      {
+        kind: "codex",
+        id: "thread-1",
+        title: "会话一",
+        state: "idle",
+        attention: "none",
+        updatedAt: "2026-12-16T02:00:00Z",
+      },
+      {
+        kind: "codex",
+        id: "thread-2",
+        title: "会话二",
+        state: "idle",
+        attention: "none",
+        updatedAt: "2026-12-16T01:00:00Z",
+      },
+    ],
+  });
+  await flush();
+  assert.equal(env.app.getState().screen, "session");
+  assert.equal(env.app.getState().sessionKey, "codex/thread-1");
+  const sessionStream1 = env.EventSource.latest();
+  assert.equal(sessionStream1.url, "/mobile/v1/sessions/codex/thread-1/events");
+  sessionStream1.emit("snapshot", {
+    kind: "codex",
+    id: "thread-1",
+    title: "会话一",
+    state: "idle",
+    attention: "none",
+    capabilities: { send: true, interrupt: true, respond: true },
+  });
+  await flush();
+
+  const sidebar = findByClass(env.root, "sidebar");
+  assert.ok(sidebar);
+  const findSessionToggle = () =>
+    find(
+      findByClass(env.root, "session-top"),
+      (node) => node.getAttribute("data-action") === "open-sidebar",
+    );
+  findSessionToggle().click();
+  assert.equal(env.app.getState().sidebarOpen, true);
+  assert.equal(inboxCalls, 1);
+  const firstRefreshCall = env.fetch.calls.find((call) => call.url === "/mobile/v1/inbox");
+  assert.ok(firstRefreshCall);
+  assert.equal(firstRefreshCall.method, "GET");
+  assert.equal(firstRefreshCall.signal.aborted, false);
+  assert.equal(env.app.getState().sidebarRefreshing, true);
+  assert.match(sidebar.className, /\bopen\b/);
+  const activeItem = find(
+    sidebar,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === "thread-1",
+  );
+  const otherItem = find(
+    sidebar,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === "thread-2",
+  );
+  assert.ok(activeItem);
+  assert.ok(otherItem);
+  assert.ok(hasClass(activeItem, "active"));
+  assert.equal(activeItem.getAttribute("aria-current"), "page");
+  assert.equal(hasClass(otherItem, "active"), false);
+  assert.equal(otherItem.getAttribute("aria-current"), null);
+
+  activeItem.click();
+  assert.equal(env.app.getState().sidebarOpen, false);
+  assert.doesNotMatch(sidebar.className, /\bopen\b/);
+  assert.equal(firstRefreshCall.signal.aborted, true);
+  assert.equal(env.app.getState().sidebarRefreshing, false);
+  assert.equal(sessionStream1.closed, false);
+  assert.equal(env.EventSource.latest(), sessionStream1);
+  assert.equal(env.EventSource.active().length, 1);
+  assert.equal(env.EventSource.instances.length, 2);
+
+  refresh1.resolve(
+    jsonResponse(200, {
+      sources: {},
+      items: [
+        { kind: "codex", id: "late-1", title: "迟到一", state: "idle", attention: "none" },
+      ],
+    }),
+  );
+  await flush();
+  assert.deepEqual(
+    env.app.getState().inbox.items.map((item) => item.id),
+    ["thread-1", "thread-2"],
+  );
+  assert.equal(env.app.getState().screen, "session");
+  assert.equal(env.app.getState().sessionKey, "codex/thread-1");
+
+  findSessionToggle().click();
+  assert.equal(env.app.getState().sidebarOpen, true);
+  assert.equal(inboxCalls, 2);
+  const secondRefreshCall = env.fetch.calls.filter((call) => call.url === "/mobile/v1/inbox")[1];
+  assert.ok(secondRefreshCall);
+  assert.equal(secondRefreshCall.signal.aborted, false);
+  const otherItem2 = find(
+    sidebar,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === "thread-2",
+  );
+  assert.ok(otherItem2);
+  otherItem2.click();
+  assert.equal(env.app.getState().sidebarOpen, false);
+  assert.equal(secondRefreshCall.signal.aborted, true);
+  assert.equal(env.app.getState().sessionKey, "codex/thread-2");
+  assert.equal(sessionStream1.closed, true);
+  const sessionStream2 = env.EventSource.latest();
+  assert.equal(sessionStream2.url, "/mobile/v1/sessions/codex/thread-2/events");
+  assert.equal(env.EventSource.active().length, 1);
+  const activeItem2 = find(
+    sidebar,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === "thread-2",
+  );
+  assert.ok(activeItem2);
+  assert.ok(hasClass(activeItem2, "active"));
+  assert.equal(activeItem2.getAttribute("aria-current"), "page");
+
+  refresh2.resolve(
+    jsonResponse(200, {
+      sources: {},
+      items: [
+        { kind: "codex", id: "late-2", title: "迟到二", state: "idle", attention: "none" },
+      ],
+    }),
+  );
+  await flush();
+  assert.deepEqual(
+    env.app.getState().inbox.items.map((item) => item.id),
+    ["thread-1", "thread-2"],
+  );
+
+  findSessionToggle().click();
+  await flush();
+  assert.equal(inboxCalls, 3);
+  assert.equal(env.app.getState().screen, "session");
+  assert.equal(env.app.getState().sessionKey, "codex/thread-2");
+  assert.equal(sessionStream2.closed, false);
+  assert.equal(env.EventSource.active().length, 1);
+  assert.match(env.app.getState().inboxError, /Codex daemon 不可用/);
+  const sidebarError = findByClass(env.root, "sidebar-error");
+  assert.equal(sidebarError.hidden, false);
+  assert.match(sidebarError.textContent, /Codex daemon 不可用/);
+  const closeButton = find(
+    sidebar,
+    (node) => node.getAttribute("data-action") === "close-sidebar",
+  );
+  assert.ok(closeButton);
+  closeButton.click();
+  assert.equal(env.app.getState().sidebarOpen, false);
+});
+
+test("Esc 与遮罩关闭侧边栏、侧边栏协作大盘入口与 dispose 移除键盘监听", async (t) => {
+  const sessionItem = {
+    kind: "codex",
+    id: "thread-1",
+    title: "会话一",
+    state: "idle",
+    attention: "none",
+    updatedAt: "2026-12-16T00:00:00Z",
+  };
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: true },
+      });
+    }
+    if (request.url === "/mobile/v1/inbox" && request.method === "GET") {
+      return jsonResponse(200, { sources: {}, items: [sessionItem] });
+    }
+    if (request.url === "/mobile/v1/runs?scope=global" && request.method === "GET") {
+      return jsonResponse(200, { activeCount: 0, runs: [] });
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  const inboxStream = env.EventSource.latest();
+  inboxStream.emit("snapshot", { sources: {}, items: [sessionItem] });
+  await flush();
+  assert.equal(env.app.getState().screen, "session");
+  assert.equal(env.app.getState().sessionKey, "codex/thread-1");
+  const sessionStream = env.EventSource.latest();
+  assert.equal(sessionStream.url, "/mobile/v1/sessions/codex/thread-1/events");
+
+  const sidebar = findByClass(env.root, "sidebar");
+  const backdrop = findByClass(env.root, "sidebar-backdrop");
+  assert.ok(sidebar);
+  assert.ok(backdrop);
+  const findSessionToggle = () =>
+    find(
+      findByClass(env.root, "session-top"),
+      (node) => node.getAttribute("data-action") === "open-sidebar",
+    );
+
+  findSessionToggle().click();
+  await flush();
+  assert.equal(env.app.getState().sidebarOpen, true);
+  assert.match(sidebar.className, /\bopen\b/);
+  assert.equal(backdrop.hidden, false);
+  backdrop.click();
+  assert.equal(env.app.getState().sidebarOpen, false);
+  assert.equal(backdrop.hidden, true);
+  assert.doesNotMatch(sidebar.className, /\bopen\b/);
+
+  findSessionToggle().click();
+  await flush();
+  assert.equal(env.app.getState().sidebarOpen, true);
+  fire(env.document, "keydown", { key: "Escape" });
+  assert.equal(env.app.getState().sidebarOpen, false);
+  assert.doesNotMatch(sidebar.className, /\bopen\b/);
+
+  findSessionToggle().click();
+  await flush();
+  assert.equal(env.app.getState().sidebarOpen, true);
+  const runsButton = find(
+    sidebar,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-tab") === "runs",
+  );
+  assert.ok(runsButton);
+  runsButton.click();
+  await flush();
+  assert.equal(env.app.getState().sidebarOpen, false);
+  assert.equal(env.app.getState().screen, "runs");
+  assert.equal(sessionStream.closed, true);
+  assert.equal(env.EventSource.active().length, 0);
+  assert.ok(hasClass(runsButton, "active"));
+  assert.ok(env.fetch.calls.find((call) => call.url === "/mobile/v1/runs?scope=global"));
+
+  const headerToggle = find(
+    findByClass(env.root, "app-header"),
+    (node) => node.getAttribute("data-action") === "open-sidebar",
+  );
+  assert.ok(headerToggle);
+  headerToggle.click();
+  await flush();
+  assert.equal(env.app.getState().sidebarOpen, true);
+  env.app.dispose();
+  fire(env.document, "keydown", { key: "Escape" });
+  assert.equal(env.app.getState().sidebarOpen, true);
+});
+
+test("窄屏关闭侧边栏不可聚焦，宽屏切换恢复交互且 dispose 移除 MediaQuery 监听", async (t) => {
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: false },
+      });
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  let mediaMatches = false;
+  const mediaListeners = new Set();
+  const mediaQuery = {
+    media: "(min-width: 900px)",
+    get matches() {
+      return mediaMatches;
+    },
+    addEventListener(type, handler) {
+      if (type === "change") {
+        mediaListeners.add(handler);
+      }
+    },
+    removeEventListener(type, handler) {
+      if (type === "change") {
+        mediaListeners.delete(handler);
+      }
+    },
+  };
+  const triggerMediaChange = (matches) => {
+    mediaMatches = matches;
+    for (const handler of [...mediaListeners]) {
+      handler({ matches, media: mediaQuery.media });
+    }
+  };
+  const env = mountApp({
+    fetchHandler,
+    onMount: (value) => {
+      value.window.matchMedia = () => mediaQuery;
+    },
+  });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  const sidebar = env.document.getElementById("app-sidebar");
+  assert.ok(sidebar);
+  assert.equal(env.app.getState().paired, true);
+  assert.equal(env.app.getState().sidebarOpen, false);
+  assert.equal(sidebar.inert, true);
+  assert.equal(sidebar.getAttribute("inert"), "");
+  assert.equal(sidebar.getAttribute("aria-hidden"), "true");
+
+  const openToggle = findAction(env.root, "open-sidebar");
+  assert.ok(openToggle);
+  openToggle.click();
+  assert.equal(env.app.getState().sidebarOpen, true);
+  assert.equal(sidebar.inert, false);
+  assert.equal(sidebar.hasAttribute("inert"), false);
+  assert.equal(sidebar.getAttribute("aria-hidden"), null);
+
+  const closeButton = findAction(env.root, "close-sidebar");
+  assert.ok(closeButton);
+  closeButton.click();
+  assert.equal(env.app.getState().sidebarOpen, false);
+  assert.equal(sidebar.inert, true);
+  assert.equal(sidebar.getAttribute("inert"), "");
+  assert.equal(sidebar.getAttribute("aria-hidden"), "true");
+
+  assert.equal(mediaListeners.size, 1);
+  triggerMediaChange(true);
+  assert.equal(env.app.getState().sidebarOpen, false);
+  assert.equal(sidebar.inert, false);
+  assert.equal(sidebar.hasAttribute("inert"), false);
+  assert.equal(sidebar.getAttribute("aria-hidden"), null);
+
+  env.app.dispose();
+  assert.equal(mediaListeners.size, 0);
+  triggerMediaChange(false);
+  assert.equal(sidebar.inert, false);
+  assert.equal(sidebar.getAttribute("aria-hidden"), null);
 });

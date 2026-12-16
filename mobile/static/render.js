@@ -82,6 +82,20 @@ const ICONS = {
     ["circle", { cx: "11", cy: "11", r: "6.5" }],
     ["path", { d: "m16 16 4 4" }],
   ],
+  sidebar: [
+    ["rect", { x: "3.5", y: "4.5", width: "17", height: "15", rx: "2.5" }],
+    ["path", { d: "M9 4.5v15" }],
+  ],
+  refresh: [
+    ["path", { d: "M20 11a8 8 0 0 0-14.2-4.3L4 8.5" }],
+    ["path", { d: "M4 4.5v4h4" }],
+    ["path", { d: "M4 13a8 8 0 0 0 14.2 4.3L20 15.5" }],
+    ["path", { d: "M20 19.5v-4h-4" }],
+  ],
+  close: [
+    ["path", { d: "m6 6 12 12" }],
+    ["path", { d: "m18 6-12 12" }],
+  ],
   back: [["path", { d: "m14.5 5-7 7 7 7" }]],
   chevron: [["path", { d: "m9 5 7 7-7 7" }]],
   "arrow-up": [

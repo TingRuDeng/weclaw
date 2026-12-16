@@ -14,6 +14,7 @@ import {
   normalizeCapabilities,
   normalizeFeatures,
   pendingCount,
+  pickInitialSession,
   relatedRunsSummary,
   sessionStateLabel,
   shortProjectName,
@@ -199,6 +200,10 @@ export function createMobileApp(options = {}) {
     inboxProject: "",
     inboxQuery: "",
     inboxRecentExpanded: false,
+    sidebarOpen: false,
+    inboxLoaded: false,
+    sidebarRefreshing: false,
+    autoOpenSession: false,
     sessionKind: "",
     sessionId: "",
     sessionKey: "",
@@ -270,6 +275,10 @@ export function createMobileApp(options = {}) {
   let runDetailSeq = 0;
   let agDetailAbort = null;
   let agDetailSeq = 0;
+  let sidebarInboxAbort = null;
+  let sidebarInboxSeq = 0;
+  let sidebarMediaQuery = null;
+  let sidebarMediaListener = null;
   let disposed = false;
 
   function currentTheme() {
@@ -319,6 +328,12 @@ export function createMobileApp(options = {}) {
     const nextLabel = effective === "dark" ? "浅色" : "深色";
     menu.themeButton.textContent = `外观主题 · 当前${currentLabel}（切换${nextLabel}）`;
     menu.themeButton.setAttribute("aria-label", effective === "dark" ? "切换到浅色主题" : "切换到深色主题");
+    if (refs.sidebarThemeButton) {
+      refs.sidebarThemeButton.setAttribute(
+        "aria-label",
+        effective === "dark" ? "切换到浅色主题" : "切换到深色主题",
+      );
+    }
   }
 
   function updateMenuDialog() {
@@ -612,19 +627,217 @@ export function createMobileApp(options = {}) {
     return [interruptDialog, menuDialog, agDialog, runDialog];
   }
 
-  function buildShell() {
-    replaceChildren(doc, root, []);
-    root.className = "app-root";
-    refs.header = el(doc, "header", { class: "app-header" });
+  function createSidebarToggle() {
+    const button = el(doc, "button", {
+      class: "sidebar-toggle",
+      attrs: {
+        type: "button",
+        "data-action": "open-sidebar",
+        "aria-label": "打开侧边栏",
+        "aria-controls": "app-sidebar",
+        "aria-expanded": state.sidebarOpen ? "true" : "false",
+      },
+      on: { click: () => openSidebar() },
+    });
+    const iconWrap = el(doc, "span", { class: "sidebar-toggle-icon" });
+    iconWrap.appendChild(svgIcon(doc, "sidebar", { size: 20 }));
+    const dot = el(doc, "span", { class: "sidebar-pending-dot", props: { hidden: true } });
+    iconWrap.appendChild(dot);
+    button.appendChild(iconWrap);
+    return { button, dot };
+  }
+
+  function buildSidebar() {
+    refs.sidebarBackdrop = el(doc, "div", {
+      class: "sidebar-backdrop",
+      props: { hidden: true },
+      on: { click: () => closeSidebar() },
+    });
+    refs.sidebar = el(doc, "aside", {
+      class: "sidebar",
+      attrs: { id: "app-sidebar", "aria-label": "会话侧边栏" },
+      props: { hidden: !state.paired },
+    });
+
+    const head = el(doc, "div", { class: "sidebar-head" });
+    const brandRow = el(doc, "div", { class: "sidebar-brand-row" });
     const heading = el(doc, "div", { class: "app-heading" });
-    refs.title = el(doc, "h1", { class: "app-title", text: "WeClaw 遥控台" });
+    heading.appendChild(el(doc, "h1", { class: "app-title", text: "WeClaw" }));
     refs.statusDot = el(doc, "span", {
       class: "status-dot",
       attrs: { "aria-label": "来源状态正常" },
     });
+    heading.appendChild(refs.statusDot);
+    const headActions = el(doc, "div", { class: "sidebar-head-actions" });
+    refs.sidebarRefreshButton = el(doc, "button", {
+      class: "sidebar-icon-button",
+      attrs: { type: "button", "data-action": "refresh-sidebar", "aria-label": "刷新会话列表" },
+      on: { click: () => void refreshSidebarInbox() },
+    });
+    refs.sidebarRefreshButton.appendChild(svgIcon(doc, "refresh", { size: 17 }));
+    const closeButton = el(doc, "button", {
+      class: "sidebar-icon-button sidebar-close",
+      attrs: { type: "button", "data-action": "close-sidebar", "aria-label": "关闭侧边栏" },
+      on: { click: () => closeSidebar() },
+    });
+    closeButton.appendChild(svgIcon(doc, "close", { size: 17 }));
+    headActions.appendChild(refs.sidebarRefreshButton);
+    headActions.appendChild(closeButton);
+    brandRow.appendChild(heading);
+    brandRow.appendChild(headActions);
+    head.appendChild(brandRow);
+
+    refs.sourcesBanner = el(doc, "div", { class: "sources-banner warning", props: { hidden: true } });
+    refs.sidebarError = el(doc, "div", {
+      class: "error-banner sidebar-error",
+      props: { hidden: true },
+    });
+    const searchField = el(doc, "div", { class: "search-field" });
+    searchField.appendChild(svgIcon(doc, "search", { size: 16, class: "search-icon" }));
+    refs.sidebarSearchInput = el(doc, "input", {
+      attrs: {
+        type: "search",
+        placeholder: "搜索会话或项目",
+        "aria-label": "搜索会话或项目",
+        autocomplete: "off",
+      },
+      props: { value: state.inboxQuery || "" },
+    });
+    refs.sidebarSearchInput.addEventListener("input", (event) => {
+      state.inboxQuery = String((event && event.target && event.target.value) || "");
+      state.inboxRecentExpanded = false;
+      updateSidebarUI();
+    });
+    refs.sidebarSearchClear = el(doc, "button", {
+      class: "search-clear",
+      text: "×",
+      attrs: { type: "button", "aria-label": "清空搜索" },
+      props: { hidden: !state.inboxQuery },
+      on: {
+        click: () => {
+          state.inboxQuery = "";
+          state.inboxRecentExpanded = false;
+          if (refs.sidebarSearchInput.value !== "") {
+            refs.sidebarSearchInput.value = "";
+          }
+          updateSidebarUI();
+        },
+      },
+    });
+    searchField.appendChild(refs.sidebarSearchInput);
+    searchField.appendChild(refs.sidebarSearchClear);
+
+    const filterRow = el(doc, "div", { class: "inbox-filter-row" });
+    const segmented = el(doc, "div", {
+      class: "filter-segmented",
+      attrs: { role: "group", "aria-label": "按来源筛选" },
+    });
+    refs.sidebarFilterButtons = {};
+    for (const [key, label] of [
+      ["all", "全部"],
+      ["antigravity", "AG"],
+      ["codex", "Codex"],
+    ]) {
+      const button = el(doc, "button", {
+        class: "filter-pill",
+        text: label,
+        attrs: { type: "button", "data-kind-filter": key },
+        on: {
+          click: () => {
+            state.inboxFilter = key;
+            state.inboxRecentExpanded = false;
+            updateSidebarUI();
+          },
+        },
+      });
+      refs.sidebarFilterButtons[key] = button;
+      segmented.appendChild(button);
+    }
+    refs.sidebarProjectSelect = el(doc, "select", {
+      class: "project-select",
+      attrs: { "data-filter": "inbox-project", "aria-label": "按项目筛选会话" },
+      on: {
+        change: (event) => {
+          state.inboxProject = String((event && event.target && event.target.value) || "");
+          state.inboxRecentExpanded = false;
+          updateSidebarUI();
+        },
+      },
+    });
+    filterRow.appendChild(segmented);
+    filterRow.appendChild(refs.sidebarProjectSelect);
+    head.appendChild(refs.sourcesBanner);
+    head.appendChild(refs.sidebarError);
+    head.appendChild(searchField);
+    head.appendChild(filterRow);
+    refs.sidebar.appendChild(head);
+
+    const scroll = el(doc, "div", { class: "sidebar-scroll" });
+    refs.sidebarGroups = el(doc, "div", { class: "inbox-groups" });
+    scroll.appendChild(refs.sidebarGroups);
+    refs.sidebar.appendChild(scroll);
+
+    const foot = el(doc, "div", { class: "sidebar-foot" });
+    refs.sidebarRunsButton = el(doc, "button", {
+      class: "sidebar-runs-button",
+      attrs: { type: "button", "data-tab": "runs" },
+      props: { hidden: !state.features.aiRuns },
+      on: {
+        click: () => {
+          closeSidebar();
+          if (state.screen !== "runs") {
+            enterRuns();
+          }
+        },
+      },
+    });
+    refs.sidebarRunsButton.appendChild(svgIcon(doc, "runs", { size: 17 }));
+    refs.sidebarRunsButton.appendChild(el(doc, "span", { class: "sidebar-runs-label", text: "协作大盘" }));
+    refs.sidebarRunsDot = el(doc, "span", {
+      class: "sidebar-runs-dot",
+      props: { hidden: true },
+    });
+    refs.sidebarRunsButton.appendChild(refs.sidebarRunsDot);
+    foot.appendChild(refs.sidebarRunsButton);
+
+    const footRow = el(doc, "div", { class: "sidebar-foot-row" });
+    refs.sidebarDevice = el(doc, "span", { class: "sidebar-device", text: "本机遥控台" });
+    const footActions = el(doc, "div", { class: "sidebar-foot-actions" });
+    refs.sidebarThemeButton = el(doc, "button", {
+      class: "sidebar-icon-button",
+      attrs: { type: "button", "data-action": "toggle-theme", "aria-label": "切换主题" },
+      on: { click: () => toggleTheme() },
+    });
+    refs.sidebarThemeButton.appendChild(svgIcon(doc, "spark", { size: 17 }));
+    const moreButton = el(doc, "button", {
+      class: "sidebar-icon-button",
+      attrs: { type: "button", "data-action": "open-menu", "aria-label": "更多操作" },
+      on: {
+        click: () => {
+          closeSidebar();
+          openMenuDialog();
+        },
+      },
+    });
+    moreButton.appendChild(svgIcon(doc, "dots", { size: 18 }));
+    footActions.appendChild(refs.sidebarThemeButton);
+    footActions.appendChild(moreButton);
+    footRow.appendChild(refs.sidebarDevice);
+    footRow.appendChild(footActions);
+    foot.appendChild(footRow);
+    refs.sidebar.appendChild(foot);
+  }
+
+  function buildShell() {
+    replaceChildren(doc, root, []);
+    root.className = "app-root";
+    refs.header = el(doc, "header", { class: "app-header" });
+    refs.headerToggle = createSidebarToggle();
+    refs.header.appendChild(refs.headerToggle.button);
+    const heading = el(doc, "div", { class: "app-heading" });
+    refs.title = el(doc, "h1", { class: "app-title", text: "WeClaw 遥控台" });
     refs.subtitle = null;
     heading.appendChild(refs.title);
-    heading.appendChild(refs.statusDot);
     refs.moreButton = el(doc, "button", {
       class: "more-button",
       attrs: { type: "button", "data-action": "open-menu", "aria-label": "更多操作" },
@@ -643,35 +856,19 @@ export function createMobileApp(options = {}) {
       props: { hidden: true },
     });
     refs.main = el(doc, "main", { class: "app-main" });
-    refs.nav = el(doc, "nav", { class: "bottom-nav", attrs: { "aria-label": "主导航" } });
-    refs.navInbox = el(doc, "button", {
-      class: "nav-tab",
-      attrs: { type: "button", "data-tab": "inbox" },
-      on: { click: () => enterInbox() },
-    });
-    const inboxIconWrap = el(doc, "span", { class: "nav-icon-wrap" });
-    inboxIconWrap.appendChild(svgIcon(doc, "inbox", { size: 22 }));
-    refs.navBadge = el(doc, "span", { class: "nav-badge", text: "0", props: { hidden: true } });
-    inboxIconWrap.appendChild(refs.navBadge);
-    refs.navInbox.appendChild(inboxIconWrap);
-    refs.navInbox.appendChild(el(doc, "span", { class: "nav-label", text: "会话" }));
-    refs.navRuns = el(doc, "button", {
-      class: "nav-tab",
-      attrs: { type: "button", "data-tab": "runs" },
-      props: { hidden: true },
-      on: { click: () => enterRuns() },
-    });
-    const runsIconWrap = el(doc, "span", { class: "nav-icon-wrap" });
-    runsIconWrap.appendChild(svgIcon(doc, "runs", { size: 22 }));
-    refs.navRunsDot = el(doc, "span", { class: "nav-runs-dot", props: { hidden: true } });
-    runsIconWrap.appendChild(refs.navRunsDot);
-    refs.navRuns.appendChild(runsIconWrap);
-    refs.navRuns.appendChild(el(doc, "span", { class: "nav-label", text: "协作" }));
-    refs.nav.appendChild(refs.navInbox);
-    refs.nav.appendChild(refs.navRuns);
+    buildSidebar();
+    const stage = el(doc, "div", { class: "app-stage" });
+    stage.appendChild(refs.header);
+    stage.appendChild(refs.toast);
+    stage.appendChild(refs.main);
+    const shell = el(doc, "div", { class: "app-shell" });
+    shell.appendChild(refs.sidebarBackdrop);
+    shell.appendChild(refs.sidebar);
+    shell.appendChild(stage);
     const dialogs = buildDialogs();
-    replaceChildren(doc, root, [refs.header, refs.toast, refs.main, refs.nav, ...dialogs]);
+    replaceChildren(doc, root, [shell, ...dialogs]);
     applyTheme(currentTheme(), false);
+    updateSidebarUI();
   }
 
   function updateHeader() {
@@ -692,6 +889,108 @@ export function createMobileApp(options = {}) {
     if (refs.header) {
       refs.header.hidden = state.screen === "session";
     }
+    updateThemeButton();
+  }
+
+  function updateSidebarToggles() {
+    const pending = pendingCount(state.inbox);
+    const update = (entry) => {
+      if (!entry) {
+        return;
+      }
+      entry.button.setAttribute("aria-expanded", state.sidebarOpen ? "true" : "false");
+      entry.dot.hidden = pending === 0;
+    };
+    update(refs.headerToggle);
+    update(screenRefs && screenRefs.screen === "session" ? screenRefs.sidebarToggle : null);
+    if (refs.headerToggle) {
+      refs.headerToggle.button.hidden = !state.paired;
+    }
+  }
+
+  function isDesktopSidebar() {
+    if (sidebarMediaQuery) {
+      return Boolean(sidebarMediaQuery.matches);
+    }
+    try {
+      if (win && typeof win.matchMedia === "function") {
+        const query = win.matchMedia("(min-width: 900px)");
+        return Boolean(query && query.matches);
+      }
+    } catch {
+      // 旧环境缺少 matchMedia 时按窄屏处理。
+    }
+    return false;
+  }
+
+  function attachSidebarMediaListener() {
+    if (!win || typeof win.matchMedia !== "function") {
+      return;
+    }
+    try {
+      const query = win.matchMedia("(min-width: 900px)");
+      sidebarMediaQuery = query;
+      const listener = () => {
+        if (disposed) {
+          return;
+        }
+        updateSidebarUI();
+      };
+      if (query && typeof query.addEventListener === "function") {
+        query.addEventListener("change", listener);
+        sidebarMediaListener = listener;
+      } else if (query && typeof query.addListener === "function") {
+        query.addListener(listener);
+        sidebarMediaListener = listener;
+      }
+    } catch {
+      sidebarMediaQuery = null;
+      sidebarMediaListener = null;
+    }
+  }
+
+  function detachSidebarMediaListener() {
+    const query = sidebarMediaQuery;
+    const listener = sidebarMediaListener;
+    sidebarMediaQuery = null;
+    sidebarMediaListener = null;
+    if (!query || !listener) {
+      return;
+    }
+    try {
+      if (typeof query.removeEventListener === "function") {
+        query.removeEventListener("change", listener);
+      } else if (typeof query.removeListener === "function") {
+        query.removeListener(listener);
+      }
+    } catch {
+      // 忽略旧环境监听清理异常。
+    }
+  }
+
+  function updateSidebarUI() {
+    if (!refs.sidebar) {
+      return;
+    }
+    root.className = `app-root${state.paired ? " has-sidebar" : ""}`;
+    refs.sidebar.hidden = !state.paired;
+    refs.sidebar.className = `sidebar${state.sidebarOpen ? " open" : ""}`;
+    if (refs.sidebarBackdrop) {
+      refs.sidebarBackdrop.hidden = !state.paired || !state.sidebarOpen;
+      refs.sidebarBackdrop.className = `sidebar-backdrop${state.sidebarOpen ? " open" : ""}`;
+    }
+    const sidebarInteractive = state.paired && (isDesktopSidebar() || state.sidebarOpen);
+    if (sidebarInteractive) {
+      refs.sidebar.inert = false;
+      refs.sidebar.removeAttribute("inert");
+      refs.sidebar.removeAttribute("aria-hidden");
+    } else {
+      refs.sidebar.inert = true;
+      refs.sidebar.setAttribute("inert", "");
+      refs.sidebar.setAttribute("aria-hidden", "true");
+    }
+    updateSidebarToggles();
+
     const hasWarnings =
       sourceWarnings(state.inbox).length > 0 ||
       (state.screen === "runs" && Boolean(state.runs.error));
@@ -699,24 +998,105 @@ export function createMobileApp(options = {}) {
       refs.statusDot.className = `status-dot${hasWarnings ? " warn" : ""}`;
       refs.statusDot.setAttribute("aria-label", hasWarnings ? "来源状态异常" : "来源状态正常");
     }
-    updateThemeButton();
-  }
+    const warnings = sourceWarnings(state.inbox);
+    if (warnings.length > 0) {
+      refs.sourcesBanner.className = "sources-banner warning";
+      refs.sourcesBanner.textContent = warnings.map((warning) => warning.text).join(" · ");
+      refs.sourcesBanner.hidden = false;
+    } else {
+      refs.sourcesBanner.className = "sources-banner warning";
+      refs.sourcesBanner.textContent = "";
+      refs.sourcesBanner.hidden = true;
+    }
+    refs.sidebarError.textContent = state.inboxError || "";
+    refs.sidebarError.hidden = !state.inboxError;
+    if (refs.sidebarRefreshButton) {
+      refs.sidebarRefreshButton.disabled = state.sidebarRefreshing;
+    }
+    const activeFilter =
+      state.inboxFilter === "antigravity" || state.inboxFilter === "codex" ? state.inboxFilter : "all";
+    for (const [key, button] of Object.entries(refs.sidebarFilterButtons)) {
+      button.className = `filter-pill${key === activeFilter ? " active" : ""}`;
+    }
+    if (refs.sidebarSearchInput.value !== state.inboxQuery) {
+      refs.sidebarSearchInput.value = state.inboxQuery || "";
+    }
+    refs.sidebarSearchClear.hidden = !String(state.inboxQuery || "").trim();
+    const projects = extractInboxProjects(state.inbox.items);
+    if (state.inboxProject && !projects.includes(state.inboxProject)) {
+      state.inboxProject = "";
+      state.inboxRecentExpanded = false;
+    }
+    replaceChildren(doc, refs.sidebarProjectSelect, [
+      el(doc, "option", { text: "全部项目", attrs: { value: "" } }),
+      ...projects.map((project) => el(doc, "option", { text: project, attrs: { value: project } })),
+    ]);
+    refs.sidebarProjectSelect.value = state.inboxProject || "";
+    refs.sidebarProjectSelect.hidden = projects.length === 0;
+    refs.sidebarProjectSelect.className = `project-select${state.inboxProject ? " active" : ""}`;
+    const hasQuery = String(state.inboxQuery || "").trim() !== "";
+    const filteredItems = filterInboxItems(state.inbox.items, {
+      kind: activeFilter,
+      project: state.inboxProject,
+      query: state.inboxQuery,
+    });
+    const sections = inboxSections({ items: filteredItems });
+    const groups = [
+      ["pending", "待处理", sections.pending],
+      ["running", "运行中", sections.running],
+      ["recent", "最近活跃", sections.recent],
+    ];
+    const nodes = [];
+    for (const [groupKey, label, items] of groups) {
+      if (items.length === 0) {
+        continue;
+      }
+      const group = el(doc, "div", { class: "inbox-group", attrs: { "data-group": groupKey } });
+      group.appendChild(el(doc, "h3", { class: "group-title", text: `${label} (${items.length})` }));
+      const list = el(doc, "div", { class: "grouped-list" });
+      let visible = items;
+      let hiddenCount = 0;
+      if (groupKey === "recent" && !hasQuery && !state.inboxRecentExpanded && items.length > 15) {
+        visible = items.slice(0, 15);
+        hiddenCount = items.length - visible.length;
+      }
+      for (const item of visible) {
+        list.appendChild(inboxItemButton(item));
+      }
+      group.appendChild(list);
+      if (hiddenCount > 0) {
+        group.appendChild(
+          el(doc, "button", {
+            class: "load-more-button",
+            text: `展开其余 ${hiddenCount} 条`,
+            attrs: { type: "button", "data-action": "expand-recent" },
+            on: {
+              click: () => {
+                state.inboxRecentExpanded = true;
+                updateSidebarUI();
+              },
+            },
+          }),
+        );
+      }
+      nodes.push(group);
+    }
+    if (nodes.length === 0) {
+      let emptyText = state.inboxLoaded ? "暂无活跃会话" : "正在加载会话…";
+      if (hasQuery || activeFilter !== "all" || Boolean(state.inboxProject)) {
+        emptyText = "没有匹配的会话";
+      }
+      nodes.push(el(doc, "p", { class: "empty-hint sidebar-empty", text: emptyText }));
+    }
+    replaceChildren(doc, refs.sidebarGroups, nodes);
 
-  function updateNav() {
-    if (!refs.nav) {
-      return;
-    }
-    const visible = state.paired && (state.screen === "inbox" || state.screen === "runs");
-    refs.nav.hidden = !visible;
-    refs.navInbox.className = `nav-tab${state.screen === "inbox" ? " active" : ""}`;
-    refs.navRuns.className = `nav-tab${state.screen === "runs" ? " active" : ""}`;
-    refs.navRuns.hidden = !state.features.aiRuns;
-    const pending = pendingCount(state.inbox);
-    refs.navBadge.textContent = String(pending);
-    refs.navBadge.hidden = pending === 0;
-    if (refs.navRunsDot) {
-      refs.navRunsDot.hidden = !(state.features.aiRuns && state.runs.activeCount > 0);
-    }
+    refs.sidebarRunsButton.hidden = !state.features.aiRuns;
+    refs.sidebarRunsButton.className = `sidebar-runs-button${state.screen === "runs" ? " active" : ""}`;
+    refs.sidebarRunsDot.hidden = !(state.features.aiRuns && state.runs.activeCount > 0);
+    refs.sidebarDevice.textContent = state.device && state.device.name
+      ? String(state.device.name)
+      : "本机遥控台";
+    updateThemeButton();
   }
 
   function desiredScreenKey() {
@@ -728,7 +1108,7 @@ export function createMobileApp(options = {}) {
       return;
     }
     updateHeader();
-    updateNav();
+    updateSidebarUI();
     showToast(state.toast);
     const key = desiredScreenKey();
     const needsRebuild =
@@ -753,7 +1133,7 @@ export function createMobileApp(options = {}) {
     if (state.screen === "unpaired") {
       updateUnpairedUI();
     } else if (state.screen === "inbox") {
-      updateInboxUI();
+      updateInboxStageUI();
     } else if (state.screen === "runs") {
       updateRunsUI();
     } else if (state.screen === "session") {
@@ -924,7 +1304,7 @@ export function createMobileApp(options = {}) {
       state.pairHint = "";
       state.pairError = "";
       applyPairedPayload(payload);
-      enterInbox();
+      enterInbox({ autoOpen: true });
     } catch (error) {
       state.pairBusy = false;
       state.pairError = mapPairError(error);
@@ -962,98 +1342,28 @@ export function createMobileApp(options = {}) {
   }
 
   function buildInboxScreen() {
-    const section = el(doc, "section", { class: "screen-panel inbox-screen" });
-    const sourcesBanner = el(doc, "div", { class: "sources-banner warning", props: { hidden: true } });
-    const errorBanner = el(doc, "div", { class: "error-banner", props: { hidden: true } });
-    const toolbar = el(doc, "div", { class: "inbox-toolbar" });
-    const searchField = el(doc, "div", { class: "search-field" });
-    searchField.appendChild(svgIcon(doc, "search", { size: 16, class: "search-icon" }));
-    const searchInput = el(doc, "input", {
-      attrs: { type: "search", placeholder: "搜索会话或项目", "aria-label": "搜索会话或项目", autocomplete: "off" },
-      props: { value: state.inboxQuery || "" },
+    const section = el(doc, "section", { class: "screen-panel inbox-stage" });
+    const card = el(doc, "div", { class: "inbox-stage-card" });
+    const statusText = el(doc, "p", { class: "inbox-stage-text", text: "正在加载会话…" });
+    const hint = el(doc, "p", { class: "muted inbox-stage-hint", props: { hidden: true } });
+    const runsButton = el(doc, "button", {
+      class: "primary-button inbox-stage-runs",
+      text: "查看协作大盘",
+      attrs: { type: "button", "data-action": "inbox-runs" },
+      props: { hidden: true },
+      on: { click: () => enterRuns() },
     });
-    searchInput.addEventListener("input", (event) => {
-      state.inboxQuery = String((event && event.target && event.target.value) || "");
-      state.inboxRecentExpanded = false;
-      updateInboxUI();
-    });
-    const searchClear = el(doc, "button", {
-      class: "search-clear",
-      text: "×",
-      attrs: { type: "button", "aria-label": "清空搜索" },
-      props: { hidden: !state.inboxQuery },
-      on: {
-        click: () => {
-          state.inboxQuery = "";
-          state.inboxRecentExpanded = false;
-          if (searchInput.value !== "") {
-            searchInput.value = "";
-          }
-          updateInboxUI();
-        },
-      },
-    });
-    searchField.appendChild(searchInput);
-    searchField.appendChild(searchClear);
-
-    const filterRow = el(doc, "div", { class: "inbox-filter-row" });
-    const segmented = el(doc, "div", {
-      class: "filter-segmented",
-      attrs: { role: "group", "aria-label": "按来源筛选" },
-    });
-    const filterButtons = {};
-    for (const [key, label] of [
-      ["all", "全部"],
-      ["antigravity", "AG"],
-      ["codex", "Codex"],
-    ]) {
-      const button = el(doc, "button", {
-        class: "filter-pill",
-        text: label,
-        attrs: { type: "button", "data-kind-filter": key },
-        on: {
-          click: () => {
-            state.inboxFilter = key;
-            state.inboxRecentExpanded = false;
-            updateInboxUI();
-          },
-        },
-      });
-      filterButtons[key] = button;
-      segmented.appendChild(button);
-    }
-    const projectSelect = el(doc, "select", {
-      class: "project-select",
-      attrs: { "data-filter": "inbox-project", "aria-label": "按项目筛选会话" },
-      on: {
-        change: (event) => {
-          state.inboxProject = String((event && event.target && event.target.value) || "");
-          state.inboxRecentExpanded = false;
-          updateInboxUI();
-        },
-      },
-    });
-    filterRow.appendChild(segmented);
-    filterRow.appendChild(projectSelect);
-    toolbar.appendChild(searchField);
-    toolbar.appendChild(filterRow);
-    const groups = el(doc, "div", { class: "inbox-groups" });
-    section.appendChild(sourcesBanner);
-    section.appendChild(errorBanner);
-    section.appendChild(toolbar);
-    section.appendChild(groups);
+    card.appendChild(statusText);
+    card.appendChild(hint);
+    card.appendChild(runsButton);
+    section.appendChild(card);
     refs.main.appendChild(section);
     screenRefs = {
       screen: "inbox",
       key: "inbox",
-      sourcesBanner,
-      errorBanner,
-      toolbar,
-      groups,
-      filterButtons,
-      searchInput,
-      searchClear,
-      projectSelect,
+      statusText,
+      hint,
+      runsButton,
     };
   }
 
@@ -1087,14 +1397,25 @@ export function createMobileApp(options = {}) {
   }
 
   function inboxItemButton(item) {
+    const active = state.screen === "session" && state.sessionKey === `${item.kind}/${item.id}`;
     const button = el(doc, "button", {
-      class: "inbox-item",
+      class: `inbox-item${active ? " active" : ""}`,
       attrs: {
         type: "button",
         "data-kind": item.kind || "",
         "data-id": item.id || "",
+        ...(active ? { "aria-current": "page" } : {}),
       },
-      on: { click: () => openSession(item.kind, item.id) },
+      on: {
+        click: () => {
+          if (state.screen === "session" && state.sessionKey === `${item.kind}/${item.id}`) {
+            closeSidebar();
+            return;
+          }
+          closeSidebar();
+          openSession(item.kind, item.id);
+        },
+      },
     });
     const attention = String(item.attention || "").toLowerCase();
     const sessionState = String(item.state || "").toLowerCase();
@@ -1146,98 +1467,129 @@ export function createMobileApp(options = {}) {
     return button;
   }
 
-  function updateInboxUI() {
+  function updateInboxStageUI() {
     if (!screenRefs || screenRefs.screen !== "inbox") {
       return;
     }
-    const warnings = sourceWarnings(state.inbox);
-    if (warnings.length > 0) {
-      screenRefs.sourcesBanner.className = "sources-banner warning";
-      screenRefs.sourcesBanner.textContent = warnings.map((warning) => warning.text).join(" · ");
-      screenRefs.sourcesBanner.hidden = false;
-    } else {
-      screenRefs.sourcesBanner.className = "sources-banner warning";
-      screenRefs.sourcesBanner.textContent = "";
-      screenRefs.sourcesBanner.hidden = true;
+    const items = Array.isArray(state.inbox && state.inbox.items) ? state.inbox.items : [];
+    if (!state.inboxLoaded) {
+      screenRefs.statusText.textContent = "正在加载会话…";
+      screenRefs.hint.hidden = true;
+      screenRefs.runsButton.hidden = true;
+      return;
     }
-    screenRefs.errorBanner.textContent = state.inboxError || "";
-    screenRefs.errorBanner.hidden = !state.inboxError;
-    const activeFilter =
-      state.inboxFilter === "antigravity" || state.inboxFilter === "codex" ? state.inboxFilter : "all";
-    for (const [key, button] of Object.entries(screenRefs.filterButtons)) {
-      button.className = `filter-pill${key === activeFilter ? " active" : ""}`;
+    if (items.length === 0) {
+      screenRefs.statusText.textContent = "暂无活跃会话";
+      screenRefs.hint.textContent = "新会话出现时会自动通知";
+      screenRefs.hint.hidden = false;
+      screenRefs.runsButton.hidden = !state.features.aiRuns;
+      return;
     }
-    if (screenRefs.searchInput.value !== state.inboxQuery) {
-      screenRefs.searchInput.value = state.inboxQuery || "";
-    }
-    screenRefs.searchClear.hidden = !String(state.inboxQuery || "").trim();
-    const projects = extractInboxProjects(state.inbox.items);
-    if (state.inboxProject && !projects.includes(state.inboxProject)) {
-      state.inboxProject = "";
-      state.inboxRecentExpanded = false;
-    }
-    replaceChildren(doc, screenRefs.projectSelect, [
-      el(doc, "option", { text: "全部项目", attrs: { value: "" } }),
-      ...projects.map((project) => el(doc, "option", { text: project, attrs: { value: project } })),
-    ]);
-    screenRefs.projectSelect.value = state.inboxProject || "";
-    screenRefs.projectSelect.hidden = projects.length === 0;
-    screenRefs.projectSelect.className = `project-select${state.inboxProject ? " active" : ""}`;
-    const hasQuery = String(state.inboxQuery || "").trim() !== "";
-    const filteredItems = filterInboxItems(state.inbox.items, {
-      kind: activeFilter,
-      project: state.inboxProject,
-      query: state.inboxQuery,
-    });
-    const sections = inboxSections({ items: filteredItems });
-    const groups = [
-      ["pending", "待处理", sections.pending],
-      ["running", "运行中", sections.running],
-      ["recent", "最近活跃", sections.recent],
-    ];
-    const nodes = [];
-    for (const [groupKey, label, items] of groups) {
-      if (items.length === 0) {
-        continue;
+    screenRefs.statusText.textContent = "在侧边栏选择会话";
+    screenRefs.hint.textContent = "点击左上角按钮打开会话列表";
+    screenRefs.hint.hidden = false;
+    screenRefs.runsButton.hidden = true;
+  }
+
+  function abortSidebarInbox() {
+    sidebarInboxSeq += 1;
+    if (sidebarInboxAbort) {
+      try {
+        sidebarInboxAbort.abort();
+      } catch {
+        // 忽略已结束的列表刷新。
       }
-      const group = el(doc, "div", { class: "inbox-group", attrs: { "data-group": groupKey } });
-      group.appendChild(el(doc, "h3", { class: "group-title", text: `${label} (${items.length})` }));
-      const list = el(doc, "div", { class: "grouped-list" });
-      let visible = items;
-      let hiddenCount = 0;
-      if (groupKey === "recent" && !hasQuery && !state.inboxRecentExpanded && items.length > 15) {
-        visible = items.slice(0, 15);
-        hiddenCount = items.length - visible.length;
-      }
-      for (const item of visible) {
-        list.appendChild(inboxItemButton(item));
-      }
-      group.appendChild(list);
-      if (hiddenCount > 0) {
-        group.appendChild(
-          el(doc, "button", {
-            class: "load-more-button",
-            text: `展开其余 ${hiddenCount} 条`,
-            attrs: { type: "button", "data-action": "expand-recent" },
-            on: {
-              click: () => {
-                state.inboxRecentExpanded = true;
-                updateInboxUI();
-              },
-            },
-          }),
-        );
-      }
-      nodes.push(group);
+      sidebarInboxAbort = null;
     }
-    if (nodes.length === 0) {
-      const emptyText =
-        hasQuery || activeFilter !== "all" || Boolean(state.inboxProject) ? "没有匹配的会话" : "暂无活跃会话";
-      nodes.push(el(doc, "p", { class: "empty-hint", text: emptyText }));
+    state.sidebarRefreshing = false;
+  }
+
+  async function refreshSidebarInbox() {
+    if (disposed || !state.paired) {
+      return;
     }
-    replaceChildren(doc, screenRefs.groups, nodes);
-    updateHeader();
-    updateNav();
+    abortSidebarInbox();
+    const seq = sidebarInboxSeq;
+    const controller = new AbortController();
+    sidebarInboxAbort = controller;
+    state.sidebarRefreshing = true;
+    updateSidebarUI();
+    try {
+      const payload = await client.request("/mobile/v1/inbox", { signal: controller.signal });
+      if (controller.signal.aborted || seq !== sidebarInboxSeq || disposed || !state.paired) {
+        return;
+      }
+      state.inbox = normalizeInbox(payload);
+      state.inboxLoaded = true;
+      state.inboxError = "";
+      state.sidebarRefreshing = false;
+      updateSidebarUI();
+      updateInboxStageUI();
+    } catch (error) {
+      if (controller.signal.aborted || seq !== sidebarInboxSeq || disposed || !state.paired) {
+        return;
+      }
+      state.sidebarRefreshing = false;
+      if (!(error && error.status === 401)) {
+        state.inboxError = mapApiError(error);
+        updateSidebarUI();
+      }
+    } finally {
+      if (sidebarInboxAbort === controller) {
+        sidebarInboxAbort = null;
+      }
+    }
+  }
+
+  function openSidebar() {
+    if (!state.paired || disposed) {
+      return;
+    }
+    state.sidebarOpen = true;
+    updateSidebarUI();
+    if (state.screen !== "inbox") {
+      void refreshSidebarInbox();
+    }
+  }
+
+  function closeSidebar() {
+    state.sidebarOpen = false;
+    abortSidebarInbox();
+    updateSidebarUI();
+  }
+
+  function hasOpenDialog() {
+    for (const entry of Object.values(refs.dialogs || {})) {
+      if (entry && entry.dialog && entry.dialog.open) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function handleKeyDown(event) {
+    if (disposed || !event || event.key !== "Escape" || !state.sidebarOpen) {
+      return;
+    }
+    if (hasOpenDialog()) {
+      return;
+    }
+    closeSidebar();
+  }
+
+  function handleInboxPayload(payload) {
+    state.inboxLoaded = true;
+    state.inbox = normalizeInbox(payload);
+    state.inboxError = "";
+    updateSidebarUI();
+    updateInboxStageUI();
+    if (state.autoOpenSession && state.screen === "inbox") {
+      state.autoOpenSession = false;
+      const target = pickInitialSession(state.inbox);
+      if (target && target.kind && target.id) {
+        openSession(target.kind, target.id);
+      }
+    }
   }
 
   function openInboxStream() {
@@ -1249,22 +1601,19 @@ export function createMobileApp(options = {}) {
         if (state.screen !== "inbox") {
           return;
         }
-        state.inbox = normalizeInbox(payload);
-        state.inboxError = "";
-        updateInboxUI();
+        handleInboxPayload(payload);
       },
       "inbox.updated"(payload) {
         if (state.screen !== "inbox") {
           return;
         }
-        state.inbox = normalizeInbox(payload);
-        state.inboxError = "";
-        updateInboxUI();
+        handleInboxPayload(payload);
       },
       onOpen() {
         if (state.screen === "inbox" && state.inboxError) {
           state.inboxError = "";
-          updateInboxUI();
+          updateSidebarUI();
+          updateInboxStageUI();
         }
       },
       onError() {
@@ -1272,7 +1621,8 @@ export function createMobileApp(options = {}) {
           return;
         }
         state.inboxError = "实时收件箱连接中断，正在重连…";
-        updateInboxUI();
+        updateSidebarUI();
+        updateInboxStageUI();
       },
     });
   }
@@ -1444,7 +1794,7 @@ export function createMobileApp(options = {}) {
       );
     }
     updateHeader();
-    updateNav();
+    updateSidebarUI();
   }
 
   function autoGrowTextarea(textarea) {
@@ -1460,12 +1810,7 @@ export function createMobileApp(options = {}) {
   function buildSessionScreen() {
     const section = el(doc, "section", { class: "screen-panel session-screen" });
     const top = el(doc, "div", { class: "session-top" });
-    const backButton = el(doc, "button", {
-      class: "secondary-button back-button",
-      attrs: { type: "button", "data-action": "back", "aria-label": "返回" },
-      on: { click: () => enterInbox() },
-    });
-    backButton.appendChild(svgIcon(doc, "back", { size: 20 }));
+    const sidebarToggle = createSidebarToggle();
     const heading = el(doc, "div", { class: "session-heading" });
     const title = el(doc, "h2", { text: "会话接管" });
     const meta = el(doc, "span", { class: "session-meta", text: "" });
@@ -1476,7 +1821,7 @@ export function createMobileApp(options = {}) {
     const topSide = el(doc, "div", { class: "session-top-side" });
     topSide.appendChild(stateBadge);
     topSide.appendChild(related);
-    top.appendChild(backButton);
+    top.appendChild(sidebarToggle.button);
     top.appendChild(heading);
     top.appendChild(topSide);
 
@@ -1562,6 +1907,7 @@ export function createMobileApp(options = {}) {
     screenRefs = {
       screen: "session",
       key: state.sessionKey,
+      sidebarToggle,
       title,
       meta,
       stateBadge,
@@ -1589,6 +1935,7 @@ export function createMobileApp(options = {}) {
       sendButton,
     };
     autoGrowTextarea(composerInput);
+    updateSidebarToggles();
   }
 
   function sessionKindLabel(kind) {
@@ -3250,16 +3597,18 @@ export function createMobileApp(options = {}) {
     abortRunDetail();
     abortAgDetail();
     closeAllDialogs();
+    state.autoOpenSession = false;
     state.sessionSentMessages = [];
     state.toast = "";
   }
 
-  function enterInbox() {
+  function enterInbox({ autoOpen = false } = {}) {
     if (!state.paired) {
       return;
     }
     leaveScreen();
     state.screen = "inbox";
+    state.autoOpenSession = Boolean(autoOpen);
     state.inboxError = "";
     renderCurrentScreen({ force: true });
     openInboxStream();
@@ -3298,6 +3647,7 @@ export function createMobileApp(options = {}) {
 
   function transitionToUnpaired(message, { clearAuth = true } = {}) {
     leaveScreen();
+    closeSidebar();
     state.paired = false;
     state.device = null;
     state.capabilities = normalizeCapabilities(null);
@@ -3313,6 +3663,9 @@ export function createMobileApp(options = {}) {
     state.inboxProject = "";
     state.inboxQuery = "";
     state.inboxRecentExpanded = false;
+    state.inboxLoaded = false;
+    state.autoOpenSession = false;
+    state.sidebarRefreshing = false;
     state.runs = {
       all: [],
       activeCount: 0,
@@ -3366,10 +3719,12 @@ export function createMobileApp(options = {}) {
     if (disposed) {
       return;
     }
+    attachSidebarMediaListener();
     buildShell();
     client.onUnauthorized = (info) => handleUnauthorized(info);
     if (doc && typeof doc.addEventListener === "function") {
       doc.addEventListener("visibilitychange", handleVisibilityChange);
+      doc.addEventListener("keydown", handleKeyDown);
     }
     const fragment = extractPairFromLocation(location, history);
     if (fragment) {
@@ -3390,7 +3745,7 @@ export function createMobileApp(options = {}) {
         return;
       }
       applyPairedPayload(payload);
-      enterInbox();
+      enterInbox({ autoOpen: true });
     } catch (error) {
       if (disposed) {
         return;
@@ -3407,6 +3762,8 @@ export function createMobileApp(options = {}) {
 
   function dispose() {
     disposed = true;
+    detachSidebarMediaListener();
+    abortSidebarInbox();
     closeActiveStream();
     resetSessionControllers();
     stopRunsPolling();
@@ -3416,6 +3773,7 @@ export function createMobileApp(options = {}) {
     closeAllDialogs();
     if (doc && typeof doc.removeEventListener === "function") {
       doc.removeEventListener("visibilitychange", handleVisibilityChange);
+      doc.removeEventListener("keydown", handleKeyDown);
     }
   }
 
