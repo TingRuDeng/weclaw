@@ -422,6 +422,71 @@ weclaw doctor
 
 `weclaw web` 默认只监听 `127.0.0.1:39282`，通过不会发送到服务端的 URL fragment 注入 token，并打开浏览器。Agent、进度、平台或机器人白名单和工作目录等软配置支持热重载；平台启用、凭证或账号拓扑变化需要重启。配置页会携带版本指纹；如果后台配置已被命令行或消息端修改，旧页面保存会明确提示冲突，需要重新加载后再提交，避免覆盖最新白名单。内置服务不提供 TLS；非回环监听默认拒绝，确需在可信内网暴露时必须显式使用 `--allow-insecure-http`（未指定 `--token` 时仍会自动生成强随机 token），公网访问应通过 HTTPS 隧道或反向代理。
 
+### 手机端遥控台（PWA / 鸿蒙壳 + frp HTTPS）
+
+手机控制面使用独立监听（默认 `127.0.0.1:18012`），只提供 `/mobile/v1/*` 与内嵌三屏 PWA（收件箱、会话接管、协作大盘），不会代理本机高敏 API。建议通过 HTTPS 反向代理或 frp 暴露示例域名，不要直接开放内网 HTTP：
+
+```json
+{
+  "mobile": {
+    "enabled": true,
+    "addr": "127.0.0.1:18012",
+    "public_origin": "https://mobile.example.com",
+    "ai_runs": {
+      "enabled": true,
+      "auto_start": false
+    }
+  }
+}
+```
+
+配对与设备管理（服务运行时在电脑上执行）：
+
+```bash
+weclaw mobile pair
+weclaw mobile devices
+weclaw mobile revoke <device-id>
+```
+
+`pair` 生成 5 分钟有效的一次性二维码和 8 位短码；二维码链接形如 `https://mobile.example.com/#pair=<secret>`，手机打开后前端会立即读取并清除 URL fragment。iPhone PWA 使用 HttpOnly Cookie + CSRF Token（同源请求和原生 `EventSource`），鸿蒙 ArkWeb 壳通过 `window.WeClawNative` 读取并使用 Bearer Token 与 Fetch SSE；两种模式都不把 Token 写入 `localStorage`/`sessionStorage`。协作大盘 Tab 仅在配对响应 `features.aiRuns=true` 且 AI Runs 客户端可用时显示，Diff 只在打开「改动」标签或点击刷新时按需加载。
+
+反向代理必须关闭 SSE 响应缓冲。Nginx 示例（`Host` 与转发头必须匹配 `public_origin`，否则会被手机服务拒绝）：
+
+```nginx
+server {
+  listen 443 ssl;
+  server_name mobile.example.com;
+  # ssl_certificate /path/to/fullchain.pem;
+  # ssl_certificate_key /path/to/privkey.pem;
+
+  location / {
+    proxy_pass http://127.0.0.1:18012;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_cache off;
+    gzip off;
+    proxy_read_timeout 3600s;
+  }
+}
+```
+
+frp 示例（`frpc.toml`，TLS 可在 frps 或 Nginx 终止；确保 frp 不压缩/缓冲长连接，`local_port` 指向 WeClaw 手机监听或 Nginx 回源端口）：
+
+```toml
+[[proxies]]
+name = "weclaw-mobile"
+type = "https"
+custom_domains = ["mobile.example.com"]
+local_ip = "127.0.0.1"
+local_port = 18012
+transport.useCompression = false
+```
+
+WeClaw 的静态资源与 SSE 响应已设置 `X-Accel-Buffering: no`，但 Nginx/frp 仍需显式关闭响应缓冲和压缩，否则手机端收件箱/会话事件会延迟到连接结束才到达。
+
 `weclaw doctor` 默认只读，检查 SQLite、Linux bubblewrap、Node.js/npm、Codex app-server、官方 standalone、Claude CLI、ACP adapter 和 Agy ACP。native 与显式 daemon/shared 缺少 standalone 时报告依赖失败并给出 doctor --fix --components codex 指引；native 的服务启动仍按需加载 Codex。显式 managed 不要求 standalone。仅影响可选能力的依赖缺失报告警告。
 
 首次安装在有控制终端时通过 `/dev/tty` 进入同一个 `weclaw doctor --fix` 向导，不会让 `curl | sh` 的脚本输入被依赖选择消费。没有控制终端时只运行只读检查并打印后续命令；可用 `WECLAW_SKIP_DEPENDENCY_SETUP=1` 显式跳过该检查与向导。非交互安装依赖必须单独同时指定组件和确认，例如 `weclaw doctor --fix --components sqlite3,bubblewrap --yes`，不会默认安装全部组件。

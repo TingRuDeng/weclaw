@@ -1,0 +1,2754 @@
+import { createBridge, extractPairFromLocation } from "./bridge.js";
+import { el, replaceChildren, renderDiff, renderMarkdown } from "./render.js";
+import {
+  RUNS_POLL_ACTIVE_MS,
+  RUNS_POLL_IDLE_MS,
+  extractRunsPayload,
+  filterRuns,
+  formatUpdatedAt,
+  inboxSections,
+  interactionKindLabel,
+  normalizeCapabilities,
+  normalizeFeatures,
+  pendingCount,
+  relatedRunsSummary,
+  sessionStateLabel,
+  sourceWarnings,
+  validatePairCode,
+} from "./state.js";
+
+const THEME_STORAGE_KEY = "weclaw-mobile-theme";
+
+function mapPairError(error) {
+  const status = error && error.status;
+  const code = (error && error.code) || "";
+  if (status === 429 || code === "rate_limited") {
+    return "配对尝试过于频繁，请稍后再试";
+  }
+  if (status === 401 || code === "session_expired" || code === "session_revoked") {
+    return "配对凭据已过期或已使用，请重新生成配对码";
+  }
+  if (status === 400 || code === "invalid_request") {
+    return "配对凭据无效，请检查短码或二维码";
+  }
+  if (status === 0 || code === "network_error") {
+    return "无法连接服务，请检查网络与公网地址";
+  }
+  return (error && error.message) || "配对失败，请稍后重试";
+}
+
+function codeMessage(code) {
+  switch (code) {
+    case "delivery_unknown":
+      return "结果未确认，不自动重发。请刷新会话确认状态。";
+    case "turn_changed":
+      return "活动 turn 已变化，请刷新会话";
+    case "interaction_resolved":
+      return "交互已处理或已过期";
+    case "conversation_busy":
+      return "会话当前忙碌，请稍后再试";
+    case "session_not_found":
+      return "会话不存在";
+    case "session_revoked":
+      return "设备会话已吊销，请重新配对";
+    case "session_expired":
+      return "设备会话已过期，请重新配对";
+    case "run_not_found":
+      return "任务已失效，请刷新列表";
+    case "workspace_forbidden":
+      return "工作空间未授权";
+    case "ai_runs_unavailable":
+      return "AI Runs 不可用";
+    case "daemon_unavailable":
+      return "Codex daemon 不可用";
+    case "sidecar_unavailable":
+      return "Antigravity sidecar 不可用";
+    case "runtime_draining":
+      return "服务正在排空，请稍后再试";
+    default:
+      return "";
+  }
+}
+
+function mapApiError(error) {
+  if (!error) {
+    return "请求失败，请稍后重试";
+  }
+  if (error.status === 0 || error.code === "network_error") {
+    return "无法连接服务，请检查网络";
+  }
+  const mapped = codeMessage(error.code);
+  if (mapped) {
+    return mapped;
+  }
+  return error.message || "请求失败，请稍后重试";
+}
+
+function syncWarningText(code) {
+  if (code === "daemon_unavailable") {
+    return "Codex 同步已降级：daemon 暂不可用";
+  }
+  if (code === "sidecar_unavailable") {
+    return "Antigravity 同步已降级：sidecar 暂不可用";
+  }
+  return "实时同步已降级，请稍后重试";
+}
+
+function parseScannedPair(result) {
+  if (result && typeof result === "object") {
+    const secret = typeof result.secret === "string" ? result.secret.trim() : "";
+    const code = typeof result.code === "string" ? result.code.trim() : "";
+    const pairId = typeof result.pairId === "string" ? result.pairId.trim() : "";
+    if (secret || pairId || code) {
+      return { secret, pairId, code };
+    }
+    const nested = result.url || result.value || result.text || "";
+    if (typeof nested === "string") {
+      return parseScannedPair(nested);
+    }
+    return null;
+  }
+  const raw = typeof result === "string" ? result.trim() : "";
+  if (!raw) {
+    return null;
+  }
+  const hashIndex = raw.indexOf("#");
+  if (hashIndex !== -1) {
+    try {
+      const params = new URLSearchParams(raw.slice(hashIndex + 1));
+      const secret = (params.get("pair") || "").trim();
+      const pairId = (params.get("pairId") || params.get("pair_id") || "").trim();
+      if (secret || pairId) {
+        return { secret, pairId, code: "" };
+      }
+    } catch {
+      // 继续按原始文本解析。
+    }
+  }
+  const queryMatch = raw.match(/(?:^|[?&])pair=([^&#]+)/);
+  if (queryMatch) {
+    return { secret: decodeURIComponent(queryMatch[1]), pairId: "", code: "" };
+  }
+  if (validatePairCode(raw)) {
+    return { secret: "", pairId: "", code: raw };
+  }
+  if (/^[A-Za-z0-9_-]{16,}$/.test(raw)) {
+    return { secret: raw, pairId: "", code: "" };
+  }
+  return null;
+}
+
+export function createMobileApp(options = {}) {
+  const win = options.window || (typeof window !== "undefined" ? window : globalThis);
+  const doc = options.document || (win && win.document) || globalThis.document;
+  const root = doc && typeof doc.getElementById === "function" ? doc.getElementById("app") : null;
+  if (!root) {
+    throw new Error("WeClaw mobile app root #app is missing");
+  }
+  const fetchImpl =
+    options.fetch ||
+    (win && typeof win.fetch === "function" ? win.fetch.bind(win) : globalThis.fetch?.bind(globalThis));
+  const EventSourceCtor =
+    options.EventSource || (win && win.EventSource) || globalThis.EventSource;
+  const scheduler = options.scheduler || {
+    setTimeout: (callback, delay) =>
+      (win && typeof win.setTimeout === "function" ? win.setTimeout : globalThis.setTimeout)(callback, delay),
+    clearTimeout: (timer) =>
+      (win && typeof win.clearTimeout === "function" ? win.clearTimeout : globalThis.clearTimeout)(timer),
+  };
+  const storage =
+    options.storage !== undefined ? options.storage : win && win.localStorage ? win.localStorage : null;
+  const location =
+    options.location || (win && win.location) || { pathname: "/", search: "", hash: "" };
+  const history =
+    options.history ||
+    (win && win.history) || {
+      replaceState() {},
+    };
+  const native =
+    options.native !== undefined ? options.native : win && win.WeClawNative ? win.WeClawNative : null;
+
+  const client = createBridge({
+    window: win,
+    native,
+    fetchImpl,
+    EventSource: EventSourceCtor,
+    scheduler,
+    location,
+    history,
+  });
+
+  const state = {
+    screen: "unpaired",
+    paired: false,
+    device: null,
+    capabilities: normalizeCapabilities(null),
+    features: { aiRuns: false },
+    pairBusy: false,
+    pairError: "",
+    pairHint: "",
+    pairCode: "",
+    deviceName: "",
+    inbox: { sources: {}, items: [] },
+    inboxError: "",
+    sessionKind: "",
+    sessionId: "",
+    sessionKey: "",
+    session: null,
+    sessionProgress: [],
+    sessionProgressErrors: [],
+    sessionReply: "",
+    sessionInteractions: [],
+    sessionError: "",
+    sessionNotice: "",
+    sessionSyncWarning: "",
+    sessionStreamWarning: "",
+    composerText: "",
+    composerBusy: false,
+    interactionBusyId: "",
+    interactionSelections: {},
+    interactionErrors: {},
+    interruptBusy: false,
+    agRuns: { loaded: false, loading: false, error: "", runs: [], activeCount: 0, count: 0 },
+    agDrawer: { open: false, selectedKey: "" },
+    runs: {
+      all: [],
+      activeCount: 0,
+      projects: [],
+      loading: false,
+      loaded: false,
+      error: "",
+      filterProject: "",
+      runningOnly: false,
+    },
+    runDrawer: {
+      open: false,
+      runKey: "",
+      run: null,
+      tab: "activity",
+      diff: null,
+      diffLoading: false,
+      diffError: "",
+      diffTruncated: false,
+    },
+    confirmInterrupt: { open: false, busy: false, error: "" },
+    theme: "system",
+    toast: "",
+  };
+
+  const refs = { root };
+  let screenRefs = null;
+  let activeStream = null;
+  let streamSeq = 0;
+  let sessionGeneration = 0;
+  const sessionControllers = new Set();
+  let runsPollTimer = null;
+  let runsPollController = null;
+  let runsSeq = 0;
+  let diffAbort = null;
+  let diffSeq = 0;
+  let runDrawerGeneration = 0;
+  let disposed = false;
+
+  function currentTheme() {
+    let saved = "";
+    try {
+      saved = storage && typeof storage.getItem === "function" ? storage.getItem(THEME_STORAGE_KEY) || "" : "";
+    } catch {
+      saved = "";
+    }
+    if (saved === "light" || saved === "dark") {
+      return saved;
+    }
+    try {
+      if (win && typeof win.matchMedia === "function" && win.matchMedia("(prefers-color-scheme: dark)").matches) {
+        return "dark";
+      }
+    } catch {
+      // 旧 WebView 缺少 matchMedia 时回退浅色。
+    }
+    return "light";
+  }
+
+  function applyTheme(theme, persist) {
+    const normalized = theme === "dark" ? "dark" : "light";
+    const rootElement = doc.documentElement;
+    if (rootElement) {
+      rootElement.setAttribute("data-theme", normalized);
+    }
+    state.theme = normalized;
+    if (persist && storage && typeof storage.setItem === "function") {
+      try {
+        storage.setItem(THEME_STORAGE_KEY, normalized);
+      } catch {
+        // 私密模式可能禁止 localStorage，主题切换仍应生效。
+      }
+    }
+    updateThemeButton();
+  }
+
+  function updateThemeButton() {
+    if (!refs.themeButton) {
+      return;
+    }
+    const effective = currentTheme();
+    refs.themeButton.textContent = effective === "dark" ? "浅色" : "深色";
+    refs.themeButton.setAttribute("aria-label", effective === "dark" ? "切换到浅色主题" : "切换到深色主题");
+  }
+
+  function toggleTheme() {
+    applyTheme(currentTheme() === "dark" ? "light" : "dark", true);
+  }
+
+  function showToast(message) {
+    state.toast = message || "";
+    if (refs.toast) {
+      refs.toast.textContent = state.toast;
+      refs.toast.hidden = !state.toast;
+    }
+  }
+
+  function setupDialog(dialog, onClose) {
+    const prototype = win && win.HTMLDialogElement ? win.HTMLDialogElement.prototype : null;
+    if (!(prototype && "closedBy" in prototype)) {
+      dialog.addEventListener("click", (event) => {
+        if (event && event.target === dialog) {
+          closeDialog(dialog);
+        }
+      });
+    }
+    dialog.addEventListener("cancel", (event) => {
+      if (event && typeof event.preventDefault === "function") {
+        event.preventDefault();
+      }
+      closeDialog(dialog);
+    });
+    dialog.addEventListener("close", () => {
+      onClose();
+    });
+  }
+
+  function showDialog(dialog) {
+    if (!dialog) {
+      return;
+    }
+    if (typeof dialog.showModal === "function") {
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    } else {
+      dialog.open = true;
+    }
+  }
+
+  function closeDialog(dialog) {
+    if (!dialog || !dialog.open) {
+      return;
+    }
+    if (typeof dialog.close === "function") {
+      dialog.close();
+    } else {
+      dialog.open = false;
+    }
+  }
+
+  function closeAllDialogs() {
+    for (const entry of Object.values(refs.dialogs || {})) {
+      if (entry && entry.dialog) {
+        closeDialog(entry.dialog);
+      }
+    }
+  }
+
+  function buildDialogs() {
+    const interruptDialog = el(doc, "dialog", {
+      class: "confirm-dialog",
+      attrs: { id: "interrupt-dialog", closedby: "any" },
+    });
+    const interruptBody = el(doc, "div", { class: "dialog-body" });
+    interruptBody.appendChild(el(doc, "h2", { class: "dialog-title", text: "停止当前任务？" }));
+    interruptBody.appendChild(
+      el(doc, "p", {
+        class: "muted",
+        text: "确认后会向 Codex 发送中断请求，仅停止当前活动 turn，不会删除会话历史。",
+      }),
+    );
+    const interruptError = el(doc, "div", { class: "error-banner", props: { hidden: true } });
+    interruptBody.appendChild(interruptError);
+    const interruptActions = el(doc, "div", { class: "dialog-actions" });
+    const interruptCancel = el(doc, "button", {
+      class: "secondary-button",
+      text: "取消",
+      attrs: { type: "button" },
+      on: { click: () => closeDialog(interruptDialog) },
+    });
+    const interruptConfirm = el(doc, "button", {
+      class: "danger-button",
+      text: "确认停止",
+      attrs: { type: "button" },
+      on: { click: () => confirmInterrupt() },
+    });
+    interruptActions.appendChild(interruptCancel);
+    interruptActions.appendChild(interruptConfirm);
+    interruptBody.appendChild(interruptActions);
+    interruptDialog.appendChild(interruptBody);
+
+    const agDialog = el(doc, "dialog", {
+      class: "sheet-dialog",
+      attrs: { id: "ag-dialog", closedby: "any" },
+    });
+    const agBody = el(doc, "div", { class: "dialog-body" });
+    const agHeader = el(doc, "div", { class: "dialog-header" });
+    const agTitle = el(doc, "h2", { class: "dialog-title", text: "关联协作任务" });
+    const agActions = el(doc, "div", { class: "header-actions" });
+    const agRefresh = el(doc, "button", {
+      class: "ghost-button",
+      text: "刷新",
+      attrs: { type: "button" },
+      on: { click: () => reloadRelatedRuns() },
+    });
+    const agClose = el(doc, "button", {
+      class: "ghost-button",
+      text: "关闭",
+      attrs: { type: "button" },
+      on: { click: () => closeDialog(agDialog) },
+    });
+    agActions.appendChild(agRefresh);
+    agActions.appendChild(agClose);
+    agHeader.appendChild(agTitle);
+    agHeader.appendChild(agActions);
+    const agContent = el(doc, "div", { class: "ag-drawer-content" });
+    agBody.appendChild(agHeader);
+    agBody.appendChild(agContent);
+    agDialog.appendChild(agBody);
+
+    const runDialog = el(doc, "dialog", {
+      class: "sheet-dialog",
+      attrs: { id: "run-dialog", closedby: "any" },
+    });
+    const runBody = el(doc, "div", { class: "dialog-body" });
+    const runHeader = el(doc, "div", { class: "dialog-header" });
+    const runHeading = el(doc, "div", { class: "session-heading" });
+    const runTitle = el(doc, "h2", { class: "dialog-title", text: "协作任务" });
+    const runSubtitle = el(doc, "p", { class: "dialog-subtitle", text: "" });
+    runHeading.appendChild(runTitle);
+    runHeading.appendChild(runSubtitle);
+    const runClose = el(doc, "button", {
+      class: "ghost-button",
+      text: "关闭",
+      attrs: { type: "button" },
+      on: { click: () => closeDialog(runDialog) },
+    });
+    runHeader.appendChild(runHeading);
+    runHeader.appendChild(runClose);
+    const runTabs = el(doc, "div", { class: "run-tabs", attrs: { role: "tablist" } });
+    const tabButtons = {};
+    for (const [key, label] of [
+      ["activity", "动态"],
+      ["briefing", "简报"],
+      ["conclusion", "结论"],
+      ["diff", "改动"],
+    ]) {
+      const button = el(doc, "button", {
+        class: "run-tab",
+        text: label,
+        attrs: { type: "button", role: "tab", "data-tab": key },
+        on: { click: () => selectRunDrawerTab(key) },
+      });
+      tabButtons[key] = button;
+      runTabs.appendChild(button);
+    }
+    const runContent = el(doc, "div", { class: "run-drawer-content" });
+    runBody.appendChild(runHeader);
+    runBody.appendChild(runTabs);
+    runBody.appendChild(runContent);
+    runDialog.appendChild(runBody);
+
+    refs.dialogs = {
+      interrupt: { dialog: interruptDialog, error: interruptError, confirmButton: interruptConfirm, cancelButton: interruptCancel },
+      ag: { dialog: agDialog, content: agContent },
+      run: {
+        dialog: runDialog,
+        title: runTitle,
+        subtitle: runSubtitle,
+        tabs: tabButtons,
+        content: runContent,
+      },
+    };
+    setupDialog(interruptDialog, handleInterruptDialogClosed);
+    setupDialog(agDialog, handleAgDialogClosed);
+    setupDialog(runDialog, handleRunDrawerClosed);
+    return [interruptDialog, agDialog, runDialog];
+  }
+
+  function buildShell() {
+    replaceChildren(doc, root, []);
+    root.className = "app-root";
+    refs.header = el(doc, "header", { class: "app-header" });
+    const heading = el(doc, "div", { class: "app-heading" });
+    refs.title = el(doc, "h1", { class: "app-title", text: "WeClaw 遥控台" });
+    refs.subtitle = el(doc, "span", { class: "app-device", text: "" });
+    heading.appendChild(refs.title);
+    heading.appendChild(refs.subtitle);
+    refs.themeButton = el(doc, "button", {
+      class: "icon-button",
+      text: "主题",
+      attrs: { type: "button", "aria-label": "切换深浅主题" },
+      on: { click: toggleTheme },
+    });
+    refs.hostButton = null;
+    if (client.isNative() && client.native && typeof client.native.openHostSwitcher === "function") {
+      refs.hostButton = el(doc, "button", {
+        class: "icon-button",
+        text: "主机",
+        attrs: { type: "button", "aria-label": "切换主机" },
+        on: {
+          click: () => {
+            try {
+              client.native.openHostSwitcher();
+            } catch {
+              showToast("无法打开主机切换");
+            }
+          },
+        },
+      });
+    }
+    refs.logoutButton = el(doc, "button", {
+      class: "icon-button",
+      text: "退出",
+      attrs: { type: "button", "aria-label": "退出本机配对" },
+      props: { hidden: true },
+      on: { click: () => void handleLogout() },
+    });
+    const actions = el(doc, "div", { class: "header-actions" });
+    actions.appendChild(refs.themeButton);
+    if (refs.hostButton) {
+      actions.appendChild(refs.hostButton);
+    }
+    actions.appendChild(refs.logoutButton);
+    refs.header.appendChild(heading);
+    refs.header.appendChild(actions);
+    refs.toast = el(doc, "div", {
+      class: "toast",
+      attrs: { role: "status", "aria-live": "polite" },
+      props: { hidden: true },
+    });
+    refs.main = el(doc, "main", { class: "app-main" });
+    refs.nav = el(doc, "nav", { class: "bottom-nav", attrs: { "aria-label": "主导航" } });
+    refs.navInbox = el(doc, "button", {
+      class: "nav-tab",
+      attrs: { type: "button", "data-tab": "inbox" },
+      on: { click: () => enterInbox() },
+    });
+    refs.navBadge = el(doc, "span", { class: "nav-badge", text: "0", props: { hidden: true } });
+    refs.navInbox.appendChild(el(doc, "span", { text: "收件箱" }));
+    refs.navInbox.appendChild(refs.navBadge);
+    refs.navRuns = el(doc, "button", {
+      class: "nav-tab",
+      attrs: { type: "button", "data-tab": "runs" },
+      props: { hidden: true },
+      on: { click: () => enterRuns() },
+    });
+    refs.navRuns.appendChild(el(doc, "span", { text: "协作大盘" }));
+    refs.nav.appendChild(refs.navInbox);
+    refs.nav.appendChild(refs.navRuns);
+    const dialogs = buildDialogs();
+    replaceChildren(doc, root, [refs.header, refs.toast, refs.main, refs.nav, ...dialogs]);
+    applyTheme(currentTheme(), false);
+  }
+
+  function updateHeader() {
+    if (!refs.title) {
+      return;
+    }
+    let title = "WeClaw 遥控台";
+    if (state.screen === "unpaired") {
+      title = "配对手机端";
+    } else if (state.screen === "inbox") {
+      title = "收件箱";
+    } else if (state.screen === "runs") {
+      title = "协作大盘";
+    } else if (state.screen === "session") {
+      title = (state.session && state.session.title) || "会话接管";
+    }
+    refs.title.textContent = title;
+    if (state.paired && state.device) {
+      const mode = client.isNative() ? "鸿蒙原生" : "Web PWA";
+      refs.subtitle.textContent = `${state.device.name || "已配对设备"} · ${mode}`;
+    } else {
+      refs.subtitle.textContent = client.isNative() ? "鸿蒙原生壳" : "iPhone PWA";
+    }
+    refs.logoutButton.hidden = !state.paired;
+    if (refs.hostButton) {
+      refs.hostButton.hidden = !(client.isNative() && client.native && typeof client.native.openHostSwitcher === "function");
+    }
+    updateThemeButton();
+  }
+
+  function updateNav() {
+    if (!refs.nav) {
+      return;
+    }
+    const visible = state.paired && (state.screen === "inbox" || state.screen === "runs");
+    refs.nav.hidden = !visible;
+    refs.navInbox.className = `nav-tab${state.screen === "inbox" ? " active" : ""}`;
+    refs.navRuns.className = `nav-tab${state.screen === "runs" ? " active" : ""}`;
+    refs.navRuns.hidden = !state.features.aiRuns;
+    const pending = pendingCount(state.inbox);
+    refs.navBadge.textContent = String(pending);
+    refs.navBadge.hidden = pending === 0;
+  }
+
+  function desiredScreenKey() {
+    return state.screen === "session" ? state.sessionKey : state.screen;
+  }
+
+  function renderCurrentScreen({ force = false } = {}) {
+    if (disposed) {
+      return;
+    }
+    updateHeader();
+    updateNav();
+    showToast(state.toast);
+    const key = desiredScreenKey();
+    const needsRebuild =
+      force || !screenRefs || screenRefs.screen !== state.screen || screenRefs.key !== key;
+    if (needsRebuild) {
+      screenRefs = null;
+      replaceChildren(doc, refs.main, []);
+      if (state.screen === "unpaired") {
+        buildUnpairedScreen();
+      } else if (state.screen === "inbox") {
+        buildInboxScreen();
+      } else if (state.screen === "runs") {
+        buildRunsScreen();
+      } else if (state.screen === "session") {
+        buildSessionScreen();
+      }
+    }
+    updateCurrentScreen();
+  }
+
+  function updateCurrentScreen() {
+    if (state.screen === "unpaired") {
+      updateUnpairedUI();
+    } else if (state.screen === "inbox") {
+      updateInboxUI();
+    } else if (state.screen === "runs") {
+      updateRunsUI();
+    } else if (state.screen === "session") {
+      updateSessionUI();
+      updateInteractionsUI();
+    }
+  }
+
+  function buildUnpairedScreen() {
+    const section = el(doc, "section", { class: "screen-panel unpaired" });
+    const card = el(doc, "div", { class: "card unpaired-card" });
+    card.appendChild(el(doc, "h1", { text: "连接 WeClaw 手机遥控台" }));
+    card.appendChild(
+      el(doc, "p", {
+        class: "muted",
+        text: "请在本机运行 weclaw mobile pair，扫描终端二维码，或输入 8 位配对短码。",
+      }),
+    );
+    const hint = el(doc, "div", { class: "hint-bar", props: { hidden: true } });
+    const form = el(doc, "form", { class: "pair-form" });
+    const codeField = el(doc, "label", { class: "field", text: "8 位配对短码" });
+    const codeInput = el(doc, "input", {
+      props: {
+        type: "text",
+        inputMode: "numeric",
+        maxLength: 8,
+        autoComplete: "one-time-code",
+        placeholder: "00000000",
+        value: state.pairCode || "",
+      },
+      attrs: { id: "pair-code", inputmode: "numeric", maxlength: "8", autocomplete: "one-time-code" },
+    });
+    codeInput.addEventListener("input", (event) => {
+      const value = String((event && event.target && event.target.value) || "").replace(/\D/g, "").slice(0, 8);
+      if (event && event.target) {
+        event.target.value = value;
+      }
+      state.pairCode = value;
+    });
+    codeField.appendChild(codeInput);
+    const nameField = el(doc, "label", { class: "field", text: "设备名称（可选）" });
+    const nameInput = el(doc, "input", {
+      props: {
+        type: "text",
+        maxLength: 80,
+        placeholder: "例如：我的 iPhone",
+        value: state.deviceName || "",
+      },
+    });
+    nameInput.addEventListener("input", (event) => {
+      state.deviceName = String((event && event.target && event.target.value) || "");
+    });
+    nameField.appendChild(nameInput);
+    const error = el(doc, "div", { class: "error-banner", props: { hidden: true } });
+    const actions = el(doc, "div", { class: "pair-actions" });
+    const submit = el(doc, "button", {
+      class: "primary-button",
+      text: "开始配对",
+      attrs: { type: "submit" },
+    });
+    actions.appendChild(submit);
+    let scanButton = null;
+    if (client.isNative() && client.native && typeof client.native.scanPairQR === "function") {
+      scanButton = el(doc, "button", {
+        class: "secondary-button",
+        text: "鸿蒙原生扫码",
+        attrs: { type: "button" },
+        on: { click: () => void handleNativeScan() },
+      });
+      actions.appendChild(scanButton);
+    }
+    form.appendChild(codeField);
+    form.appendChild(nameField);
+    form.appendChild(error);
+    form.appendChild(actions);
+    form.addEventListener("submit", (event) => {
+      if (event && typeof event.preventDefault === "function") {
+        event.preventDefault();
+      }
+      void submitPairFromForm();
+    });
+    card.appendChild(hint);
+    card.appendChild(form);
+    section.appendChild(card);
+    refs.main.appendChild(section);
+    screenRefs = {
+      screen: "unpaired",
+      key: "unpaired",
+      hint,
+      error,
+      submit,
+      scanButton,
+      codeInput,
+      nameInput,
+    };
+  }
+
+  function updateUnpairedUI() {
+    if (!screenRefs || screenRefs.screen !== "unpaired") {
+      return;
+    }
+    screenRefs.hint.textContent = state.pairHint || "";
+    screenRefs.hint.hidden = !state.pairHint;
+    screenRefs.error.textContent = state.pairError || "";
+    screenRefs.error.hidden = !state.pairError;
+    screenRefs.submit.disabled = state.pairBusy;
+    screenRefs.submit.textContent = state.pairBusy ? "配对中…" : "开始配对";
+    if (screenRefs.scanButton) {
+      screenRefs.scanButton.disabled = state.pairBusy;
+    }
+  }
+
+  async function submitPairFromForm() {
+    const code = String((screenRefs && screenRefs.codeInput && screenRefs.codeInput.value) || state.pairCode || "").trim();
+    const deviceName = String(
+      (screenRefs && screenRefs.nameInput && screenRefs.nameInput.value) || state.deviceName || "",
+    ).trim();
+    state.deviceName = deviceName;
+    state.pairCode = code;
+    if (!validatePairCode(code)) {
+      state.pairError = "请输入 8 位数字配对短码";
+      updateUnpairedUI();
+      return;
+    }
+    await submitPair({ code }, { fromFragment: false });
+  }
+
+  async function handleNativeScan() {
+    if (!client.native || typeof client.native.scanPairQR !== "function" || state.pairBusy) {
+      return;
+    }
+    try {
+      const result = await client.native.scanPairQR();
+      const credentials = parseScannedPair(result);
+      if (!credentials) {
+        state.pairError = "二维码内容无效，请重新生成配对码";
+        updateUnpairedUI();
+        return;
+      }
+      await submitPair(credentials, { fromFragment: false });
+    } catch {
+      state.pairError = "扫码未完成或已取消";
+      updateUnpairedUI();
+    }
+  }
+
+  async function submitPair(credentials, { fromFragment = false } = {}) {
+    if (state.pairBusy) {
+      return;
+    }
+    state.pairBusy = true;
+    state.pairError = "";
+    if (fromFragment) {
+      state.pairHint = "已读取扫码配对凭据，正在完成配对…";
+    }
+    if (state.screen === "unpaired") {
+      updateUnpairedUI();
+    }
+    try {
+      const payload = await client.pair({
+        secret: credentials.secret || "",
+        pairId: credentials.pairId || "",
+        code: credentials.code || "",
+        deviceName: state.deviceName || "",
+      });
+      state.pairBusy = false;
+      state.pairCode = "";
+      state.pairHint = "";
+      state.pairError = "";
+      applyPairedPayload(payload);
+      enterInbox();
+    } catch (error) {
+      state.pairBusy = false;
+      state.pairError = mapPairError(error);
+      if (fromFragment) {
+        state.pairHint = "扫码配对未完成，请重新生成配对码或手动输入短码";
+      }
+      if (state.screen === "unpaired") {
+        updateUnpairedUI();
+      } else {
+        renderCurrentScreen({ force: true });
+      }
+    }
+  }
+
+  function applyPairedPayload(payload) {
+    const data = payload && typeof payload === "object" ? payload : {};
+    state.paired = true;
+    state.device = data.device || null;
+    state.capabilities = normalizeCapabilities(data.capabilities);
+    state.features = normalizeFeatures(data.features);
+    state.pairError = "";
+    state.pairHint = "";
+    state.toast = "";
+    client.resetAuthNotice();
+  }
+
+  function normalizeInbox(payload) {
+    if (!payload || typeof payload !== "object") {
+      return { sources: {}, items: [] };
+    }
+    return {
+      sources: payload.sources && typeof payload.sources === "object" ? payload.sources : {},
+      items: Array.isArray(payload.items) ? payload.items : [],
+    };
+  }
+
+  function buildInboxScreen() {
+    const section = el(doc, "section", { class: "screen-panel inbox-screen" });
+    const sourcesBanner = el(doc, "div", { class: "sources-banner", props: { hidden: true } });
+    const errorBanner = el(doc, "div", { class: "error-banner", props: { hidden: true } });
+    const groups = el(doc, "div", { class: "inbox-groups" });
+    section.appendChild(sourcesBanner);
+    section.appendChild(errorBanner);
+    section.appendChild(groups);
+    refs.main.appendChild(section);
+    screenRefs = { screen: "inbox", key: "inbox", sourcesBanner, errorBanner, groups };
+  }
+
+  function inboxBadgeClass(item) {
+    const attention = String((item && item.attention) || "").toLowerCase();
+    const sessionState = String((item && item.state) || "").toLowerCase();
+    if (attention === "await_desktop") {
+      return "await_desktop";
+    }
+    if (attention && attention !== "none") {
+      return "pending";
+    }
+    if (sessionState === "running" || sessionState === "cancelling") {
+      return "running";
+    }
+    if (sessionState === "failed" || sessionState === "unavailable") {
+      return sessionState;
+    }
+    return "idle";
+  }
+
+  function inboxKindLabel(kind) {
+    const normalized = String(kind || "").toLowerCase();
+    if (normalized === "codex") {
+      return "Codex";
+    }
+    if (normalized === "antigravity") {
+      return "Antigravity";
+    }
+    return normalized || "会话";
+  }
+
+  function updateInboxUI() {
+    if (!screenRefs || screenRefs.screen !== "inbox") {
+      return;
+    }
+    const warnings = sourceWarnings(state.inbox);
+    if (warnings.length > 0) {
+      screenRefs.sourcesBanner.className = "sources-banner warning";
+      screenRefs.sourcesBanner.textContent = warnings.map((warning) => warning.text).join(" · ");
+      screenRefs.sourcesBanner.hidden = false;
+    } else if (Object.keys(state.inbox.sources || {}).length > 0) {
+      screenRefs.sourcesBanner.className = "sources-banner healthy";
+      screenRefs.sourcesBanner.textContent = "来源连接正常";
+      screenRefs.sourcesBanner.hidden = false;
+    } else {
+      screenRefs.sourcesBanner.hidden = true;
+    }
+    screenRefs.errorBanner.textContent = state.inboxError || "";
+    screenRefs.errorBanner.hidden = !state.inboxError;
+    const sections = inboxSections(state.inbox);
+    const groups = [
+      ["pending", "待处理", sections.pending],
+      ["running", "运行中", sections.running],
+      ["recent", "最近活跃", sections.recent],
+    ];
+    const nodes = [];
+    for (const [groupKey, label, items] of groups) {
+      if (items.length === 0) {
+        continue;
+      }
+      const group = el(doc, "div", { class: "inbox-group", attrs: { "data-group": groupKey } });
+      group.appendChild(el(doc, "h3", { class: "group-title", text: `${label} (${items.length})` }));
+      for (const item of items) {
+        const button = el(doc, "button", {
+          class: "inbox-item",
+          attrs: {
+            type: "button",
+            "data-kind": item.kind || "",
+            "data-id": item.id || "",
+          },
+          on: { click: () => openSession(item.kind, item.id) },
+        });
+        const mainRow = el(doc, "div", { class: "inbox-item-main" });
+        mainRow.appendChild(el(doc, "span", { class: "item-title", text: item.title || item.id || "未命名会话" }));
+        mainRow.appendChild(
+          el(doc, "span", {
+            class: `badge ${inboxBadgeClass(item)}`,
+            text: sessionStateLabel(item.state, item.attention, item.attention === "await_desktop"),
+          }),
+        );
+        button.appendChild(mainRow);
+        const metaParts = [inboxKindLabel(item.kind)];
+        if (item.workspace) {
+          metaParts.push(item.workspace);
+        }
+        if (item.updatedAt) {
+          metaParts.push(formatUpdatedAt(item.updatedAt));
+        }
+        button.appendChild(el(doc, "div", { class: "item-meta", text: metaParts.join(" · ") }));
+        group.appendChild(button);
+      }
+      nodes.push(group);
+    }
+    if (nodes.length === 0) {
+      nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无活跃会话" }));
+    }
+    replaceChildren(doc, screenRefs.groups, nodes);
+    updateNav();
+  }
+
+  function openInboxStream() {
+    if (state.screen !== "inbox") {
+      return;
+    }
+    openStream("/mobile/v1/inbox/events", {
+      snapshot(payload) {
+        if (state.screen !== "inbox") {
+          return;
+        }
+        state.inbox = normalizeInbox(payload);
+        state.inboxError = "";
+        updateInboxUI();
+      },
+      "inbox.updated"(payload) {
+        if (state.screen !== "inbox") {
+          return;
+        }
+        state.inbox = normalizeInbox(payload);
+        state.inboxError = "";
+        updateInboxUI();
+      },
+      onOpen() {
+        if (state.screen === "inbox" && state.inboxError) {
+          state.inboxError = "";
+          updateInboxUI();
+        }
+      },
+      onError() {
+        if (state.screen !== "inbox") {
+          return;
+        }
+        state.inboxError = "实时收件箱连接中断，正在重连…";
+        updateInboxUI();
+      },
+    });
+  }
+
+  function buildRunsScreen() {
+    const section = el(doc, "section", { class: "screen-panel runs-screen" });
+    const toolbar = el(doc, "div", { class: "runs-toolbar" });
+    const projectSelect = el(doc, "select", {
+      attrs: { "aria-label": "按项目筛选" },
+      on: {
+        change: (event) => {
+          state.runs.filterProject = String((event && event.target && event.target.value) || "");
+          updateRunsUI();
+        },
+      },
+    });
+    const toggle = el(doc, "div", { class: "runs-toggle" });
+    const allButton = el(doc, "button", {
+      text: "全部",
+      attrs: { type: "button", "data-filter": "all" },
+      on: {
+        click: () => {
+          state.runs.runningOnly = false;
+          updateRunsUI();
+        },
+      },
+    });
+    const runningButton = el(doc, "button", {
+      text: "运行中",
+      attrs: { type: "button", "data-filter": "running" },
+      on: {
+        click: () => {
+          state.runs.runningOnly = true;
+          updateRunsUI();
+        },
+      },
+    });
+    toggle.appendChild(allButton);
+    toggle.appendChild(runningButton);
+    const summary = el(doc, "span", { class: "runs-summary", text: "" });
+    toolbar.appendChild(projectSelect);
+    toolbar.appendChild(toggle);
+    toolbar.appendChild(summary);
+    const errorBanner = el(doc, "div", { class: "error-banner", props: { hidden: true } });
+    const list = el(doc, "div", { class: "runs-list" });
+    section.appendChild(toolbar);
+    section.appendChild(errorBanner);
+    section.appendChild(list);
+    refs.main.appendChild(section);
+    screenRefs = {
+      screen: "runs",
+      key: "runs",
+      projectSelect,
+      allButton,
+      runningButton,
+      summary,
+      errorBanner,
+      list,
+    };
+  }
+
+  function runStatusClass(run) {
+    const status = String((run && run.status) || "").toLowerCase();
+    if (status === "failed" || status === "error") {
+      return "failed";
+    }
+    if (run && run.running) {
+      return "running";
+    }
+    return "idle";
+  }
+
+  function createRunCard(run) {
+    const card = el(doc, "button", {
+      class: `run-card${run.running ? " running" : ""}`,
+      attrs: { type: "button", "data-run-key": run.key },
+      on: { click: () => openRunDrawer(run) },
+    });
+    const top = el(doc, "div", { class: "run-card-top" });
+    top.appendChild(el(doc, "span", { class: "run-title", text: run.title || run.key }));
+    top.appendChild(
+      el(doc, "span", {
+        class: `badge ${runStatusClass(run)}`,
+        text: run.running ? "运行中" : run.status || "空闲",
+      }),
+    );
+    card.appendChild(top);
+    const meta = el(doc, "div", { class: "run-meta" });
+    meta.appendChild(
+      el(doc, "span", {
+        class: `badge ${run.location.kind === "worktree" ? "worktree" : ""}`,
+        text: run.location.label,
+      }),
+    );
+    if (run.project) {
+      meta.appendChild(el(doc, "span", { text: run.project }));
+    }
+    if (run.repo) {
+      meta.appendChild(el(doc, "span", { text: run.repo }));
+    }
+    if (run.updatedAt) {
+      meta.appendChild(el(doc, "span", { text: formatUpdatedAt(run.updatedAt) }));
+    }
+    card.appendChild(meta);
+    return card;
+  }
+
+  function updateRunsUI() {
+    if (!screenRefs || screenRefs.screen !== "runs") {
+      return;
+    }
+    const projects = Array.isArray(state.runs.projects) ? state.runs.projects : [];
+    if (state.runs.filterProject && !projects.includes(state.runs.filterProject)) {
+      state.runs.filterProject = "";
+    }
+    const options = [
+      el(doc, "option", { text: "全部项目", attrs: { value: "" } }),
+      ...projects.map((project) => el(doc, "option", { text: project, attrs: { value: project } })),
+    ];
+    replaceChildren(doc, screenRefs.projectSelect, options);
+    screenRefs.projectSelect.value = state.runs.filterProject || "";
+    screenRefs.allButton.className = state.runs.runningOnly ? "" : "active";
+    screenRefs.runningButton.className = state.runs.runningOnly ? "active" : "";
+    const total = state.runs.all.length;
+    const active = state.runs.activeCount || 0;
+    let summaryText = `共 ${total} 项`;
+    if (active > 0) {
+      summaryText += ` · 运行中 ${active}`;
+    }
+    if (state.runs.loading && !state.runs.loaded) {
+      summaryText = "正在加载…";
+    }
+    screenRefs.summary.textContent = summaryText;
+    screenRefs.errorBanner.textContent = state.runs.error || "";
+    screenRefs.errorBanner.hidden = !state.runs.error;
+    const filtered = filterRuns(state.runs.all, {
+      project: state.runs.filterProject,
+      runningOnly: state.runs.runningOnly,
+    });
+    if (filtered.length === 0) {
+      let emptyText = "暂无协作任务";
+      if (state.runs.loading && !state.runs.loaded) {
+        emptyText = "正在加载协作任务…";
+      } else if (state.runs.error) {
+        emptyText = "协作任务加载失败";
+      }
+      replaceChildren(doc, screenRefs.list, [el(doc, "p", { class: "empty-hint", text: emptyText })]);
+    } else {
+      replaceChildren(
+        doc,
+        screenRefs.list,
+        filtered.map((run) => createRunCard(run)),
+      );
+    }
+  }
+
+  function autoGrowTextarea(textarea) {
+    if (!textarea) {
+      return;
+    }
+    const value = String(textarea.value || "");
+    const lines = value.split("\n").length;
+    const extra = Math.floor(value.length / 42);
+    textarea.rows = Math.min(8, Math.max(1, lines + extra));
+  }
+
+  function buildSessionScreen() {
+    const section = el(doc, "section", { class: "screen-panel session-screen" });
+    const top = el(doc, "div", { class: "session-top" });
+    const backButton = el(doc, "button", {
+      class: "secondary-button back-button",
+      text: "‹ 收件箱",
+      attrs: { type: "button" },
+      on: { click: () => enterInbox() },
+    });
+    const heading = el(doc, "div", { class: "session-heading" });
+    const title = el(doc, "h2", { text: "会话接管" });
+    const meta = el(doc, "span", { class: "session-meta", text: "" });
+    const stateBadge = el(doc, "span", { class: "badge", text: "" });
+    heading.appendChild(title);
+    heading.appendChild(meta);
+    const stopButton = el(doc, "button", {
+      class: "stop-button",
+      text: "停止",
+      attrs: { type: "button" },
+      props: { disabled: true },
+      on: { click: () => openInterruptDialog() },
+    });
+    top.appendChild(backButton);
+    top.appendChild(heading);
+    top.appendChild(stateBadge);
+    top.appendChild(stopButton);
+    const related = el(doc, "div", { class: "session-related" });
+    const awaitBanner = el(doc, "div", {
+      class: "await-banner",
+      text: "等待桌面端处理，当前输入已锁定",
+      props: { hidden: true },
+    });
+    const syncWarning = el(doc, "div", { class: "sync-warning", props: { hidden: true } });
+    const noticeBanner = el(doc, "div", { class: "notice-banner", props: { hidden: true } });
+    const noticeText = el(doc, "span", { text: "" });
+    const refreshButton = el(doc, "button", {
+      class: "secondary-button",
+      text: "刷新会话",
+      attrs: { type: "button" },
+      on: { click: () => void refreshCurrentSession() },
+    });
+    noticeBanner.appendChild(noticeText);
+    noticeBanner.appendChild(refreshButton);
+    const errorBanner = el(doc, "div", { class: "error-banner", props: { hidden: true } });
+    const progressBlock = el(doc, "div", { class: "surface-block" });
+    progressBlock.appendChild(el(doc, "h3", { class: "section-title", text: "进度" }));
+    const progressList = el(doc, "ul", { class: "progress-list" });
+    progressBlock.appendChild(progressList);
+    const replyBlock = el(doc, "div", { class: "surface-block" });
+    replyBlock.appendChild(el(doc, "h3", { class: "section-title", text: "回复" }));
+    const replyBody = el(doc, "div", { class: "reply-body" });
+    replyBlock.appendChild(replyBody);
+    const interactionsArea = el(doc, "div", { class: "interactions-area" });
+    const composer = el(doc, "div", { class: "composer" });
+    const composerInput = el(doc, "textarea", {
+      props: {
+        rows: 1,
+        placeholder: "输入消息…",
+        value: state.composerText || "",
+      },
+      attrs: { "aria-label": "消息输入" },
+    });
+    composerInput.addEventListener("input", (event) => {
+      const value = String((event && event.target && event.target.value) || "");
+      state.composerText = value;
+      autoGrowTextarea(event && event.target ? event.target : composerInput);
+    });
+    const sendButton = el(doc, "button", {
+      class: "composer-send",
+      text: "发送",
+      attrs: { type: "button" },
+      on: { click: () => void sendMessage() },
+    });
+    composer.appendChild(composerInput);
+    composer.appendChild(sendButton);
+    section.appendChild(top);
+    section.appendChild(related);
+    section.appendChild(awaitBanner);
+    section.appendChild(syncWarning);
+    section.appendChild(noticeBanner);
+    section.appendChild(errorBanner);
+    section.appendChild(progressBlock);
+    section.appendChild(replyBlock);
+    section.appendChild(interactionsArea);
+    section.appendChild(composer);
+    refs.main.appendChild(section);
+    screenRefs = {
+      screen: "session",
+      key: state.sessionKey,
+      title,
+      meta,
+      stateBadge,
+      stopButton,
+      related,
+      awaitBanner,
+      syncWarning,
+      noticeBanner,
+      noticeText,
+      refreshButton,
+      errorBanner,
+      progressList,
+      replyBody,
+      interactionsArea,
+      composerInput,
+      sendButton,
+    };
+    autoGrowTextarea(composerInput);
+  }
+
+  function sessionKindLabel(kind) {
+    return inboxKindLabel(kind);
+  }
+
+  function interactionCanInterrupt(session) {
+    const caps =
+      session && session.capabilities
+        ? session.capabilities
+        : state.capabilities;
+    return Boolean(
+      session &&
+        state.sessionKind === "codex" &&
+        caps &&
+        caps.interrupt &&
+        session.activeTurnId &&
+        !state.interruptBusy,
+    );
+  }
+
+  function recomputeSessionAttention(session) {
+    if (!session) {
+      return "none";
+    }
+    if (session.awaitDesktop) {
+      return "await_desktop";
+    }
+    const interactions = Array.isArray(state.sessionInteractions) ? state.sessionInteractions : [];
+    if (interactions.length === 0) {
+      return "none";
+    }
+    if (interactions.some((interaction) => interaction && interaction.kind === "approval")) {
+      return "approval";
+    }
+    return "user_input";
+  }
+
+  function updateSessionUI() {
+    if (!screenRefs || screenRefs.screen !== "session") {
+      return;
+    }
+    const session = state.session || {};
+    const title = session.title || state.sessionId || "会话接管";
+    const metaParts = [sessionKindLabel(state.sessionKind)];
+    if (session.workspace) {
+      metaParts.push(session.workspace);
+    }
+    if (state.sessionId) {
+      metaParts.push(state.sessionId);
+    }
+    screenRefs.title.textContent = title;
+    screenRefs.meta.textContent = metaParts.join(" · ");
+    const stateText = sessionStateLabel(session.state, session.attention, session.awaitDesktop);
+    screenRefs.stateBadge.textContent = stateText;
+    screenRefs.stateBadge.className = `badge ${inboxBadgeClass({
+      state: session.state,
+      attention: session.awaitDesktop ? "await_desktop" : session.attention,
+    })}`;
+    screenRefs.stopButton.disabled = !interactionCanInterrupt(state.session);
+    screenRefs.stopButton.textContent = state.interruptBusy ? "停止中…" : "停止";
+
+    if (state.sessionKind === "antigravity" && state.features.aiRuns) {
+      let label = "关联协作";
+      if (state.agRuns.loading) {
+        label = "关联协作加载中…";
+      } else if (state.agRuns.loaded) {
+        label = `关联协作 ${state.agRuns.count}`;
+        if (state.agRuns.activeCount > 0) {
+          label += ` · ${state.agRuns.activeCount} 运行中`;
+        }
+      } else if (state.agRuns.error) {
+        label = "关联协作加载失败";
+      }
+      const capsule = el(doc, "button", {
+        class: "capsule",
+        text: label,
+        attrs: { type: "button", "data-action": "ag-runs" },
+        on: { click: () => openAgDrawer() },
+      });
+      replaceChildren(doc, screenRefs.related, [capsule]);
+      screenRefs.related.hidden = false;
+    } else {
+      replaceChildren(doc, screenRefs.related, []);
+      screenRefs.related.hidden = true;
+    }
+
+    const locked = Boolean(session.awaitDesktop || session.attention === "await_desktop");
+    screenRefs.awaitBanner.hidden = !locked;
+    const warnings = [state.sessionSyncWarning, state.sessionStreamWarning].filter(Boolean);
+    if (warnings.length > 0) {
+      screenRefs.syncWarning.textContent = warnings.join(" · ");
+      screenRefs.syncWarning.hidden = false;
+    } else {
+      screenRefs.syncWarning.hidden = true;
+    }
+    screenRefs.noticeText.textContent = state.sessionNotice || "";
+    screenRefs.noticeBanner.hidden = !state.sessionNotice;
+    screenRefs.errorBanner.textContent = state.sessionError || "";
+    screenRefs.errorBanner.hidden = !state.sessionError;
+
+    if (state.sessionProgress.length === 0) {
+      replaceChildren(doc, screenRefs.progressList, [
+        el(doc, "li", { class: "empty-hint", text: "暂无进度" }),
+      ]);
+    } else {
+      replaceChildren(
+        doc,
+        screenRefs.progressList,
+        state.sessionProgress.map((text, index) =>
+          el(doc, "li", {
+            class: state.sessionProgressErrors[index] ? "progress-error" : "",
+            text,
+          }),
+        ),
+      );
+    }
+    if (String(state.sessionReply || "").trim()) {
+      replaceChildren(doc, screenRefs.replyBody, [
+        renderMarkdown(doc, state.sessionReply, {
+          copyText: (text) => {
+            if (typeof globalThis.navigator?.clipboard?.writeText === "function") {
+              return globalThis.navigator.clipboard.writeText(text);
+            }
+            return Promise.resolve();
+          },
+        }),
+      ]);
+    } else {
+      replaceChildren(doc, screenRefs.replyBody, [
+        el(doc, "p", { class: "empty-hint", text: "暂无回复" }),
+      ]);
+    }
+    screenRefs.composerInput.disabled = locked;
+    screenRefs.composerInput.placeholder = locked ? "等待桌面端处理，输入已锁定" : "输入消息…";
+    screenRefs.sendButton.disabled = locked || state.composerBusy;
+    if (state.composerBusy) {
+      screenRefs.sendButton.textContent = "发送中…";
+    } else if (state.sessionKind === "codex" && String(session.state || "").toLowerCase() === "running") {
+      screenRefs.sendButton.textContent = "Steer";
+    } else {
+      screenRefs.sendButton.textContent = "发送";
+    }
+  }
+
+  function createInteractionCard(interaction) {
+    const interactionId = String(interaction.id || "");
+    const busy = state.interactionBusyId === interactionId;
+    const card = el(doc, "div", {
+      class: "interaction-card",
+      attrs: { "data-interaction-id": interactionId, "data-kind": interaction.kind || "" },
+    });
+    const header = el(doc, "div", { class: "interaction-header" });
+    header.appendChild(el(doc, "span", { text: `${interactionKindLabel(interaction.kind)}请求` }));
+    if (interaction.kind === "approval") {
+      header.appendChild(el(doc, "span", { class: "badge pending", text: "待确认" }));
+    }
+    card.appendChild(header);
+    if (interaction.prompt) {
+      card.appendChild(el(doc, "div", { class: "interaction-prompt", text: interaction.prompt }));
+    }
+    const errorText = state.interactionErrors[interactionId] || "";
+    const errorBanner = el(doc, "div", {
+      class: "error-banner",
+      text: errorText,
+      props: { hidden: !errorText },
+    });
+    card.appendChild(errorBanner);
+    if (interaction.kind === "approval") {
+      const optionsWrap = el(doc, "div", { class: "interaction-options" });
+      const options = Array.isArray(interaction.options) ? interaction.options : [];
+      for (const option of options) {
+        const optionId = String((option && option.id) || "");
+        optionsWrap.appendChild(
+          el(doc, "button", {
+            class: "approval-option",
+            text: (option && option.label) || optionId,
+            attrs: { type: "button" },
+            props: { disabled: busy },
+            on: {
+              click: () => void submitInteraction(interactionId, { optionId }),
+            },
+          }),
+        );
+      }
+      if (options.length === 0) {
+        optionsWrap.appendChild(el(doc, "p", { class: "empty-hint", text: "审批没有可用选项" }));
+      }
+      card.appendChild(optionsWrap);
+      return card;
+    }
+    if (interaction.kind === "user_input") {
+      const selections = state.interactionSelections[interactionId] || {};
+      const questions = Array.isArray(interaction.questions) ? interaction.questions : [];
+      const controls = [];
+      for (const question of questions) {
+        const questionId = String((question && question.id) || "");
+        const block = el(doc, "div", { class: "question-block" });
+        const titleText = question && question.prompt
+          ? question.header
+            ? `${question.header}：${question.prompt}`
+            : question.prompt
+          : questionId;
+        block.appendChild(el(doc, "div", { class: "question-title", text: titleText }));
+        const options = Array.isArray(question && question.options) ? question.options : [];
+        if (options.length > 0) {
+          const inputs = [];
+          for (const option of options) {
+            const optionId = String((option && option.id) || option.label || "");
+            const label = el(doc, "label", { class: "question-option" });
+            const input = el(doc, "input", {
+              props: {
+                type: "radio",
+                name: `q_${interactionId}_${questionId}`,
+                value: optionId,
+                checked: selections[questionId] === optionId,
+                disabled: busy,
+              },
+            });
+            input.addEventListener("change", (event) => {
+              if (event && event.target && event.target.checked) {
+                state.interactionSelections[interactionId] = {
+                  ...(state.interactionSelections[interactionId] || {}),
+                  [questionId]: optionId,
+                };
+              }
+            });
+            inputs.push(input);
+            label.appendChild(input);
+            label.appendChild(el(doc, "span", { text: (option && option.label) || optionId }));
+            block.appendChild(label);
+          }
+          controls.push({
+            questionId,
+            getValue: () => {
+              const checked = inputs.find((input) => input.checked);
+              return checked ? String(checked.value || "") : String(selections[questionId] || "");
+            },
+          });
+        } else {
+          const input = el(doc, "input", {
+            class: "question-input",
+            props: {
+              type: "text",
+              value: String(selections[questionId] || ""),
+              placeholder: "输入回答",
+              disabled: busy,
+            },
+          });
+          input.addEventListener("input", (event) => {
+            state.interactionSelections[interactionId] = {
+              ...(state.interactionSelections[interactionId] || {}),
+              [questionId]: String((event && event.target && event.target.value) || ""),
+            };
+          });
+          block.appendChild(input);
+          controls.push({
+            questionId,
+            getValue: () => String(input.value || "").trim(),
+          });
+        }
+        card.appendChild(block);
+      }
+      const submit = el(doc, "button", {
+        class: "interaction-submit",
+        text: busy ? "提交中…" : "提交回答",
+        attrs: { type: "button" },
+        props: { disabled: busy },
+        on: {
+          click: () => {
+            const answers = {};
+            for (const control of controls) {
+              const value = control.getValue();
+              if (!value) {
+                state.interactionErrors[interactionId] = "请回答所有问题";
+                updateInteractionsUI();
+                return;
+              }
+              answers[control.questionId] = [value];
+            }
+            void submitInteraction(interactionId, { answers });
+          },
+        },
+      });
+      card.appendChild(submit);
+      return card;
+    }
+    return card;
+  }
+
+  function updateInteractionsUI() {
+    if (!screenRefs || screenRefs.screen !== "session") {
+      return;
+    }
+    const interactions = Array.isArray(state.sessionInteractions) ? state.sessionInteractions : [];
+    replaceChildren(
+      doc,
+      screenRefs.interactionsArea,
+      interactions.map((interaction) => createInteractionCard(interaction)),
+    );
+  }
+
+  function pruneInteractionState(interactions) {
+    const alive = new Set((interactions || []).map((interaction) => String(interaction.id || "")));
+    for (const interactionId of Object.keys(state.interactionSelections)) {
+      if (!alive.has(interactionId)) {
+        delete state.interactionSelections[interactionId];
+      }
+    }
+    for (const interactionId of Object.keys(state.interactionErrors)) {
+      if (!alive.has(interactionId)) {
+        delete state.interactionErrors[interactionId];
+      }
+    }
+    if (state.interactionBusyId && !alive.has(state.interactionBusyId)) {
+      state.interactionBusyId = "";
+    }
+  }
+
+  async function submitInteraction(interactionId, payload) {
+    if (!state.session || state.interactionBusyId) {
+      return;
+    }
+    const gen = sessionGeneration;
+    const key = state.sessionKey;
+    const kind = state.sessionKind;
+    const id = state.sessionId;
+    state.interactionBusyId = interactionId;
+    delete state.interactionErrors[interactionId];
+    updateInteractionsUI();
+    const controller = new AbortController();
+    sessionControllers.add(controller);
+    try {
+      await client.request(
+        `/mobile/v1/sessions/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/interactions/${encodeURIComponent(interactionId)}`,
+        { method: "POST", body: payload, signal: controller.signal },
+      );
+      if (controller.signal.aborted || gen !== sessionGeneration || state.sessionKey !== key) {
+        return;
+      }
+      state.interactionBusyId = "";
+      state.sessionInteractions = state.sessionInteractions.filter(
+        (interaction) => String(interaction.id || "") !== interactionId,
+      );
+      pruneInteractionState(state.sessionInteractions);
+      if (state.session) {
+        state.session.attention = recomputeSessionAttention(state.session);
+      }
+      updateInteractionsUI();
+      updateSessionUI();
+    } catch (error) {
+      if (controller.signal.aborted || gen !== sessionGeneration || state.sessionKey !== key) {
+        return;
+      }
+      state.interactionBusyId = "";
+      if (!state.sessionInteractions.some((interaction) => String(interaction.id || "") === interactionId)) {
+        pruneInteractionState(state.sessionInteractions);
+        if (state.session) {
+          state.session.attention = recomputeSessionAttention(state.session);
+        }
+        updateInteractionsUI();
+        updateSessionUI();
+        return;
+      }
+      if (error && error.status === 409 && (error.code === "interaction_resolved" || error.code === "turn_changed")) {
+        state.sessionInteractions = state.sessionInteractions.filter(
+          (interaction) => String(interaction.id || "") !== interactionId,
+        );
+        pruneInteractionState(state.sessionInteractions);
+        if (state.session) {
+          state.session.attention = recomputeSessionAttention(state.session);
+        }
+      } else if (!(error && error.status === 401)) {
+        state.interactionErrors[interactionId] = mapApiError(error);
+      }
+      updateInteractionsUI();
+      updateSessionUI();
+    } finally {
+      sessionControllers.delete(controller);
+    }
+  }
+
+  function createClientMessageId() {
+    const cryptoObj = (win && win.crypto) || globalThis.crypto;
+    if (cryptoObj && typeof cryptoObj.randomUUID === "function") {
+      return cryptoObj.randomUUID();
+    }
+    return `m-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  async function sendMessage() {
+    if (!state.session || state.composerBusy) {
+      return;
+    }
+    const session = state.session;
+    const locked = Boolean(session.awaitDesktop || session.attention === "await_desktop");
+    if (locked) {
+      return;
+    }
+    const textarea = screenRefs && screenRefs.composerInput;
+    const rawValue = textarea ? String(textarea.value || "") : String(state.composerText || "");
+    const text = rawValue.trim();
+    if (!text) {
+      return;
+    }
+    state.composerText = rawValue;
+    state.composerBusy = true;
+    state.sessionError = "";
+    state.sessionNotice = "";
+    updateSessionUI();
+    const gen = sessionGeneration;
+    const key = state.sessionKey;
+    const kind = state.sessionKind;
+    const id = state.sessionId;
+    const clientMessageId = createClientMessageId();
+    const controller = new AbortController();
+    sessionControllers.add(controller);
+    try {
+      await client.request(
+        `/mobile/v1/sessions/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/messages`,
+        { method: "POST", body: { text, clientMessageId }, signal: controller.signal },
+      );
+      if (controller.signal.aborted || gen !== sessionGeneration || state.sessionKey !== key) {
+        return;
+      }
+      state.composerBusy = false;
+      state.composerText = "";
+      if (textarea) {
+        textarea.value = "";
+        autoGrowTextarea(textarea);
+      }
+      updateSessionUI();
+    } catch (error) {
+      if (controller.signal.aborted || gen !== sessionGeneration || state.sessionKey !== key) {
+        return;
+      }
+      state.composerBusy = false;
+      if (error && error.status === 409 && error.code === "delivery_unknown") {
+        state.sessionNotice = "结果未确认，不自动重发。请刷新会话确认状态。";
+      } else if (!(error && error.status === 401)) {
+        state.sessionError = mapApiError(error);
+      }
+      updateSessionUI();
+    } finally {
+      sessionControllers.delete(controller);
+    }
+  }
+
+  async function refreshCurrentSession() {
+    if (!state.session || state.screen !== "session") {
+      return;
+    }
+    const gen = sessionGeneration;
+    const key = state.sessionKey;
+    const kind = state.sessionKind;
+    const id = state.sessionId;
+    state.sessionError = "";
+    state.sessionNotice = "";
+    updateSessionUI();
+    const controller = new AbortController();
+    sessionControllers.add(controller);
+    try {
+      const snapshot = await client.request(
+        `/mobile/v1/sessions/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`,
+        { signal: controller.signal },
+      );
+      if (controller.signal.aborted || gen !== sessionGeneration || state.sessionKey !== key) {
+        return;
+      }
+      applySessionSnapshot(snapshot);
+    } catch (error) {
+      if (controller.signal.aborted || gen !== sessionGeneration || state.sessionKey !== key) {
+        return;
+      }
+      if (!(error && error.status === 401)) {
+        state.sessionError = mapApiError(error);
+        updateSessionUI();
+      }
+    } finally {
+      sessionControllers.delete(controller);
+    }
+  }
+
+  function renderInterruptDialog() {
+    const dialogRefs = refs.dialogs && refs.dialogs.interrupt;
+    if (!dialogRefs) {
+      return;
+    }
+    dialogRefs.error.textContent = state.confirmInterrupt.error || "";
+    dialogRefs.error.hidden = !state.confirmInterrupt.error;
+    dialogRefs.confirmButton.disabled = state.confirmInterrupt.busy;
+    dialogRefs.confirmButton.textContent = state.confirmInterrupt.busy ? "停止中…" : "确认停止";
+  }
+
+  function openInterruptDialog() {
+    if (!interactionCanInterrupt(state.session)) {
+      return;
+    }
+    state.confirmInterrupt = { open: true, busy: false, error: "" };
+    renderInterruptDialog();
+    showDialog(refs.dialogs.interrupt.dialog);
+  }
+
+  function handleInterruptDialogClosed() {
+    state.confirmInterrupt.open = false;
+    state.confirmInterrupt.busy = false;
+    state.confirmInterrupt.error = "";
+    if (state.screen === "session" && screenRefs && screenRefs.screen === "session") {
+      updateSessionUI();
+    }
+  }
+
+  async function confirmInterrupt() {
+    const session = state.session;
+    if (!session || state.confirmInterrupt.busy || !interactionCanInterrupt(session)) {
+      return;
+    }
+    const turnId = String(session.activeTurnId || "");
+    if (!turnId) {
+      return;
+    }
+    const gen = sessionGeneration;
+    const key = state.sessionKey;
+    const id = state.sessionId;
+    state.confirmInterrupt.busy = true;
+    state.confirmInterrupt.error = "";
+    state.interruptBusy = true;
+    renderInterruptDialog();
+    updateSessionUI();
+    const controller = new AbortController();
+    sessionControllers.add(controller);
+    try {
+      await client.request(`/mobile/v1/sessions/codex/${encodeURIComponent(id)}/interrupt`, {
+        method: "POST",
+        body: { expectedTurnId: turnId },
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || gen !== sessionGeneration || state.sessionKey !== key) {
+        return;
+      }
+      state.confirmInterrupt.busy = false;
+      closeDialog(refs.dialogs.interrupt.dialog);
+      updateSessionUI();
+    } catch (error) {
+      if (controller.signal.aborted || gen !== sessionGeneration || state.sessionKey !== key) {
+        return;
+      }
+      state.confirmInterrupt.busy = false;
+      state.interruptBusy = false;
+      if (error && error.status === 409 && error.code === "turn_changed") {
+        state.confirmInterrupt.error = "活动 turn 已变化，请刷新会话后重试";
+      } else if (!(error && error.status === 401)) {
+        state.confirmInterrupt.error = mapApiError(error);
+      }
+      renderInterruptDialog();
+      updateSessionUI();
+    } finally {
+      sessionControllers.delete(controller);
+    }
+  }
+
+  function resetSessionState() {
+    state.session = null;
+    state.sessionProgress = [];
+    state.sessionProgressErrors = [];
+    state.sessionReply = "";
+    state.sessionInteractions = [];
+    state.sessionError = "";
+    state.sessionNotice = "";
+    state.sessionSyncWarning = "";
+    state.sessionStreamWarning = "";
+    state.composerText = "";
+    state.composerBusy = false;
+    state.interactionBusyId = "";
+    state.interactionSelections = {};
+    state.interactionErrors = {};
+    state.interruptBusy = false;
+    state.agRuns = { loaded: false, loading: false, error: "", runs: [], activeCount: 0, count: 0 };
+    state.agDrawer = { open: false, selectedKey: "" };
+    state.confirmInterrupt = { open: false, busy: false, error: "" };
+  }
+
+  function applySessionSnapshot(snapshot) {
+    const data = snapshot && typeof snapshot === "object" ? snapshot : {};
+    const interactions = Array.isArray(data.interactions) ? data.interactions : [];
+    state.session = {
+      ...data,
+      capabilities: normalizeCapabilities(data.capabilities),
+      awaitDesktop: Boolean(data.awaitDesktop || data.attention === "await_desktop"),
+    };
+    state.sessionProgress = Array.isArray(data.progress) ? data.progress.map(String) : [];
+    state.sessionProgressErrors = state.sessionProgress.map(() => false);
+    state.sessionReply = typeof data.latestReply === "string" ? data.latestReply : "";
+    state.sessionInteractions = interactions;
+    pruneInteractionState(interactions);
+    state.session.attention = recomputeSessionAttention(state.session);
+    state.sessionError = "";
+    state.sessionNotice = "";
+    state.sessionSyncWarning = "";
+    state.sessionStreamWarning = "";
+    state.interruptBusy = false;
+    updateSessionUI();
+    updateInteractionsUI();
+  }
+
+  function isCurrentSession(gen, key) {
+    return state.screen === "session" && gen === sessionGeneration && state.sessionKey === key;
+  }
+
+  function openSessionStream(kind, id, gen) {
+    if (state.screen !== "session") {
+      return;
+    }
+    const key = `${kind}/${id}`;
+    openStream(`/mobile/v1/sessions/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/events`, {
+      snapshot(payload) {
+        if (!isCurrentSession(gen, key)) {
+          return;
+        }
+        applySessionSnapshot(payload);
+      },
+      "turn.started"(data) {
+        if (!isCurrentSession(gen, key)) {
+          return;
+        }
+        if (!state.session) {
+          state.session = {};
+        }
+        state.session.state = "running";
+        if (data && data.turnId) {
+          state.session.activeTurnId = String(data.turnId);
+        }
+        state.sessionProgress = [];
+        state.sessionProgressErrors = [];
+        state.sessionError = "";
+        state.session.awaitDesktop = false;
+        state.session.attention = recomputeSessionAttention(state.session);
+        updateSessionUI();
+      },
+      "turn.input_accepted"() {
+        // 202 响应已处理输入状态，事件仅用于其他前端同步。
+      },
+      "turn.progress"(data) {
+        if (!isCurrentSession(gen, key)) {
+          return;
+        }
+        if (data && Array.isArray(data.progress)) {
+          state.sessionProgress = data.progress.map(String);
+          state.sessionProgressErrors = state.sessionProgress.map(() => false);
+        } else if (data && data.text) {
+          state.sessionProgress.push(String(data.text));
+          state.sessionProgressErrors.push(Boolean(data.error));
+        }
+        if (data && data.awaitDesktop && state.session) {
+          state.session.awaitDesktop = true;
+          state.session.attention = "await_desktop";
+        } else if (data && !data.awaitDesktop && !data.error && state.session) {
+          state.session.awaitDesktop = false;
+          state.session.attention = recomputeSessionAttention(state.session);
+        }
+        updateSessionUI();
+      },
+      "turn.reply"(data) {
+        if (!isCurrentSession(gen, key)) {
+          return;
+        }
+        if (data && typeof data.text === "string") {
+          state.sessionReply = data.text;
+          if (state.session) {
+            state.session.latestReply = data.text;
+          }
+        }
+        if (state.session) {
+          state.session.awaitDesktop = false;
+          state.session.attention = recomputeSessionAttention(state.session);
+        }
+        updateSessionUI();
+      },
+      "turn.terminal"(data) {
+        if (!isCurrentSession(gen, key)) {
+          return;
+        }
+        const terminalState = String((data && data.state) || "");
+        if (state.session) {
+          if (terminalState === "cancelling") {
+            state.session.state = "cancelling";
+          } else {
+            state.session.state = terminalState || "idle";
+            state.session.activeTurnId = "";
+          }
+          if (data && typeof data.reply === "string" && data.reply) {
+            state.sessionReply = data.reply;
+          }
+        }
+        if (terminalState !== "cancelling") {
+          state.interruptBusy = false;
+        }
+        if (data && data.code === "delivery_unknown") {
+          state.sessionNotice = "结果未确认，不自动重发。请刷新会话确认状态。";
+        } else if (data && data.error) {
+          state.sessionError = String(data.error);
+        }
+        if (
+          state.session &&
+          data &&
+          (Boolean(data.reply) || Boolean(data.cancelled) || Boolean(data.error))
+        ) {
+          state.session.awaitDesktop = false;
+          state.session.attention = recomputeSessionAttention(state.session);
+        }
+        updateSessionUI();
+      },
+      "interaction.pending"(data) {
+        if (!isCurrentSession(gen, key)) {
+          return;
+        }
+        const interaction = data && typeof data === "object" ? data : null;
+        if (!interaction || !interaction.id) {
+          return;
+        }
+        const interactionId = String(interaction.id);
+        const index = state.sessionInteractions.findIndex(
+          (item) => String(item.id || "") === interactionId,
+        );
+        if (index >= 0) {
+          state.sessionInteractions[index] = interaction;
+        } else {
+          state.sessionInteractions = [...state.sessionInteractions, interaction];
+        }
+        if (state.session) {
+          state.session.attention = recomputeSessionAttention(state.session);
+        }
+        updateSessionUI();
+        updateInteractionsUI();
+      },
+      "interaction.resolved"(data) {
+        if (!isCurrentSession(gen, key)) {
+          return;
+        }
+        const interactionId = String((data && data.interactionId) || "");
+        if (!interactionId) {
+          return;
+        }
+        state.sessionInteractions = state.sessionInteractions.filter(
+          (item) => String(item.id || "") !== interactionId,
+        );
+        if (state.interactionBusyId === interactionId) {
+          state.interactionBusyId = "";
+        }
+        pruneInteractionState(state.sessionInteractions);
+        if (state.session) {
+          state.session.attention = recomputeSessionAttention(state.session);
+        }
+        updateSessionUI();
+        updateInteractionsUI();
+      },
+      "sync.degraded"(data) {
+        if (!isCurrentSession(gen, key)) {
+          return;
+        }
+        state.sessionSyncWarning = syncWarningText(data && data.code);
+        updateSessionUI();
+      },
+      onOpen() {
+        if (!isCurrentSession(gen, key)) {
+          return;
+        }
+        if (state.sessionStreamWarning) {
+          state.sessionStreamWarning = "";
+          updateSessionUI();
+        }
+      },
+      onError() {
+        if (!isCurrentSession(gen, key)) {
+          return;
+        }
+        state.sessionStreamWarning = "实时连接中断，正在重连…";
+        updateSessionUI();
+      },
+    });
+  }
+
+  async function loadRelatedRuns(sessionId, gen) {
+    if (
+      state.screen !== "session" ||
+      gen !== sessionGeneration ||
+      state.sessionKind !== "antigravity" ||
+      !state.features.aiRuns
+    ) {
+      return;
+    }
+    state.agRuns = { ...state.agRuns, loading: true, error: "" };
+    updateSessionUI();
+    renderAgDrawer();
+    const controller = new AbortController();
+    sessionControllers.add(controller);
+    try {
+      const payload = await client.request(
+        `/mobile/v1/runs?conversationId=${encodeURIComponent(sessionId)}`,
+        { signal: controller.signal },
+      );
+      if (
+        controller.signal.aborted ||
+        gen !== sessionGeneration ||
+        state.screen !== "session" ||
+        state.sessionKind !== "antigravity" ||
+        state.sessionId !== sessionId
+      ) {
+        return;
+      }
+      const summary = relatedRunsSummary(payload);
+      state.agRuns = {
+        loaded: true,
+        loading: false,
+        error: "",
+        runs: summary.runs,
+        activeCount: summary.activeCount,
+        count: summary.count,
+      };
+      if (state.agDrawer.open) {
+        const stillExists = summary.runs.some((run) => run.key === state.agDrawer.selectedKey);
+        if (!stillExists) {
+          state.agDrawer.selectedKey = summary.runs[0] ? summary.runs[0].key : "";
+        }
+      }
+      updateSessionUI();
+      renderAgDrawer();
+    } catch (error) {
+      if (controller.signal.aborted || gen !== sessionGeneration || state.sessionId !== sessionId) {
+        return;
+      }
+      if (error && error.status === 401) {
+        return;
+      }
+      state.agRuns = { ...state.agRuns, loading: false, error: mapApiError(error) };
+      updateSessionUI();
+      renderAgDrawer();
+    } finally {
+      sessionControllers.delete(controller);
+    }
+  }
+
+  function reloadRelatedRuns() {
+    if (
+      state.screen !== "session" ||
+      state.sessionKind !== "antigravity" ||
+      !state.features.aiRuns
+    ) {
+      return;
+    }
+    void loadRelatedRuns(state.sessionId, sessionGeneration);
+  }
+
+  function openAgDrawer() {
+    const firstKey = state.agRuns.runs && state.agRuns.runs[0] ? state.agRuns.runs[0].key : "";
+    state.agDrawer = {
+      open: true,
+      selectedKey: state.agDrawer.selectedKey || firstKey,
+    };
+    renderAgDrawer();
+    showDialog(refs.dialogs.ag.dialog);
+  }
+
+  function handleAgDialogClosed() {
+    state.agDrawer.open = false;
+  }
+
+  function renderAgDrawer() {
+    const dialogRefs = refs.dialogs && refs.dialogs.ag;
+    if (!dialogRefs) {
+      return;
+    }
+    const nodes = [];
+    if (state.agRuns.loading) {
+      nodes.push(el(doc, "p", { class: "empty-hint", text: "正在加载关联协作任务…" }));
+    } else if (state.agRuns.error) {
+      nodes.push(el(doc, "div", { class: "error-banner", text: state.agRuns.error }));
+      nodes.push(
+        el(doc, "button", {
+          class: "secondary-button",
+          text: "重试",
+          attrs: { type: "button" },
+          on: { click: () => reloadRelatedRuns() },
+        }),
+      );
+    } else if (!state.agRuns.runs || state.agRuns.runs.length === 0) {
+      nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无关联协作任务" }));
+    } else {
+      const runs = state.agRuns.runs;
+      if (!state.agDrawer.selectedKey) {
+        state.agDrawer.selectedKey = runs[0].key;
+      }
+      const list = el(doc, "div", { class: "ag-run-list" });
+      for (const run of runs) {
+        const selected = run.key === state.agDrawer.selectedKey;
+        const button = el(doc, "button", {
+          class: `ag-run-button${selected ? " selected" : ""}`,
+          attrs: { type: "button", "data-run-key": run.key },
+          on: {
+            click: () => {
+              state.agDrawer = { ...state.agDrawer, selectedKey: run.key };
+              renderAgDrawer();
+            },
+          },
+        });
+        button.appendChild(el(doc, "span", { class: "run-title", text: run.title || run.key }));
+        const meta = [run.location.label, run.running ? "运行中" : run.status || "空闲"];
+        if (run.project) {
+          meta.push(run.project);
+        }
+        button.appendChild(el(doc, "span", { class: "run-meta", text: meta.join(" · ") }));
+        list.appendChild(button);
+      }
+      nodes.push(list);
+      const selectedRun = runs.find((run) => run.key === state.agDrawer.selectedKey) || runs[0];
+      if (selectedRun) {
+        const detail = el(doc, "div", { class: "surface-block" });
+        detail.appendChild(el(doc, "h3", { class: "section-title", text: selectedRun.title || selectedRun.key }));
+        detail.appendChild(
+          el(doc, "div", {
+            class: "run-meta",
+            text: [selectedRun.location.label, selectedRun.project, selectedRun.repo, selectedRun.status]
+              .filter(Boolean)
+              .join(" · "),
+          }),
+        );
+        if (selectedRun.briefing) {
+          detail.appendChild(el(doc, "h3", { class: "section-title", text: "简报" }));
+          detail.appendChild(renderMarkdown(doc, selectedRun.briefing));
+        }
+        if (selectedRun.activity && selectedRun.activity.length > 0) {
+          detail.appendChild(el(doc, "h3", { class: "section-title", text: "动态" }));
+          for (const item of selectedRun.activity) {
+            detail.appendChild(el(doc, "div", { class: "detail-note", text: item.text }));
+          }
+        }
+        if (selectedRun.conclusion) {
+          detail.appendChild(el(doc, "h3", { class: "section-title", text: "结论" }));
+          detail.appendChild(renderMarkdown(doc, selectedRun.conclusion));
+        }
+        if (!selectedRun.briefing && !selectedRun.conclusion && selectedRun.activity.length === 0) {
+          detail.appendChild(el(doc, "p", { class: "empty-hint", text: "暂无详情" }));
+        }
+        nodes.push(detail);
+      }
+    }
+    replaceChildren(doc, dialogRefs.content, nodes);
+  }
+
+  function abortDiff() {
+    diffSeq += 1;
+    if (diffAbort) {
+      try {
+        diffAbort.abort();
+      } catch {
+        // 忽略已完成的 Diff 请求。
+      }
+      diffAbort = null;
+    }
+  }
+
+  function openRunDrawer(run) {
+    if (!run) {
+      return;
+    }
+    abortDiff();
+    runDrawerGeneration += 1;
+    state.runDrawer = {
+      open: true,
+      runKey: run.key,
+      run,
+      tab: "activity",
+      diff: null,
+      diffLoading: false,
+      diffError: "",
+      diffTruncated: false,
+    };
+    renderRunDrawer();
+    showDialog(refs.dialogs.run.dialog);
+  }
+
+  function handleRunDrawerClosed() {
+    abortDiff();
+    runDrawerGeneration += 1;
+    state.runDrawer = {
+      open: false,
+      runKey: "",
+      run: null,
+      tab: "activity",
+      diff: null,
+      diffLoading: false,
+      diffError: "",
+      diffTruncated: false,
+    };
+  }
+
+  function selectRunDrawerTab(tab) {
+    if (!state.runDrawer.open || state.runDrawer.tab === tab) {
+      return;
+    }
+    state.runDrawer.tab = tab;
+    renderRunDrawer();
+    if (tab === "diff" && !state.runDrawer.diff && !state.runDrawer.diffLoading) {
+      void loadRunDiff();
+    }
+  }
+
+  async function loadRunDiff() {
+    if (!state.runDrawer.open || !state.runDrawer.runKey) {
+      return;
+    }
+    abortDiff();
+    const drawerGeneration = runDrawerGeneration;
+    const key = state.runDrawer.runKey;
+    const controller = new AbortController();
+    const seq = diffSeq;
+    diffAbort = controller;
+    state.runDrawer.diffLoading = true;
+    state.runDrawer.diffError = "";
+    renderRunDrawer();
+    try {
+      const payload = await client.request(`/mobile/v1/runs/${encodeURIComponent(key)}/diff`, {
+        signal: controller.signal,
+      });
+      if (
+        seq !== diffSeq ||
+        drawerGeneration !== runDrawerGeneration ||
+        !state.runDrawer.open ||
+        state.runDrawer.runKey !== key ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
+      state.runDrawer.diff = payload;
+      state.runDrawer.diffLoading = false;
+      state.runDrawer.diffError = "";
+      state.runDrawer.diffTruncated = Boolean(payload && payload.truncated);
+      renderRunDrawer();
+    } catch (error) {
+      if (
+        seq !== diffSeq ||
+        drawerGeneration !== runDrawerGeneration ||
+        !state.runDrawer.open ||
+        state.runDrawer.runKey !== key ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
+      state.runDrawer.diffLoading = false;
+      if (error && error.status === 404 && error.code === "run_not_found") {
+        state.runDrawer.diffError = "任务已失效，请刷新列表";
+        renderRunDrawer();
+        if (state.screen === "runs") {
+          void refreshRuns({ immediate: true, force: true });
+        }
+      } else if (!(error && error.status === 401)) {
+        state.runDrawer.diffError = mapApiError(error);
+        renderRunDrawer();
+      }
+    } finally {
+      if (diffAbort === controller) {
+        diffAbort = null;
+      }
+    }
+  }
+
+  function renderRunDrawer() {
+    const dialogRefs = refs.dialogs && refs.dialogs.run;
+    if (!dialogRefs) {
+      return;
+    }
+    const run = state.runDrawer.run;
+    dialogRefs.title.textContent = (run && (run.title || run.key)) || "协作任务";
+    const metaParts = [];
+    if (run) {
+      metaParts.push(run.location.label);
+      if (run.project) {
+        metaParts.push(run.project);
+      }
+      if (run.repo) {
+        metaParts.push(run.repo);
+      }
+      metaParts.push(run.running ? "运行中" : run.status || "空闲");
+    }
+    dialogRefs.subtitle.textContent = metaParts.join(" · ");
+    for (const [key, button] of Object.entries(dialogRefs.tabs)) {
+      const active = state.runDrawer.tab === key;
+      button.className = `run-tab${active ? " active" : ""}`;
+      button.setAttribute("aria-selected", active ? "true" : "false");
+    }
+    const nodes = [];
+    if (!run) {
+      nodes.push(el(doc, "p", { class: "empty-hint", text: "任务记录不存在" }));
+    } else if (state.runDrawer.tab === "activity") {
+      if (run.activity && run.activity.length > 0) {
+        for (const item of run.activity) {
+          const block = el(doc, "div", { class: "surface-block" });
+          if (item.time) {
+            block.appendChild(el(doc, "span", { class: "run-meta", text: formatUpdatedAt(item.time) || item.time }));
+          }
+          block.appendChild(el(doc, "div", { class: "detail-note", text: item.text }));
+          nodes.push(block);
+        }
+      } else {
+        nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无动态" }));
+      }
+    } else if (state.runDrawer.tab === "briefing") {
+      if (run.briefing) {
+        nodes.push(renderMarkdown(doc, run.briefing));
+      } else {
+        nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无简报" }));
+      }
+    } else if (state.runDrawer.tab === "conclusion") {
+      if (run.conclusion) {
+        nodes.push(renderMarkdown(doc, run.conclusion));
+      } else {
+        nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无结论" }));
+      }
+    } else if (state.runDrawer.tab === "diff") {
+      const actions = el(doc, "div", { class: "detail-actions" });
+      actions.appendChild(el(doc, "span", { class: "section-title", text: "按需改动 Diff" }));
+      actions.appendChild(
+        el(doc, "button", {
+          class: "secondary-button",
+          text: "刷新",
+          attrs: { type: "button", "data-action": "refresh-diff" },
+          on: { click: () => void loadRunDiff() },
+        }),
+      );
+      nodes.push(actions);
+      if (state.runDrawer.diffLoading) {
+        nodes.push(el(doc, "p", { class: "empty-hint", text: "正在加载 Diff…" }));
+      } else if (state.runDrawer.diffError) {
+        nodes.push(el(doc, "div", { class: "error-banner", text: state.runDrawer.diffError }));
+      } else if (state.runDrawer.diff) {
+        nodes.push(renderDiff(doc, state.runDrawer.diff));
+      } else {
+        nodes.push(el(doc, "p", { class: "empty-hint", text: "尚未加载 Diff，请点击刷新" }));
+      }
+    }
+    replaceChildren(doc, dialogRefs.content, nodes);
+  }
+
+  function closeActiveStream() {
+    streamSeq += 1;
+    if (activeStream) {
+      try {
+        activeStream.close();
+      } catch {
+        // 底层连接可能已关闭。
+      }
+      activeStream = null;
+    }
+  }
+
+  function openStream(path, handlers) {
+    closeActiveStream();
+    const seq = streamSeq;
+    const wrapped = {};
+    for (const [key, handler] of Object.entries(handlers || {})) {
+      if (typeof handler !== "function") {
+        continue;
+      }
+      wrapped[key] = (...args) => {
+        if (seq !== streamSeq || disposed) {
+          return;
+        }
+        handler(...args);
+      };
+    }
+    const stream = client.openEventStream(path, wrapped);
+    activeStream = stream;
+    return stream;
+  }
+
+  function resetSessionControllers() {
+    sessionGeneration += 1;
+    for (const controller of [...sessionControllers]) {
+      try {
+        controller.abort();
+      } catch {
+        // 忽略已结束的请求。
+      }
+    }
+    sessionControllers.clear();
+  }
+
+  function clearRunsTimer() {
+    if (runsPollTimer !== null) {
+      scheduler.clearTimeout(runsPollTimer);
+      runsPollTimer = null;
+    }
+  }
+
+  function abortRunsPoll() {
+    runsSeq += 1;
+    if (runsPollController) {
+      try {
+        runsPollController.abort();
+      } catch {
+        // 忽略已结束的轮询。
+      }
+      runsPollController = null;
+    }
+  }
+
+  function stopRunsPolling() {
+    clearRunsTimer();
+    abortRunsPoll();
+  }
+
+  function scheduleRunsPoll(activeCount) {
+    clearRunsTimer();
+    if (
+      disposed ||
+      !state.paired ||
+      !state.features.aiRuns ||
+      state.screen !== "runs" ||
+      doc.hidden
+    ) {
+      return;
+    }
+    const delay = (activeCount || 0) > 0 ? RUNS_POLL_ACTIVE_MS : RUNS_POLL_IDLE_MS;
+    runsPollTimer = scheduler.setTimeout(() => {
+      runsPollTimer = null;
+      if (state.screen === "runs" && !doc.hidden) {
+        void refreshRuns({ fromTimer: true });
+      }
+    }, delay);
+  }
+
+  async function refreshRuns({ immediate = false, force = false } = {}) {
+    if (disposed || !state.paired || state.screen !== "runs" || doc.hidden) {
+      return;
+    }
+    if (runsPollController && !force && !immediate) {
+      return;
+    }
+    if (runsPollController) {
+      runsPollController.abort();
+      runsPollController = null;
+    }
+    clearRunsTimer();
+    const seq = ++runsSeq;
+    const controller = new AbortController();
+    runsPollController = controller;
+    state.runs.loading = true;
+    if (!state.runs.loaded) {
+      updateRunsUI();
+    }
+    try {
+      const payload = await client.request("/mobile/v1/runs", { signal: controller.signal });
+      if (
+        seq !== runsSeq ||
+        controller.signal.aborted ||
+        state.screen !== "runs" ||
+        doc.hidden
+      ) {
+        return;
+      }
+      const extracted = extractRunsPayload(payload);
+      state.runs.all = extracted.runs;
+      state.runs.activeCount = extracted.activeCount;
+      state.runs.projects = extracted.projects;
+      state.runs.loaded = true;
+      state.runs.loading = false;
+      state.runs.error = "";
+      updateRunsUI();
+    } catch (error) {
+      if (
+        seq !== runsSeq ||
+        controller.signal.aborted ||
+        state.screen !== "runs" ||
+        doc.hidden
+      ) {
+        return;
+      }
+      state.runs.loading = false;
+      if (!(error && error.status === 401)) {
+        state.runs.error = mapApiError(error);
+        updateRunsUI();
+      }
+    } finally {
+      if (runsPollController === controller) {
+        runsPollController = null;
+      }
+      if (
+        seq === runsSeq &&
+        state.screen === "runs" &&
+        !doc.hidden &&
+        state.paired &&
+        state.features.aiRuns
+      ) {
+        scheduleRunsPoll(state.runs.activeCount);
+      }
+    }
+  }
+
+  function handleVisibilityChange() {
+    if (doc.hidden) {
+      if (state.screen === "runs") {
+        clearRunsTimer();
+        abortRunsPoll();
+      }
+      return;
+    }
+    if (state.screen === "runs" && state.paired && state.features.aiRuns) {
+      void refreshRuns({ immediate: true, force: true });
+    }
+  }
+
+  function leaveScreen() {
+    closeActiveStream();
+    resetSessionControllers();
+    stopRunsPolling();
+    abortDiff();
+    closeAllDialogs();
+    state.toast = "";
+  }
+
+  function enterInbox() {
+    if (!state.paired) {
+      return;
+    }
+    leaveScreen();
+    state.screen = "inbox";
+    state.inboxError = "";
+    renderCurrentScreen({ force: true });
+    openInboxStream();
+  }
+
+  function enterRuns() {
+    if (!state.paired || !state.features.aiRuns) {
+      return;
+    }
+    leaveScreen();
+    state.screen = "runs";
+    state.runs.error = "";
+    renderCurrentScreen({ force: true });
+    void refreshRuns({ immediate: true, force: true });
+  }
+
+  function openSession(kind, id) {
+    const normalizedKind = String(kind || "").toLowerCase();
+    const normalizedId = String(id || "").trim();
+    if (!state.paired || !normalizedKind || !normalizedId) {
+      return;
+    }
+    leaveScreen();
+    resetSessionState();
+    state.screen = "session";
+    state.sessionKind = normalizedKind;
+    state.sessionId = normalizedId;
+    state.sessionKey = `${normalizedKind}/${normalizedId}`;
+    const gen = ++sessionGeneration;
+    renderCurrentScreen({ force: true });
+    openSessionStream(normalizedKind, normalizedId, gen);
+    if (normalizedKind === "antigravity" && state.features.aiRuns) {
+      void loadRelatedRuns(normalizedId, gen);
+    }
+  }
+
+  function transitionToUnpaired(message, { clearAuth = true } = {}) {
+    leaveScreen();
+    state.paired = false;
+    state.device = null;
+    state.capabilities = normalizeCapabilities(null);
+    state.features = { aiRuns: false };
+    state.screen = "unpaired";
+    state.sessionKind = "";
+    state.sessionId = "";
+    state.sessionKey = "";
+    resetSessionState();
+    state.inbox = { sources: {}, items: [] };
+    state.inboxError = "";
+    state.runs = {
+      all: [],
+      activeCount: 0,
+      projects: [],
+      loading: false,
+      loaded: false,
+      error: "",
+      filterProject: "",
+      runningOnly: false,
+    };
+    state.pairBusy = false;
+    state.pairError = message || "";
+    state.pairHint = "";
+    state.pairCode = "";
+    state.toast = "";
+    if (clearAuth) {
+      client.clearAuth();
+    }
+    renderCurrentScreen({ force: true });
+  }
+
+  function handleUnauthorized(info) {
+    if (disposed) {
+      return;
+    }
+    const code = info && info.code ? info.code : "session_revoked";
+    if (!state.paired && state.screen === "unpaired" && state.pairError) {
+      return;
+    }
+    const message = code === "session_expired"
+      ? "设备会话已过期，请重新配对"
+      : code === "session_revoked"
+        ? "设备会话已吊销，请重新配对"
+        : "设备会话已失效，请重新配对";
+    transitionToUnpaired(message, { clearAuth: true });
+  }
+
+  async function handleLogout() {
+    if (!state.paired) {
+      return;
+    }
+    try {
+      await client.logout();
+    } catch {
+      // 本地仍应回到配对页，不因网络失败卡在会话中。
+    }
+    transitionToUnpaired("已退出本机配对", { clearAuth: false });
+  }
+
+  async function start() {
+    if (disposed) {
+      return;
+    }
+    buildShell();
+    client.onUnauthorized = (info) => handleUnauthorized(info);
+    if (doc && typeof doc.addEventListener === "function") {
+      doc.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+    const fragment = extractPairFromLocation(location, history);
+    if (fragment) {
+      state.screen = "unpaired";
+      state.pairHint = "已读取扫码配对凭据，正在完成配对…";
+      renderCurrentScreen({ force: true });
+      await submitPair(fragment, { fromFragment: true });
+      return;
+    }
+    if (client.isNative() && !client.nativeToken()) {
+      state.screen = "unpaired";
+      renderCurrentScreen({ force: true });
+      return;
+    }
+    try {
+      const payload = await client.getSession({ notifyAuth: true });
+      if (disposed) {
+        return;
+      }
+      applyPairedPayload(payload);
+      enterInbox();
+    } catch (error) {
+      if (disposed) {
+        return;
+      }
+      if (state.screen !== "unpaired") {
+        state.screen = "unpaired";
+      }
+      if (!(error && (error.status === 401 || error.status === 403))) {
+        state.pairError = mapApiError(error);
+      }
+      renderCurrentScreen({ force: true });
+    }
+  }
+
+  function dispose() {
+    disposed = true;
+    closeActiveStream();
+    resetSessionControllers();
+    stopRunsPolling();
+    abortDiff();
+    closeAllDialogs();
+    if (doc && typeof doc.removeEventListener === "function") {
+      doc.removeEventListener("visibilitychange", handleVisibilityChange);
+    }
+  }
+
+  return {
+    start,
+    dispose,
+    getState: () => state,
+    client,
+    bridge: client,
+  };
+}
+
+if (typeof document !== "undefined" && typeof document.getElementById === "function" && document.getElementById("app")) {
+  const app = createMobileApp({
+    window: typeof window !== "undefined" ? window : globalThis,
+    document,
+  });
+  void app.start();
+}

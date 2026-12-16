@@ -61,15 +61,18 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 	s.pairThrottle.Reset(clientKey)
 	capabilities := messaging.FullMobileCapabilities()
+	features := s.featureFlags()
 	if session.Device.ClientType == "web" {
 		s.setSessionCookie(w, session.DeviceToken)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"device": session.Device, "csrfToken": session.CSRFToken, "capabilities": capabilities,
+			"features": features,
 		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"device": session.Device, "deviceToken": session.DeviceToken, "capabilities": capabilities,
+		"features": features,
 	})
 }
 
@@ -80,12 +83,16 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	}
 	payload := map[string]any{
 		"device": auth.Device, "expiresAt": auth.Device.ExpiresAt,
-		"capabilities": messaging.FullMobileCapabilities(),
+		"capabilities": messaging.FullMobileCapabilities(), "features": s.featureFlags(),
 	}
 	if auth.Device.ClientType == "web" {
 		payload["csrfToken"] = auth.CSRFToken
 	}
 	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) featureFlags() map[string]bool {
+	return map[string]bool{"aiRuns": s.cfg.AIRuns.Enabled && s.runs != nil}
 }
 
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {

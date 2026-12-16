@@ -1,0 +1,20 @@
+{
+  "name": "WeClaw 手机遥控台",
+  "short_name": "WeClaw",
+  "description": "在手机上接管 WeClaw 会话、审批与协作大盘。",
+  "lang": "zh-CN",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f6f7f9",
+  "theme_color": "#2f6fed",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

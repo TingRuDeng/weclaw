@@ -193,7 +193,20 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /mobile/v1/runs/{runId}/diff", s.handleRunDiff)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.applySecurityHeaders(w, r)
-		if !strings.HasPrefix(r.URL.Path, "/mobile/v1/") {
+		requestPath := r.URL.Path
+		if requestPath == "/api" || strings.HasPrefix(requestPath, "/api/") {
+			writeAPIError(w, http.StatusNotFound, "session_not_found", "接口不存在")
+			return
+		}
+		if s.isStaticUIPath(requestPath) {
+			if err := s.validateRequestBoundary(r); err != nil {
+				writeError(w, err)
+				return
+			}
+			s.handleStaticUI(w, r)
+			return
+		}
+		if !strings.HasPrefix(requestPath, "/mobile/v1/") {
 			writeAPIError(w, http.StatusNotFound, "session_not_found", "接口不存在")
 			return
 		}
