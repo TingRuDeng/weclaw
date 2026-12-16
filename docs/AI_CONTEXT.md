@@ -113,7 +113,7 @@ ai_summary:
 ## Validation Commands
 - quick: `python3 scripts/validate_docs.py . --profile generic`、`git diff --check`
 - full: `go test ./... -count=1 -timeout 120s`、`go test -race ./... -count=1 -timeout 180s`
-- full: `go vet ./...`、`go mod tidy -diff`、`go run honnef.co/go/tools/cmd/staticcheck@v0.7.0 ./...`、`go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 ./...`
+- full: `go vet ./...`、`go mod tidy -diff`、`go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...`、`go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...`
 - protocol-live (opt-in): `WECLAW_TEST_CODEX_DAEMON_PROTOCOL=1 WECLAW_TEST_CODEX_HOME=/path/to/prepared-isolated-codex-home go test ./agent -run '^TestCodexOfficialDaemonTwoClientProtocol$' -count=1 -timeout 300s -v`；prepared home 必须包含完整 standalone release（manifest、资源、`codex-path` 和 `codex-code-mode-host`），不能是日常 `CODEX_HOME`，不能残留 daemon/control 状态或属于该目录的进程。测试会在系统临时目录创建独立 runtime，结束时校验 updater、Code Mode host 和 `codex` 入口未残留或改变；失败时保留 runtime 供人工处理。
 - release-side-effect: `scripts/release.sh package --next-patch`，验证并推送相同提交后 `scripts/release.sh publish vX.Y.Z`
 ## Stale when

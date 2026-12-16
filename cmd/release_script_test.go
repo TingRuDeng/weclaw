@@ -753,13 +753,13 @@ func TestReleaseValidationRunsGovulncheck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read release script: %v", err)
 	}
-	if !strings.Contains(string(content), "govulncheck@v1.6.0") {
-		t.Fatal("release validation must run pinned govulncheck v1.6.0")
+	if !strings.Contains(string(content), "govulncheck@v1.11.0") {
+		t.Fatal("release validation must run pinned govulncheck v1.11.0")
 	}
 }
 
 func TestReleaseValidationRunsTidyAndStaticcheck(t *testing.T) {
-	const staticcheck = "honnef.co/go/tools/cmd/staticcheck@v0.7.0"
+	const staticcheck = "honnef.co/go/tools/cmd/staticcheck@v0.8.2"
 	for _, path := range []string{
 		releaseScriptPath(t),
 		filepath.Join("..", ".github", "workflows", "ci.yml"),
@@ -830,19 +830,19 @@ func TestWorkflowsUseSecureGoToolchainAndVulnerabilityScan(t *testing.T) {
 			t.Fatalf("read %s: %v", path, err)
 		}
 		text := string(content)
-		if !strings.Contains(text, "go-version: '1.26.12'") {
-			t.Fatalf("%s must use Go 1.26.12", path)
+		if !strings.Contains(text, "go-version: '1.27.5'") {
+			t.Fatalf("%s must use Go 1.27.5", path)
 		}
-		if !strings.Contains(text, "govulncheck@v1.6.0") {
-			t.Fatalf("%s must run pinned govulncheck v1.6.0", path)
+		if !strings.Contains(text, "govulncheck@v1.11.0") {
+			t.Fatalf("%s must run pinned govulncheck v1.11.0", path)
 		}
 	}
 	release, err := os.ReadFile(filepath.Join("..", ".github", "workflows", "release.yml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(release), "go-version: '1.26.12'") {
-		t.Fatal("stable release workflow must use Go 1.26.12")
+	if !strings.Contains(string(release), "go-version: '1.27.5'") {
+		t.Fatal("stable release workflow must use Go 1.27.5")
 	}
 	assertReleaseWorkflowDelegatesCanonicalScript(t)
 }
