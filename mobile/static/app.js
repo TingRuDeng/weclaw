@@ -1,10 +1,13 @@
 import { createBridge, extractPairFromLocation } from "./bridge.js";
-import { el, replaceChildren, renderDiff, renderMarkdown } from "./render.js";
+import { el, replaceChildren, renderDiff, renderMarkdown, svgIcon } from "./render.js";
 import {
   RUNS_POLL_ACTIVE_MS,
   RUNS_POLL_IDLE_MS,
+  extractInboxProjects,
   extractRunsPayload,
+  filterInboxItems,
   filterRuns,
+  formatRelativeTime,
   formatUpdatedAt,
   inboxSections,
   interactionKindLabel,
@@ -13,6 +16,7 @@ import {
   pendingCount,
   relatedRunsSummary,
   sessionStateLabel,
+  shortProjectName,
   sourceWarnings,
   validatePairCode,
 } from "./state.js";
@@ -191,6 +195,10 @@ export function createMobileApp(options = {}) {
     deviceName: "",
     inbox: { sources: {}, items: [] },
     inboxError: "",
+    inboxFilter: "all",
+    inboxProject: "",
+    inboxQuery: "",
+    inboxRecentExpanded: false,
     sessionKind: "",
     sessionId: "",
     sessionKey: "",
@@ -204,13 +212,21 @@ export function createMobileApp(options = {}) {
     sessionSyncWarning: "",
     sessionStreamWarning: "",
     composerText: "",
+    sessionSentMessages: [],
     composerBusy: false,
     interactionBusyId: "",
     interactionSelections: {},
     interactionErrors: {},
     interruptBusy: false,
     agRuns: { loaded: false, loading: false, error: "", runs: [], activeCount: 0, count: 0 },
-    agDrawer: { open: false, selectedKey: "" },
+    agDrawer: {
+      open: false,
+      selectedKey: "",
+      detail: null,
+      detailKey: "",
+      detailLoading: false,
+      detailError: "",
+    },
     runs: {
       all: [],
       activeCount: 0,
@@ -226,6 +242,8 @@ export function createMobileApp(options = {}) {
       runKey: "",
       run: null,
       tab: "activity",
+      detailLoading: false,
+      detailError: "",
       diff: null,
       diffLoading: false,
       diffError: "",
@@ -248,6 +266,10 @@ export function createMobileApp(options = {}) {
   let diffAbort = null;
   let diffSeq = 0;
   let runDrawerGeneration = 0;
+  let runDetailAbort = null;
+  let runDetailSeq = 0;
+  let agDetailAbort = null;
+  let agDetailSeq = 0;
   let disposed = false;
 
   function currentTheme() {
@@ -288,12 +310,45 @@ export function createMobileApp(options = {}) {
   }
 
   function updateThemeButton() {
-    if (!refs.themeButton) {
+    const menu = refs.dialogs && refs.dialogs.menu;
+    if (!menu || !menu.themeButton) {
       return;
     }
     const effective = currentTheme();
-    refs.themeButton.textContent = effective === "dark" ? "浅色" : "深色";
-    refs.themeButton.setAttribute("aria-label", effective === "dark" ? "切换到浅色主题" : "切换到深色主题");
+    const currentLabel = effective === "dark" ? "深色" : "浅色";
+    const nextLabel = effective === "dark" ? "浅色" : "深色";
+    menu.themeButton.textContent = `外观主题 · 当前${currentLabel}（切换${nextLabel}）`;
+    menu.themeButton.setAttribute("aria-label", effective === "dark" ? "切换到浅色主题" : "切换到深色主题");
+  }
+
+  function updateMenuDialog() {
+    const menu = refs.dialogs && refs.dialogs.menu;
+    if (!menu) {
+      return;
+    }
+    if (state.paired && state.device) {
+      const mode = client.isNative() ? "鸿蒙原生" : "Web PWA";
+      menu.device.textContent = `${state.device.name || "已配对设备"} · ${mode}`;
+      menu.device.hidden = false;
+    } else if (state.paired) {
+      menu.device.textContent = client.isNative() ? "已配对 · 鸿蒙原生" : "已配对 · Web PWA";
+      menu.device.hidden = false;
+    } else {
+      menu.device.textContent = "";
+      menu.device.hidden = true;
+    }
+    menu.hostButton.hidden = !(
+      client.isNative() &&
+      client.native &&
+      typeof client.native.openHostSwitcher === "function"
+    );
+    menu.logoutButton.hidden = !state.paired;
+    updateThemeButton();
+  }
+
+  function openMenuDialog() {
+    updateMenuDialog();
+    showDialog(refs.dialogs.menu.dialog);
   }
 
   function toggleTheme() {
@@ -393,11 +448,74 @@ export function createMobileApp(options = {}) {
     interruptBody.appendChild(interruptActions);
     interruptDialog.appendChild(interruptBody);
 
+    const menuDialog = el(doc, "dialog", {
+      class: "sheet-dialog",
+      attrs: { id: "menu-dialog", closedby: "any" },
+    });
+    const menuHead = el(doc, "div", { class: "sheet-head" });
+    menuHead.appendChild(el(doc, "div", { class: "sheet-handle" }));
+    const menuHeader = el(doc, "div", { class: "dialog-header" });
+    menuHeader.appendChild(el(doc, "h2", { class: "dialog-title", text: "更多" }));
+    const menuClose = el(doc, "button", {
+      class: "ghost-button",
+      text: "关闭",
+      attrs: { type: "button" },
+      on: { click: () => closeDialog(menuDialog) },
+    });
+    menuHeader.appendChild(menuClose);
+    menuHead.appendChild(menuHeader);
+    const menuScroll = el(doc, "div", { class: "sheet-scroll" });
+    const menuContent = el(doc, "div", { class: "menu-content" });
+    const menuDevice = el(doc, "div", { class: "menu-device", props: { hidden: true } });
+    const menuTheme = el(doc, "button", {
+      class: "menu-item",
+      attrs: { type: "button", "data-action": "toggle-theme" },
+      on: { click: () => toggleTheme() },
+    });
+    const menuHost = el(doc, "button", {
+      class: "menu-item",
+      text: "切换主机",
+      attrs: { type: "button", "data-action": "switch-host" },
+      props: { hidden: true },
+      on: {
+        click: () => {
+          try {
+            if (client.isNative() && client.native && typeof client.native.openHostSwitcher === "function") {
+              client.native.openHostSwitcher();
+            }
+          } catch {
+            showToast("无法打开主机切换");
+          }
+          closeDialog(menuDialog);
+        },
+      },
+    });
+    const menuLogout = el(doc, "button", {
+      class: "menu-item danger",
+      text: "退出本机配对",
+      attrs: { type: "button", "data-action": "logout" },
+      props: { hidden: true },
+      on: {
+        click: () => {
+          closeDialog(menuDialog);
+          void handleLogout();
+        },
+      },
+    });
+    menuContent.appendChild(menuDevice);
+    menuContent.appendChild(menuTheme);
+    menuContent.appendChild(menuHost);
+    menuContent.appendChild(menuLogout);
+    menuScroll.appendChild(menuContent);
+    menuDialog.appendChild(menuHead);
+    menuDialog.appendChild(menuScroll);
+
     const agDialog = el(doc, "dialog", {
       class: "sheet-dialog",
       attrs: { id: "ag-dialog", closedby: "any" },
     });
-    const agBody = el(doc, "div", { class: "dialog-body" });
+    const agHead = el(doc, "div", { class: "sheet-head" });
+    agHead.appendChild(el(doc, "div", { class: "sheet-handle" }));
     const agHeader = el(doc, "div", { class: "dialog-header" });
     const agTitle = el(doc, "h2", { class: "dialog-title", text: "关联协作任务" });
     const agActions = el(doc, "div", { class: "header-actions" });
@@ -417,16 +535,19 @@ export function createMobileApp(options = {}) {
     agActions.appendChild(agClose);
     agHeader.appendChild(agTitle);
     agHeader.appendChild(agActions);
+    agHead.appendChild(agHeader);
+    const agScroll = el(doc, "div", { class: "sheet-scroll" });
     const agContent = el(doc, "div", { class: "ag-drawer-content" });
-    agBody.appendChild(agHeader);
-    agBody.appendChild(agContent);
-    agDialog.appendChild(agBody);
+    agScroll.appendChild(agContent);
+    agDialog.appendChild(agHead);
+    agDialog.appendChild(agScroll);
 
     const runDialog = el(doc, "dialog", {
       class: "sheet-dialog",
       attrs: { id: "run-dialog", closedby: "any" },
     });
-    const runBody = el(doc, "div", { class: "dialog-body" });
+    const runHead = el(doc, "div", { class: "sheet-head" });
+    runHead.appendChild(el(doc, "div", { class: "sheet-handle" }));
     const runHeader = el(doc, "div", { class: "dialog-header" });
     const runHeading = el(doc, "div", { class: "session-heading" });
     const runTitle = el(doc, "h2", { class: "dialog-title", text: "协作任务" });
@@ -458,14 +579,23 @@ export function createMobileApp(options = {}) {
       tabButtons[key] = button;
       runTabs.appendChild(button);
     }
+    runHead.appendChild(runHeader);
+    runHead.appendChild(runTabs);
+    const runScroll = el(doc, "div", { class: "sheet-scroll" });
     const runContent = el(doc, "div", { class: "run-drawer-content" });
-    runBody.appendChild(runHeader);
-    runBody.appendChild(runTabs);
-    runBody.appendChild(runContent);
-    runDialog.appendChild(runBody);
+    runScroll.appendChild(runContent);
+    runDialog.appendChild(runHead);
+    runDialog.appendChild(runScroll);
 
     refs.dialogs = {
       interrupt: { dialog: interruptDialog, error: interruptError, confirmButton: interruptConfirm, cancelButton: interruptCancel },
+      menu: {
+        dialog: menuDialog,
+        device: menuDevice,
+        themeButton: menuTheme,
+        hostButton: menuHost,
+        logoutButton: menuLogout,
+      },
       ag: { dialog: agDialog, content: agContent },
       run: {
         dialog: runDialog,
@@ -476,9 +606,10 @@ export function createMobileApp(options = {}) {
       },
     };
     setupDialog(interruptDialog, handleInterruptDialogClosed);
+    setupDialog(menuDialog, () => {});
     setupDialog(agDialog, handleAgDialogClosed);
     setupDialog(runDialog, handleRunDrawerClosed);
-    return [interruptDialog, agDialog, runDialog];
+    return [interruptDialog, menuDialog, agDialog, runDialog];
   }
 
   function buildShell() {
@@ -487,45 +618,23 @@ export function createMobileApp(options = {}) {
     refs.header = el(doc, "header", { class: "app-header" });
     const heading = el(doc, "div", { class: "app-heading" });
     refs.title = el(doc, "h1", { class: "app-title", text: "WeClaw 遥控台" });
-    refs.subtitle = el(doc, "span", { class: "app-device", text: "" });
+    refs.statusDot = el(doc, "span", {
+      class: "status-dot",
+      attrs: { "aria-label": "来源状态正常" },
+    });
+    refs.subtitle = null;
     heading.appendChild(refs.title);
-    heading.appendChild(refs.subtitle);
-    refs.themeButton = el(doc, "button", {
-      class: "icon-button",
-      text: "主题",
-      attrs: { type: "button", "aria-label": "切换深浅主题" },
-      on: { click: toggleTheme },
-    });
+    heading.appendChild(refs.statusDot);
+    refs.moreButton = el(doc, "button", {
+      class: "more-button",
+      attrs: { type: "button", "data-action": "open-menu", "aria-label": "更多操作" },
+      on: { click: () => openMenuDialog() },
+    }, [svgIcon(doc, "dots", { size: 20 })]);
+    refs.themeButton = null;
     refs.hostButton = null;
-    if (client.isNative() && client.native && typeof client.native.openHostSwitcher === "function") {
-      refs.hostButton = el(doc, "button", {
-        class: "icon-button",
-        text: "主机",
-        attrs: { type: "button", "aria-label": "切换主机" },
-        on: {
-          click: () => {
-            try {
-              client.native.openHostSwitcher();
-            } catch {
-              showToast("无法打开主机切换");
-            }
-          },
-        },
-      });
-    }
-    refs.logoutButton = el(doc, "button", {
-      class: "icon-button",
-      text: "退出",
-      attrs: { type: "button", "aria-label": "退出本机配对" },
-      props: { hidden: true },
-      on: { click: () => void handleLogout() },
-    });
+    refs.logoutButton = null;
     const actions = el(doc, "div", { class: "header-actions" });
-    actions.appendChild(refs.themeButton);
-    if (refs.hostButton) {
-      actions.appendChild(refs.hostButton);
-    }
-    actions.appendChild(refs.logoutButton);
+    actions.appendChild(refs.moreButton);
     refs.header.appendChild(heading);
     refs.header.appendChild(actions);
     refs.toast = el(doc, "div", {
@@ -540,16 +649,24 @@ export function createMobileApp(options = {}) {
       attrs: { type: "button", "data-tab": "inbox" },
       on: { click: () => enterInbox() },
     });
+    const inboxIconWrap = el(doc, "span", { class: "nav-icon-wrap" });
+    inboxIconWrap.appendChild(svgIcon(doc, "inbox", { size: 22 }));
     refs.navBadge = el(doc, "span", { class: "nav-badge", text: "0", props: { hidden: true } });
-    refs.navInbox.appendChild(el(doc, "span", { text: "收件箱" }));
-    refs.navInbox.appendChild(refs.navBadge);
+    inboxIconWrap.appendChild(refs.navBadge);
+    refs.navInbox.appendChild(inboxIconWrap);
+    refs.navInbox.appendChild(el(doc, "span", { class: "nav-label", text: "会话" }));
     refs.navRuns = el(doc, "button", {
       class: "nav-tab",
       attrs: { type: "button", "data-tab": "runs" },
       props: { hidden: true },
       on: { click: () => enterRuns() },
     });
-    refs.navRuns.appendChild(el(doc, "span", { text: "协作大盘" }));
+    const runsIconWrap = el(doc, "span", { class: "nav-icon-wrap" });
+    runsIconWrap.appendChild(svgIcon(doc, "runs", { size: 22 }));
+    refs.navRunsDot = el(doc, "span", { class: "nav-runs-dot", props: { hidden: true } });
+    runsIconWrap.appendChild(refs.navRunsDot);
+    refs.navRuns.appendChild(runsIconWrap);
+    refs.navRuns.appendChild(el(doc, "span", { class: "nav-label", text: "协作" }));
     refs.nav.appendChild(refs.navInbox);
     refs.nav.appendChild(refs.navRuns);
     const dialogs = buildDialogs();
@@ -572,15 +689,15 @@ export function createMobileApp(options = {}) {
       title = (state.session && state.session.title) || "会话接管";
     }
     refs.title.textContent = title;
-    if (state.paired && state.device) {
-      const mode = client.isNative() ? "鸿蒙原生" : "Web PWA";
-      refs.subtitle.textContent = `${state.device.name || "已配对设备"} · ${mode}`;
-    } else {
-      refs.subtitle.textContent = client.isNative() ? "鸿蒙原生壳" : "iPhone PWA";
+    if (refs.header) {
+      refs.header.hidden = state.screen === "session";
     }
-    refs.logoutButton.hidden = !state.paired;
-    if (refs.hostButton) {
-      refs.hostButton.hidden = !(client.isNative() && client.native && typeof client.native.openHostSwitcher === "function");
+    const hasWarnings =
+      sourceWarnings(state.inbox).length > 0 ||
+      (state.screen === "runs" && Boolean(state.runs.error));
+    if (refs.statusDot) {
+      refs.statusDot.className = `status-dot${hasWarnings ? " warn" : ""}`;
+      refs.statusDot.setAttribute("aria-label", hasWarnings ? "来源状态异常" : "来源状态正常");
     }
     updateThemeButton();
   }
@@ -597,6 +714,9 @@ export function createMobileApp(options = {}) {
     const pending = pendingCount(state.inbox);
     refs.navBadge.textContent = String(pending);
     refs.navBadge.hidden = pending === 0;
+    if (refs.navRunsDot) {
+      refs.navRunsDot.hidden = !(state.features.aiRuns && state.runs.activeCount > 0);
+    }
   }
 
   function desiredScreenKey() {
@@ -843,14 +963,98 @@ export function createMobileApp(options = {}) {
 
   function buildInboxScreen() {
     const section = el(doc, "section", { class: "screen-panel inbox-screen" });
-    const sourcesBanner = el(doc, "div", { class: "sources-banner", props: { hidden: true } });
+    const sourcesBanner = el(doc, "div", { class: "sources-banner warning", props: { hidden: true } });
     const errorBanner = el(doc, "div", { class: "error-banner", props: { hidden: true } });
+    const toolbar = el(doc, "div", { class: "inbox-toolbar" });
+    const searchField = el(doc, "div", { class: "search-field" });
+    searchField.appendChild(svgIcon(doc, "search", { size: 16, class: "search-icon" }));
+    const searchInput = el(doc, "input", {
+      attrs: { type: "search", placeholder: "搜索会话或项目", "aria-label": "搜索会话或项目", autocomplete: "off" },
+      props: { value: state.inboxQuery || "" },
+    });
+    searchInput.addEventListener("input", (event) => {
+      state.inboxQuery = String((event && event.target && event.target.value) || "");
+      state.inboxRecentExpanded = false;
+      updateInboxUI();
+    });
+    const searchClear = el(doc, "button", {
+      class: "search-clear",
+      text: "×",
+      attrs: { type: "button", "aria-label": "清空搜索" },
+      props: { hidden: !state.inboxQuery },
+      on: {
+        click: () => {
+          state.inboxQuery = "";
+          state.inboxRecentExpanded = false;
+          if (searchInput.value !== "") {
+            searchInput.value = "";
+          }
+          updateInboxUI();
+        },
+      },
+    });
+    searchField.appendChild(searchInput);
+    searchField.appendChild(searchClear);
+
+    const filterRow = el(doc, "div", { class: "inbox-filter-row" });
+    const segmented = el(doc, "div", {
+      class: "filter-segmented",
+      attrs: { role: "group", "aria-label": "按来源筛选" },
+    });
+    const filterButtons = {};
+    for (const [key, label] of [
+      ["all", "全部"],
+      ["antigravity", "AG"],
+      ["codex", "Codex"],
+    ]) {
+      const button = el(doc, "button", {
+        class: "filter-pill",
+        text: label,
+        attrs: { type: "button", "data-kind-filter": key },
+        on: {
+          click: () => {
+            state.inboxFilter = key;
+            state.inboxRecentExpanded = false;
+            updateInboxUI();
+          },
+        },
+      });
+      filterButtons[key] = button;
+      segmented.appendChild(button);
+    }
+    const projectSelect = el(doc, "select", {
+      class: "project-select",
+      attrs: { "data-filter": "inbox-project", "aria-label": "按项目筛选会话" },
+      on: {
+        change: (event) => {
+          state.inboxProject = String((event && event.target && event.target.value) || "");
+          state.inboxRecentExpanded = false;
+          updateInboxUI();
+        },
+      },
+    });
+    filterRow.appendChild(segmented);
+    filterRow.appendChild(projectSelect);
+    toolbar.appendChild(searchField);
+    toolbar.appendChild(filterRow);
     const groups = el(doc, "div", { class: "inbox-groups" });
     section.appendChild(sourcesBanner);
     section.appendChild(errorBanner);
+    section.appendChild(toolbar);
     section.appendChild(groups);
     refs.main.appendChild(section);
-    screenRefs = { screen: "inbox", key: "inbox", sourcesBanner, errorBanner, groups };
+    screenRefs = {
+      screen: "inbox",
+      key: "inbox",
+      sourcesBanner,
+      errorBanner,
+      toolbar,
+      groups,
+      filterButtons,
+      searchInput,
+      searchClear,
+      projectSelect,
+    };
   }
 
   function inboxBadgeClass(item) {
@@ -877,9 +1081,69 @@ export function createMobileApp(options = {}) {
       return "Codex";
     }
     if (normalized === "antigravity") {
-      return "Antigravity";
+      return "AG 桌面";
     }
     return normalized || "会话";
+  }
+
+  function inboxItemButton(item) {
+    const button = el(doc, "button", {
+      class: "inbox-item",
+      attrs: {
+        type: "button",
+        "data-kind": item.kind || "",
+        "data-id": item.id || "",
+      },
+      on: { click: () => openSession(item.kind, item.id) },
+    });
+    const attention = String(item.attention || "").toLowerCase();
+    const sessionState = String(item.state || "").toLowerCase();
+    const pendingLike = Boolean(attention && attention !== "none");
+    const runningLike = sessionState === "running" || sessionState === "cancelling";
+    const badgeClass = inboxBadgeClass(item);
+    const relative = formatRelativeTime(item.updatedAt);
+    const kind = String(item.kind || "").toLowerCase();
+
+    const anchor = el(doc, "span", {
+      class: `inbox-anchor ${pendingLike ? "pending" : runningLike ? "running" : "idle"}`,
+    });
+    if (pendingLike) {
+      anchor.appendChild(svgIcon(doc, "shield", { size: 15, class: "anchor-icon" }));
+    } else if (runningLike) {
+      anchor.appendChild(el(doc, "span", { class: "pulse-dot" }));
+    } else {
+      anchor.appendChild(el(doc, "span", { class: "anchor-code", text: kind === "antigravity" ? "AG" : "CX" }));
+    }
+    button.appendChild(anchor);
+
+    const body = el(doc, "div", { class: "inbox-item-body" });
+    body.appendChild(el(doc, "span", { class: "item-title", text: item.title || item.id || "未命名会话" }));
+    const workspaceShort = shortProjectName(item.workspace || item.project || item.repoRoot || "");
+    body.appendChild(
+      el(doc, "span", {
+        class: "item-meta",
+        text: [workspaceShort, inboxKindLabel(item.kind)].filter(Boolean).join(" · "),
+      }),
+    );
+    button.appendChild(body);
+
+    const side = el(doc, "div", { class: "inbox-item-side" });
+    if (pendingLike) {
+      const cls = badgeClass === "await_desktop" ? "await_desktop" : "pending";
+      side.appendChild(
+        el(doc, "span", {
+          class: `badge ${cls}`,
+          text: sessionStateLabel(item.state, item.attention, item.attention === "await_desktop"),
+        }),
+      );
+    } else {
+      if (relative) {
+        side.appendChild(el(doc, "span", { class: "item-time", text: relative }));
+      }
+      side.appendChild(el(doc, "span", { class: "item-chevron" }, [svgIcon(doc, "chevron", { size: 14 })]));
+    }
+    button.appendChild(side);
+    return button;
   }
 
   function updateInboxUI() {
@@ -891,16 +1155,41 @@ export function createMobileApp(options = {}) {
       screenRefs.sourcesBanner.className = "sources-banner warning";
       screenRefs.sourcesBanner.textContent = warnings.map((warning) => warning.text).join(" · ");
       screenRefs.sourcesBanner.hidden = false;
-    } else if (Object.keys(state.inbox.sources || {}).length > 0) {
-      screenRefs.sourcesBanner.className = "sources-banner healthy";
-      screenRefs.sourcesBanner.textContent = "来源连接正常";
-      screenRefs.sourcesBanner.hidden = false;
     } else {
+      screenRefs.sourcesBanner.className = "sources-banner warning";
+      screenRefs.sourcesBanner.textContent = "";
       screenRefs.sourcesBanner.hidden = true;
     }
     screenRefs.errorBanner.textContent = state.inboxError || "";
     screenRefs.errorBanner.hidden = !state.inboxError;
-    const sections = inboxSections(state.inbox);
+    const activeFilter =
+      state.inboxFilter === "antigravity" || state.inboxFilter === "codex" ? state.inboxFilter : "all";
+    for (const [key, button] of Object.entries(screenRefs.filterButtons)) {
+      button.className = `filter-pill${key === activeFilter ? " active" : ""}`;
+    }
+    if (screenRefs.searchInput.value !== state.inboxQuery) {
+      screenRefs.searchInput.value = state.inboxQuery || "";
+    }
+    screenRefs.searchClear.hidden = !String(state.inboxQuery || "").trim();
+    const projects = extractInboxProjects(state.inbox.items);
+    if (state.inboxProject && !projects.includes(state.inboxProject)) {
+      state.inboxProject = "";
+      state.inboxRecentExpanded = false;
+    }
+    replaceChildren(doc, screenRefs.projectSelect, [
+      el(doc, "option", { text: "全部项目", attrs: { value: "" } }),
+      ...projects.map((project) => el(doc, "option", { text: project, attrs: { value: project } })),
+    ]);
+    screenRefs.projectSelect.value = state.inboxProject || "";
+    screenRefs.projectSelect.hidden = projects.length === 0;
+    screenRefs.projectSelect.className = `project-select${state.inboxProject ? " active" : ""}`;
+    const hasQuery = String(state.inboxQuery || "").trim() !== "";
+    const filteredItems = filterInboxItems(state.inbox.items, {
+      kind: activeFilter,
+      project: state.inboxProject,
+      query: state.inboxQuery,
+    });
+    const sections = inboxSections({ items: filteredItems });
     const groups = [
       ["pending", "待处理", sections.pending],
       ["running", "运行中", sections.running],
@@ -913,41 +1202,41 @@ export function createMobileApp(options = {}) {
       }
       const group = el(doc, "div", { class: "inbox-group", attrs: { "data-group": groupKey } });
       group.appendChild(el(doc, "h3", { class: "group-title", text: `${label} (${items.length})` }));
-      for (const item of items) {
-        const button = el(doc, "button", {
-          class: "inbox-item",
-          attrs: {
-            type: "button",
-            "data-kind": item.kind || "",
-            "data-id": item.id || "",
-          },
-          on: { click: () => openSession(item.kind, item.id) },
-        });
-        const mainRow = el(doc, "div", { class: "inbox-item-main" });
-        mainRow.appendChild(el(doc, "span", { class: "item-title", text: item.title || item.id || "未命名会话" }));
-        mainRow.appendChild(
-          el(doc, "span", {
-            class: `badge ${inboxBadgeClass(item)}`,
-            text: sessionStateLabel(item.state, item.attention, item.attention === "await_desktop"),
+      const list = el(doc, "div", { class: "grouped-list" });
+      let visible = items;
+      let hiddenCount = 0;
+      if (groupKey === "recent" && !hasQuery && !state.inboxRecentExpanded && items.length > 15) {
+        visible = items.slice(0, 15);
+        hiddenCount = items.length - visible.length;
+      }
+      for (const item of visible) {
+        list.appendChild(inboxItemButton(item));
+      }
+      group.appendChild(list);
+      if (hiddenCount > 0) {
+        group.appendChild(
+          el(doc, "button", {
+            class: "load-more-button",
+            text: `展开其余 ${hiddenCount} 条`,
+            attrs: { type: "button", "data-action": "expand-recent" },
+            on: {
+              click: () => {
+                state.inboxRecentExpanded = true;
+                updateInboxUI();
+              },
+            },
           }),
         );
-        button.appendChild(mainRow);
-        const metaParts = [inboxKindLabel(item.kind)];
-        if (item.workspace) {
-          metaParts.push(item.workspace);
-        }
-        if (item.updatedAt) {
-          metaParts.push(formatUpdatedAt(item.updatedAt));
-        }
-        button.appendChild(el(doc, "div", { class: "item-meta", text: metaParts.join(" · ") }));
-        group.appendChild(button);
       }
       nodes.push(group);
     }
     if (nodes.length === 0) {
-      nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无活跃会话" }));
+      const emptyText =
+        hasQuery || activeFilter !== "all" || Boolean(state.inboxProject) ? "没有匹配的会话" : "暂无活跃会话";
+      nodes.push(el(doc, "p", { class: "empty-hint", text: emptyText }));
     }
     replaceChildren(doc, screenRefs.groups, nodes);
+    updateHeader();
     updateNav();
   }
 
@@ -1064,29 +1353,41 @@ export function createMobileApp(options = {}) {
     });
     const top = el(doc, "div", { class: "run-card-top" });
     top.appendChild(el(doc, "span", { class: "run-title", text: run.title || run.key }));
-    top.appendChild(
-      el(doc, "span", {
-        class: `badge ${runStatusClass(run)}`,
-        text: run.running ? "运行中" : run.status || "空闲",
-      }),
-    );
+    const side = el(doc, "div", { class: "run-card-side" });
+    const relative = formatRelativeTime(run.updatedAt);
+    if (run.running) {
+      side.appendChild(
+        el(doc, "span", { class: "run-pulse", attrs: { "aria-label": "运行中" } }, [
+          el(doc, "span", { class: "pulse-dot" }),
+        ]),
+      );
+    } else if (runStatusClass(run) === "failed") {
+      side.appendChild(el(doc, "span", { class: "run-time", text: String(run.status || "失败") }));
+    } else if (relative) {
+      side.appendChild(el(doc, "span", { class: "run-time", text: relative }));
+    }
+    top.appendChild(side);
     card.appendChild(top);
     const meta = el(doc, "div", { class: "run-meta" });
+    const workerLabel = run.worker || run.role;
+    const modelParts = [workerLabel, run.model].filter(
+      (value, index, list) => Boolean(value) && list.indexOf(value) === index,
+    );
+    if (modelParts.length > 0) {
+      meta.appendChild(el(doc, "span", { class: "badge run-model", text: modelParts.join(" · ") }));
+    }
+    if (run.project) {
+      meta.appendChild(el(doc, "span", { class: "project-name", text: run.project }));
+    }
+    if (run.repo && run.repo.toLowerCase() !== String(run.project || "").toLowerCase()) {
+      meta.appendChild(el(doc, "span", { class: "project-name", text: run.repo }));
+    }
     meta.appendChild(
       el(doc, "span", {
-        class: `badge ${run.location.kind === "worktree" ? "worktree" : ""}`,
+        class: `badge ${run.location.kind === "worktree" ? "worktree" : "idle"}`,
         text: run.location.label,
       }),
     );
-    if (run.project) {
-      meta.appendChild(el(doc, "span", { text: run.project }));
-    }
-    if (run.repo) {
-      meta.appendChild(el(doc, "span", { text: run.repo }));
-    }
-    if (run.updatedAt) {
-      meta.appendChild(el(doc, "span", { text: formatUpdatedAt(run.updatedAt) }));
-    }
     card.appendChild(meta);
     return card;
   }
@@ -1132,12 +1433,18 @@ export function createMobileApp(options = {}) {
       }
       replaceChildren(doc, screenRefs.list, [el(doc, "p", { class: "empty-hint", text: emptyText })]);
     } else {
+      const grouped = el(doc, "div", { class: "grouped-list" });
+      for (const run of filtered) {
+        grouped.appendChild(createRunCard(run));
+      }
       replaceChildren(
         doc,
         screenRefs.list,
-        filtered.map((run) => createRunCard(run)),
+        [grouped],
       );
     }
+    updateHeader();
+    updateNav();
   }
 
   function autoGrowTextarea(textarea) {
@@ -1155,28 +1462,24 @@ export function createMobileApp(options = {}) {
     const top = el(doc, "div", { class: "session-top" });
     const backButton = el(doc, "button", {
       class: "secondary-button back-button",
-      text: "‹ 收件箱",
-      attrs: { type: "button" },
+      attrs: { type: "button", "data-action": "back", "aria-label": "返回" },
       on: { click: () => enterInbox() },
     });
+    backButton.appendChild(svgIcon(doc, "back", { size: 20 }));
     const heading = el(doc, "div", { class: "session-heading" });
     const title = el(doc, "h2", { text: "会话接管" });
     const meta = el(doc, "span", { class: "session-meta", text: "" });
-    const stateBadge = el(doc, "span", { class: "badge", text: "" });
+    const stateBadge = el(doc, "span", { class: "badge", text: "", props: { hidden: true } });
     heading.appendChild(title);
     heading.appendChild(meta);
-    const stopButton = el(doc, "button", {
-      class: "stop-button",
-      text: "停止",
-      attrs: { type: "button" },
-      props: { disabled: true },
-      on: { click: () => openInterruptDialog() },
-    });
+    const related = el(doc, "div", { class: "session-related" });
+    const topSide = el(doc, "div", { class: "session-top-side" });
+    topSide.appendChild(stateBadge);
+    topSide.appendChild(related);
     top.appendChild(backButton);
     top.appendChild(heading);
-    top.appendChild(stateBadge);
-    top.appendChild(stopButton);
-    const related = el(doc, "div", { class: "session-related" });
+    top.appendChild(topSide);
+
     const awaitBanner = el(doc, "div", {
       class: "await-banner",
       text: "等待桌面端处理，当前输入已锁定",
@@ -1194,14 +1497,31 @@ export function createMobileApp(options = {}) {
     noticeBanner.appendChild(noticeText);
     noticeBanner.appendChild(refreshButton);
     const errorBanner = el(doc, "div", { class: "error-banner", props: { hidden: true } });
-    const progressBlock = el(doc, "div", { class: "surface-block" });
-    progressBlock.appendChild(el(doc, "h3", { class: "section-title", text: "进度" }));
+    const userBubbleList = el(doc, "div", { class: "user-bubble-list", props: { hidden: true } });
+    const progressBlock = el(doc, "details", { class: "progress-details", props: { hidden: true } });
+    const progressSummary = el(doc, "summary", { class: "progress-summary" });
+    progressSummary.appendChild(
+      el(doc, "span", { class: "progress-summary-icon" }, [svgIcon(doc, "spark", { size: 15 })]),
+    );
+    const progressLabel = el(doc, "span", { class: "progress-summary-label", text: "执行步骤 (0)" });
+    progressSummary.appendChild(progressLabel);
     const progressList = el(doc, "ul", { class: "progress-list" });
+    progressBlock.appendChild(progressSummary);
     progressBlock.appendChild(progressList);
-    const replyBlock = el(doc, "div", { class: "surface-block" });
-    replyBlock.appendChild(el(doc, "h3", { class: "section-title", text: "回复" }));
+    const replyBlock = el(doc, "div", { class: "reply-block" });
     const replyBody = el(doc, "div", { class: "reply-body" });
     replyBlock.appendChild(replyBody);
+
+    const stream = el(doc, "div", { class: "session-stream" });
+    stream.appendChild(awaitBanner);
+    stream.appendChild(syncWarning);
+    stream.appendChild(noticeBanner);
+    stream.appendChild(errorBanner);
+    stream.appendChild(userBubbleList);
+    stream.appendChild(progressBlock);
+    stream.appendChild(replyBlock);
+
+    const dock = el(doc, "div", { class: "session-dock" });
     const interactionsArea = el(doc, "div", { class: "interactions-area" });
     const composer = el(doc, "div", { class: "composer" });
     const composerInput = el(doc, "textarea", {
@@ -1217,24 +1537,27 @@ export function createMobileApp(options = {}) {
       state.composerText = value;
       autoGrowTextarea(event && event.target ? event.target : composerInput);
     });
+    const stopButton = el(doc, "button", {
+      class: "composer-stop",
+      attrs: { type: "button", "data-action": "interrupt", "aria-label": "停止" },
+      props: { disabled: true, hidden: true },
+      on: { click: () => openInterruptDialog() },
+    });
+    stopButton.appendChild(svgIcon(doc, "stop", { size: 14 }));
     const sendButton = el(doc, "button", {
       class: "composer-send",
-      text: "发送",
-      attrs: { type: "button" },
+      attrs: { type: "button", "data-action": "send", "aria-label": "发送" },
       on: { click: () => void sendMessage() },
     });
+    sendButton.appendChild(svgIcon(doc, "arrow-up", { size: 18 }));
     composer.appendChild(composerInput);
+    composer.appendChild(stopButton);
     composer.appendChild(sendButton);
+    dock.appendChild(interactionsArea);
+    dock.appendChild(composer);
     section.appendChild(top);
-    section.appendChild(related);
-    section.appendChild(awaitBanner);
-    section.appendChild(syncWarning);
-    section.appendChild(noticeBanner);
-    section.appendChild(errorBanner);
-    section.appendChild(progressBlock);
-    section.appendChild(replyBlock);
-    section.appendChild(interactionsArea);
-    section.appendChild(composer);
+    section.appendChild(stream);
+    section.appendChild(dock);
     refs.main.appendChild(section);
     screenRefs = {
       screen: "session",
@@ -1244,15 +1567,24 @@ export function createMobileApp(options = {}) {
       stateBadge,
       stopButton,
       related,
+      topSide,
       awaitBanner,
       syncWarning,
       noticeBanner,
       noticeText,
       refreshButton,
       errorBanner,
+      userBubbleList,
+      userBubbleSignature: "",
+      progressBlock,
+      progressSummary,
+      progressLabel,
+      progressSignature: "",
       progressList,
+      replyBlock,
       replyBody,
       interactionsArea,
+      dock,
       composerInput,
       sendButton,
     };
@@ -1300,43 +1632,54 @@ export function createMobileApp(options = {}) {
       return;
     }
     const session = state.session || {};
-    const title = session.title || state.sessionId || "会话接管";
+    const title = session.title || "会话接管";
     const metaParts = [sessionKindLabel(state.sessionKind)];
-    if (session.workspace) {
-      metaParts.push(session.workspace);
-    }
-    if (state.sessionId) {
-      metaParts.push(state.sessionId);
+    const workspaceShort = shortProjectName(
+      session.workspace || session.project || session.repoRoot || session.cwd || "",
+    );
+    if (workspaceShort) {
+      metaParts.push(workspaceShort);
     }
     screenRefs.title.textContent = title;
     screenRefs.meta.textContent = metaParts.join(" · ");
     const stateText = sessionStateLabel(session.state, session.attention, session.awaitDesktop);
+    const rawState = String(session.state || "").toLowerCase();
+    const attention = String(session.attention || "").toLowerCase();
+    const showStateBadge =
+      Boolean(attention && attention !== "none") ||
+      Boolean(session.awaitDesktop) ||
+      ["running", "cancelling", "failed", "unavailable"].includes(rawState);
     screenRefs.stateBadge.textContent = stateText;
     screenRefs.stateBadge.className = `badge ${inboxBadgeClass({
       state: session.state,
       attention: session.awaitDesktop ? "await_desktop" : session.attention,
     })}`;
+    screenRefs.stateBadge.hidden = !showStateBadge;
+    const caps = session.capabilities || state.capabilities || {};
+    const showStop =
+      state.sessionKind === "codex" && Boolean(caps.interrupt) && Boolean(session.activeTurnId);
+    screenRefs.stopButton.hidden = !showStop;
     screenRefs.stopButton.disabled = !interactionCanInterrupt(state.session);
-    screenRefs.stopButton.textContent = state.interruptBusy ? "停止中…" : "停止";
+    screenRefs.stopButton.setAttribute("aria-label", state.interruptBusy ? "正在停止" : "停止");
 
     if (state.sessionKind === "antigravity" && state.features.aiRuns) {
-      let label = "关联协作";
+      let label = "协作";
       if (state.agRuns.loading) {
-        label = "关联协作加载中…";
+        label = "协作 …";
       } else if (state.agRuns.loaded) {
-        label = `关联协作 ${state.agRuns.count}`;
-        if (state.agRuns.activeCount > 0) {
-          label += ` · ${state.agRuns.activeCount} 运行中`;
-        }
+        label = `协作 ${state.agRuns.count}`;
       } else if (state.agRuns.error) {
-        label = "关联协作加载失败";
+        label = "协作 重试";
       }
       const capsule = el(doc, "button", {
         class: "capsule",
-        text: label,
-        attrs: { type: "button", "data-action": "ag-runs" },
+        attrs: { type: "button", "data-action": "ag-runs", "aria-label": "关联协作" },
         on: { click: () => openAgDrawer() },
       });
+      if (state.agRuns.activeCount > 0) {
+        capsule.appendChild(el(doc, "span", { class: "pulse-dot" }));
+      }
+      capsule.appendChild(el(doc, "span", { text: label }));
       replaceChildren(doc, screenRefs.related, [capsule]);
       screenRefs.related.hidden = false;
     } else {
@@ -1358,21 +1701,47 @@ export function createMobileApp(options = {}) {
     screenRefs.errorBanner.textContent = state.sessionError || "";
     screenRefs.errorBanner.hidden = !state.sessionError;
 
-    if (state.sessionProgress.length === 0) {
-      replaceChildren(doc, screenRefs.progressList, [
-        el(doc, "li", { class: "empty-hint", text: "暂无进度" }),
-      ]);
-    } else {
+    const sentSignature = state.sessionSentMessages.join("\u0000");
+    if (screenRefs.userBubbleSignature !== sentSignature) {
+      screenRefs.userBubbleSignature = sentSignature;
       replaceChildren(
         doc,
-        screenRefs.progressList,
-        state.sessionProgress.map((text, index) =>
-          el(doc, "li", {
-            class: state.sessionProgressErrors[index] ? "progress-error" : "",
-            text,
-          }),
-        ),
+        screenRefs.userBubbleList,
+        state.sessionSentMessages.map((text) => el(doc, "div", { class: "user-bubble", text })),
       );
+    }
+    screenRefs.userBubbleList.hidden = state.sessionSentMessages.length === 0;
+
+    const progressCount = state.sessionProgress.length;
+    const progressSignature =
+      progressCount === 0
+        ? ""
+        : `${progressCount}\n${state.sessionProgress
+            .map((text, index) => `${state.sessionProgressErrors[index] ? "1" : "0"}:${text}`)
+            .join("\n")}`;
+    if (progressCount === 0) {
+      screenRefs.progressBlock.hidden = true;
+      screenRefs.progressLabel.textContent = "执行步骤 (0)";
+      if (screenRefs.progressSignature !== "") {
+        screenRefs.progressSignature = "";
+        replaceChildren(doc, screenRefs.progressList, []);
+      }
+    } else {
+      screenRefs.progressBlock.hidden = false;
+      screenRefs.progressLabel.textContent = `执行步骤 (${progressCount})`;
+      if (screenRefs.progressSignature !== progressSignature) {
+        screenRefs.progressSignature = progressSignature;
+        replaceChildren(
+          doc,
+          screenRefs.progressList,
+          state.sessionProgress.map((text, index) =>
+            el(doc, "li", {
+              class: state.sessionProgressErrors[index] ? "progress-error" : "",
+              text,
+            }),
+          ),
+        );
+      }
     }
     if (String(state.sessionReply || "").trim()) {
       replaceChildren(doc, screenRefs.replyBody, [
@@ -1393,13 +1762,12 @@ export function createMobileApp(options = {}) {
     screenRefs.composerInput.disabled = locked;
     screenRefs.composerInput.placeholder = locked ? "等待桌面端处理，输入已锁定" : "输入消息…";
     screenRefs.sendButton.disabled = locked || state.composerBusy;
-    if (state.composerBusy) {
-      screenRefs.sendButton.textContent = "发送中…";
-    } else if (state.sessionKind === "codex" && String(session.state || "").toLowerCase() === "running") {
-      screenRefs.sendButton.textContent = "Steer";
-    } else {
-      screenRefs.sendButton.textContent = "发送";
-    }
+    const sendLabel = state.composerBusy
+      ? "发送中"
+      : state.sessionKind === "codex" && String(session.state || "").toLowerCase() === "running"
+        ? "Steer"
+        : "发送";
+    screenRefs.sendButton.setAttribute("aria-label", sendLabel);
   }
 
   function createInteractionCard(interaction) {
@@ -1683,6 +2051,7 @@ export function createMobileApp(options = {}) {
         return;
       }
       state.composerBusy = false;
+      state.sessionSentMessages = [...state.sessionSentMessages, text].slice(-10);
       state.composerText = "";
       if (textarea) {
         textarea.value = "";
@@ -1829,13 +2198,21 @@ export function createMobileApp(options = {}) {
     state.sessionSyncWarning = "";
     state.sessionStreamWarning = "";
     state.composerText = "";
+    state.sessionSentMessages = [];
     state.composerBusy = false;
     state.interactionBusyId = "";
     state.interactionSelections = {};
     state.interactionErrors = {};
     state.interruptBusy = false;
     state.agRuns = { loaded: false, loading: false, error: "", runs: [], activeCount: 0, count: 0 };
-    state.agDrawer = { open: false, selectedKey: "" };
+    state.agDrawer = {
+      open: false,
+      selectedKey: "",
+      detail: null,
+      detailKey: "",
+      detailLoading: false,
+      detailError: "",
+    };
     state.confirmInterrupt = { open: false, busy: false, error: "" };
   }
 
@@ -2055,7 +2432,7 @@ export function createMobileApp(options = {}) {
     sessionControllers.add(controller);
     try {
       const payload = await client.request(
-        `/mobile/v1/runs?conversationId=${encodeURIComponent(sessionId)}`,
+        `/mobile/v1/runs?scope=global&conversationId=${encodeURIComponent(sessionId)}`,
         { signal: controller.signal },
       );
       if (
@@ -2079,11 +2456,27 @@ export function createMobileApp(options = {}) {
       if (state.agDrawer.open) {
         const stillExists = summary.runs.some((run) => run.key === state.agDrawer.selectedKey);
         if (!stillExists) {
-          state.agDrawer.selectedKey = summary.runs[0] ? summary.runs[0].key : "";
+          abortAgDetail();
+          state.agDrawer = {
+            ...state.agDrawer,
+            selectedKey: summary.runs[0] ? summary.runs[0].key : "",
+            detail: null,
+            detailKey: "",
+            detailLoading: false,
+            detailError: "",
+          };
         }
       }
       updateSessionUI();
       renderAgDrawer();
+      if (
+        state.agDrawer.open &&
+        state.agDrawer.selectedKey &&
+        state.agDrawer.detailKey !== state.agDrawer.selectedKey &&
+        !state.agDrawer.detailLoading
+      ) {
+        void loadAgRunDetail(state.agDrawer.selectedKey);
+      }
     } catch (error) {
       if (controller.signal.aborted || gen !== sessionGeneration || state.sessionId !== sessionId) {
         return;
@@ -2110,18 +2503,184 @@ export function createMobileApp(options = {}) {
     void loadRelatedRuns(state.sessionId, sessionGeneration);
   }
 
+  function abortAgDetail() {
+    agDetailSeq += 1;
+    if (agDetailAbort) {
+      try {
+        agDetailAbort.abort();
+      } catch {
+        // 忽略已完成的详情请求。
+      }
+      agDetailAbort = null;
+    }
+  }
+
+  function abortRunDetail() {
+    runDetailSeq += 1;
+    if (runDetailAbort) {
+      try {
+        runDetailAbort.abort();
+      } catch {
+        // 忽略已完成的详情请求。
+      }
+      runDetailAbort = null;
+    }
+  }
+
+  function runTimeline(run) {
+    if (!run) {
+      return [];
+    }
+    if (Array.isArray(run.activity) && run.activity.length > 0) {
+      return run.activity;
+    }
+    if (Array.isArray(run.stages) && run.stages.length > 0) {
+      return run.stages;
+    }
+    return [];
+  }
+
+  function runMetaText(run, { includeStatus = true } = {}) {
+    if (!run) {
+      return "";
+    }
+    const parts = [];
+    if (run.location && run.location.label) {
+      parts.push(run.location.label);
+    }
+    if (run.project) {
+      parts.push(run.project);
+    }
+    if (run.repo && run.repo.toLowerCase() !== String(run.project || "").toLowerCase()) {
+      parts.push(run.repo);
+    }
+    const workerLabel = run.worker || run.role;
+    if (workerLabel) {
+      parts.push(workerLabel);
+    }
+    if (run.model && run.model !== workerLabel) {
+      parts.push(run.model);
+    }
+    if (includeStatus) {
+      parts.push(run.running ? "运行中" : run.status || "空闲");
+    }
+    return parts.filter(Boolean).join(" · ");
+  }
+
+  async function loadAgRunDetail(runKey) {
+    const key = String(runKey || "").trim();
+    if (
+      !key ||
+      state.screen !== "session" ||
+      state.sessionKind !== "antigravity" ||
+      !state.features.aiRuns ||
+      !state.agDrawer.open
+    ) {
+      return;
+    }
+    abortAgDetail();
+    const seq = agDetailSeq;
+    const gen = sessionGeneration;
+    const sessionId = state.sessionId;
+    const controller = new AbortController();
+    agDetailAbort = controller;
+    state.agDrawer = {
+      ...state.agDrawer,
+      detail: null,
+      detailKey: "",
+      detailLoading: true,
+      detailError: "",
+    };
+    renderAgDrawer();
+    try {
+      const payload = await client.request(
+        `/mobile/v1/runs?scope=global&conversationId=${encodeURIComponent(sessionId)}&selectedRunKey=${encodeURIComponent(key)}`,
+        { signal: controller.signal },
+      );
+      if (
+        seq !== agDetailSeq ||
+        controller.signal.aborted ||
+        gen !== sessionGeneration ||
+        state.screen !== "session" ||
+        state.sessionKind !== "antigravity" ||
+        state.sessionId !== sessionId ||
+        !state.agDrawer.open ||
+        state.agDrawer.selectedKey !== key
+      ) {
+        return;
+      }
+      const extracted = extractRunsPayload(payload);
+      const detail =
+        extracted.runs.find((run) => run.key === key) || extracted.runs[0] || null;
+      state.agDrawer = {
+        ...state.agDrawer,
+        detail: detail || null,
+        detailKey: detail ? key : "",
+        detailLoading: false,
+        detailError: detail ? "" : "未找到任务详情",
+      };
+      renderAgDrawer();
+    } catch (error) {
+      if (
+        seq !== agDetailSeq ||
+        controller.signal.aborted ||
+        gen !== sessionGeneration ||
+        state.screen !== "session" ||
+        state.sessionKind !== "antigravity" ||
+        state.sessionId !== sessionId ||
+        state.agDrawer.selectedKey !== key
+      ) {
+        return;
+      }
+      if (error && error.status === 401) {
+        return;
+      }
+      const message =
+        error && error.status === 404 && error.code === "run_not_found"
+          ? "任务已失效，请刷新列表"
+          : mapApiError(error);
+      state.agDrawer = {
+        ...state.agDrawer,
+        detail: null,
+        detailKey: "",
+        detailLoading: false,
+        detailError: message,
+      };
+      renderAgDrawer();
+    } finally {
+      if (agDetailAbort === controller) {
+        agDetailAbort = null;
+      }
+    }
+  }
+
   function openAgDrawer() {
     const firstKey = state.agRuns.runs && state.agRuns.runs[0] ? state.agRuns.runs[0].key : "";
     state.agDrawer = {
       open: true,
       selectedKey: state.agDrawer.selectedKey || firstKey,
+      detail: null,
+      detailKey: "",
+      detailLoading: false,
+      detailError: "",
     };
     renderAgDrawer();
     showDialog(refs.dialogs.ag.dialog);
+    if (state.agDrawer.selectedKey) {
+      void loadAgRunDetail(state.agDrawer.selectedKey);
+    }
   }
 
   function handleAgDialogClosed() {
-    state.agDrawer.open = false;
+    abortAgDetail();
+    state.agDrawer = {
+      ...state.agDrawer,
+      open: false,
+      detail: null,
+      detailKey: "",
+      detailLoading: false,
+      detailError: "",
+    };
   }
 
   function renderAgDrawer() {
@@ -2157,47 +2716,76 @@ export function createMobileApp(options = {}) {
           attrs: { type: "button", "data-run-key": run.key },
           on: {
             click: () => {
-              state.agDrawer = { ...state.agDrawer, selectedKey: run.key };
+              abortAgDetail();
+              state.agDrawer = {
+                ...state.agDrawer,
+                selectedKey: run.key,
+                detail: null,
+                detailKey: "",
+                detailLoading: false,
+                detailError: "",
+              };
               renderAgDrawer();
+              void loadAgRunDetail(run.key);
             },
           },
         });
         button.appendChild(el(doc, "span", { class: "run-title", text: run.title || run.key }));
-        const meta = [run.location.label, run.running ? "运行中" : run.status || "空闲"];
-        if (run.project) {
-          meta.push(run.project);
-        }
-        button.appendChild(el(doc, "span", { class: "run-meta", text: meta.join(" · ") }));
+        button.appendChild(el(doc, "span", { class: "run-meta", text: runMetaText(run) }));
         list.appendChild(button);
       }
       nodes.push(list);
-      const selectedRun = runs.find((run) => run.key === state.agDrawer.selectedKey) || runs[0];
+      const summaryRun = runs.find((run) => run.key === state.agDrawer.selectedKey) || runs[0];
+      const detailRun =
+        state.agDrawer.detail && state.agDrawer.detailKey === state.agDrawer.selectedKey
+          ? state.agDrawer.detail
+          : null;
+      const selectedRun = detailRun || summaryRun;
       if (selectedRun) {
         const detail = el(doc, "div", { class: "surface-block" });
         detail.appendChild(el(doc, "h3", { class: "section-title", text: selectedRun.title || selectedRun.key }));
-        detail.appendChild(
-          el(doc, "div", {
-            class: "run-meta",
-            text: [selectedRun.location.label, selectedRun.project, selectedRun.repo, selectedRun.status]
-              .filter(Boolean)
-              .join(" · "),
-          }),
-        );
+        const metaText = runMetaText(selectedRun);
+        if (metaText) {
+          detail.appendChild(el(doc, "div", { class: "run-meta", text: metaText }));
+        }
+        if (state.agDrawer.detailLoading) {
+          detail.appendChild(el(doc, "p", { class: "empty-hint", text: "正在加载详情…" }));
+        } else if (state.agDrawer.detailError) {
+          detail.appendChild(el(doc, "div", { class: "error-banner", text: state.agDrawer.detailError }));
+        }
+        const timeline = runTimeline(selectedRun);
+        const completion = selectedRun.completion || {};
         if (selectedRun.briefing) {
           detail.appendChild(el(doc, "h3", { class: "section-title", text: "简报" }));
           detail.appendChild(renderMarkdown(doc, selectedRun.briefing));
         }
-        if (selectedRun.activity && selectedRun.activity.length > 0) {
+        if (timeline.length > 0) {
           detail.appendChild(el(doc, "h3", { class: "section-title", text: "动态" }));
-          for (const item of selectedRun.activity) {
+          for (const item of timeline) {
             detail.appendChild(el(doc, "div", { class: "detail-note", text: item.text }));
           }
         }
-        if (selectedRun.conclusion) {
+        if (completion.title || completion.summary || selectedRun.conclusion) {
           detail.appendChild(el(doc, "h3", { class: "section-title", text: "结论" }));
-          detail.appendChild(renderMarkdown(doc, selectedRun.conclusion));
+          if (completion.title) {
+            detail.appendChild(el(doc, "div", { class: "section-title", text: completion.title }));
+          }
+          if (completion.summary) {
+            detail.appendChild(renderMarkdown(doc, completion.summary));
+          }
+          if (selectedRun.conclusion && selectedRun.conclusion !== completion.summary) {
+            detail.appendChild(renderMarkdown(doc, selectedRun.conclusion));
+          }
         }
-        if (!selectedRun.briefing && !selectedRun.conclusion && selectedRun.activity.length === 0) {
+        if (
+          !selectedRun.briefing &&
+          !completion.title &&
+          !completion.summary &&
+          !selectedRun.conclusion &&
+          timeline.length === 0 &&
+          !state.agDrawer.detailLoading &&
+          !state.agDrawer.detailError
+        ) {
           detail.appendChild(el(doc, "p", { class: "empty-hint", text: "暂无详情" }));
         }
         nodes.push(detail);
@@ -2223,12 +2811,15 @@ export function createMobileApp(options = {}) {
       return;
     }
     abortDiff();
+    abortRunDetail();
     runDrawerGeneration += 1;
     state.runDrawer = {
       open: true,
       runKey: run.key,
       run,
       tab: "activity",
+      detailLoading: false,
+      detailError: "",
       diff: null,
       diffLoading: false,
       diffError: "",
@@ -2236,16 +2827,20 @@ export function createMobileApp(options = {}) {
     };
     renderRunDrawer();
     showDialog(refs.dialogs.run.dialog);
+    void loadRunDetail();
   }
 
   function handleRunDrawerClosed() {
     abortDiff();
+    abortRunDetail();
     runDrawerGeneration += 1;
     state.runDrawer = {
       open: false,
       runKey: "",
       run: null,
       tab: "activity",
+      detailLoading: false,
+      detailError: "",
       diff: null,
       diffLoading: false,
       diffError: "",
@@ -2261,6 +2856,74 @@ export function createMobileApp(options = {}) {
     renderRunDrawer();
     if (tab === "diff" && !state.runDrawer.diff && !state.runDrawer.diffLoading) {
       void loadRunDiff();
+    }
+  }
+
+  async function loadRunDetail() {
+    if (!state.runDrawer.open || !state.runDrawer.runKey) {
+      return;
+    }
+    abortRunDetail();
+    const seq = runDetailSeq;
+    const drawerGeneration = runDrawerGeneration;
+    const key = state.runDrawer.runKey;
+    const controller = new AbortController();
+    runDetailAbort = controller;
+    state.runDrawer.detailLoading = true;
+    state.runDrawer.detailError = "";
+    renderRunDrawer();
+    try {
+      const payload = await client.request(
+        `/mobile/v1/runs?scope=global&selectedRunKey=${encodeURIComponent(key)}`,
+        { signal: controller.signal },
+      );
+      if (
+        seq !== runDetailSeq ||
+        controller.signal.aborted ||
+        drawerGeneration !== runDrawerGeneration ||
+        !state.runDrawer.open ||
+        state.runDrawer.runKey !== key
+      ) {
+        return;
+      }
+      const extracted = extractRunsPayload(payload);
+      const detail = extracted.runs.find((run) => run.key === key) || extracted.runs[0] || null;
+      state.runDrawer.detailLoading = false;
+      if (detail) {
+        state.runDrawer.run = detail;
+        state.runDrawer.detailError = "";
+      } else {
+        state.runDrawer.detailError = "未找到任务详情";
+      }
+      renderRunDrawer();
+    } catch (error) {
+      if (
+        seq !== runDetailSeq ||
+        controller.signal.aborted ||
+        drawerGeneration !== runDrawerGeneration ||
+        !state.runDrawer.open ||
+        state.runDrawer.runKey !== key
+      ) {
+        return;
+      }
+      if (error && error.status === 401) {
+        return;
+      }
+      state.runDrawer.detailLoading = false;
+      if (error && error.status === 404 && error.code === "run_not_found") {
+        state.runDrawer.detailError = "任务已失效，请刷新列表";
+        renderRunDrawer();
+        if (state.screen === "runs") {
+          void refreshRuns({ immediate: true, force: true });
+        }
+      } else {
+        state.runDrawer.detailError = mapApiError(error);
+        renderRunDrawer();
+      }
+    } finally {
+      if (runDetailAbort === controller) {
+        runDetailAbort = null;
+      }
     }
   }
 
@@ -2330,18 +2993,7 @@ export function createMobileApp(options = {}) {
     }
     const run = state.runDrawer.run;
     dialogRefs.title.textContent = (run && (run.title || run.key)) || "协作任务";
-    const metaParts = [];
-    if (run) {
-      metaParts.push(run.location.label);
-      if (run.project) {
-        metaParts.push(run.project);
-      }
-      if (run.repo) {
-        metaParts.push(run.repo);
-      }
-      metaParts.push(run.running ? "运行中" : run.status || "空闲");
-    }
-    dialogRefs.subtitle.textContent = metaParts.join(" · ");
+    dialogRefs.subtitle.textContent = runMetaText(run);
     for (const [key, button] of Object.entries(dialogRefs.tabs)) {
       const active = state.runDrawer.tab === key;
       button.className = `run-tab${active ? " active" : ""}`;
@@ -2350,51 +3002,73 @@ export function createMobileApp(options = {}) {
     const nodes = [];
     if (!run) {
       nodes.push(el(doc, "p", { class: "empty-hint", text: "任务记录不存在" }));
-    } else if (state.runDrawer.tab === "activity") {
-      if (run.activity && run.activity.length > 0) {
-        for (const item of run.activity) {
-          const block = el(doc, "div", { class: "surface-block" });
-          if (item.time) {
-            block.appendChild(el(doc, "span", { class: "run-meta", text: formatUpdatedAt(item.time) || item.time }));
+    } else {
+      if (state.runDrawer.detailLoading) {
+        nodes.push(el(doc, "p", { class: "empty-hint", text: "正在加载详情…" }));
+      } else if (state.runDrawer.detailError) {
+        nodes.push(el(doc, "div", { class: "error-banner", text: state.runDrawer.detailError }));
+      }
+      if (state.runDrawer.tab === "activity") {
+        const timeline = runTimeline(run);
+        if (timeline.length > 0) {
+          for (const item of timeline) {
+            const block = el(doc, "div", { class: "surface-block" });
+            if (item.time) {
+              block.appendChild(
+                el(doc, "span", {
+                  class: "run-meta",
+                  text: formatUpdatedAt(item.time) || String(item.time),
+                }),
+              );
+            }
+            block.appendChild(el(doc, "div", { class: "detail-note", text: item.text }));
+            nodes.push(block);
           }
-          block.appendChild(el(doc, "div", { class: "detail-note", text: item.text }));
-          nodes.push(block);
+        } else {
+          nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无动态" }));
         }
-      } else {
-        nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无动态" }));
-      }
-    } else if (state.runDrawer.tab === "briefing") {
-      if (run.briefing) {
-        nodes.push(renderMarkdown(doc, run.briefing));
-      } else {
-        nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无简报" }));
-      }
-    } else if (state.runDrawer.tab === "conclusion") {
-      if (run.conclusion) {
-        nodes.push(renderMarkdown(doc, run.conclusion));
-      } else {
-        nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无结论" }));
-      }
-    } else if (state.runDrawer.tab === "diff") {
-      const actions = el(doc, "div", { class: "detail-actions" });
-      actions.appendChild(el(doc, "span", { class: "section-title", text: "按需改动 Diff" }));
-      actions.appendChild(
-        el(doc, "button", {
-          class: "secondary-button",
-          text: "刷新",
-          attrs: { type: "button", "data-action": "refresh-diff" },
-          on: { click: () => void loadRunDiff() },
-        }),
-      );
-      nodes.push(actions);
-      if (state.runDrawer.diffLoading) {
-        nodes.push(el(doc, "p", { class: "empty-hint", text: "正在加载 Diff…" }));
-      } else if (state.runDrawer.diffError) {
-        nodes.push(el(doc, "div", { class: "error-banner", text: state.runDrawer.diffError }));
-      } else if (state.runDrawer.diff) {
-        nodes.push(renderDiff(doc, state.runDrawer.diff));
-      } else {
-        nodes.push(el(doc, "p", { class: "empty-hint", text: "尚未加载 Diff，请点击刷新" }));
+      } else if (state.runDrawer.tab === "briefing") {
+        if (run.briefing) {
+          nodes.push(renderMarkdown(doc, run.briefing));
+        } else {
+          nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无简报" }));
+        }
+      } else if (state.runDrawer.tab === "conclusion") {
+        const completion = run.completion || {};
+        if (completion.title || completion.summary || run.conclusion) {
+          if (completion.title) {
+            nodes.push(el(doc, "div", { class: "section-title", text: completion.title }));
+          }
+          if (completion.summary) {
+            nodes.push(renderMarkdown(doc, completion.summary));
+          }
+          if (run.conclusion && run.conclusion !== completion.summary) {
+            nodes.push(renderMarkdown(doc, run.conclusion));
+          }
+        } else {
+          nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无结论" }));
+        }
+      } else if (state.runDrawer.tab === "diff") {
+        const actions = el(doc, "div", { class: "detail-actions" });
+        actions.appendChild(el(doc, "span", { class: "section-title", text: "按需改动 Diff" }));
+        actions.appendChild(
+          el(doc, "button", {
+            class: "secondary-button",
+            text: "刷新",
+            attrs: { type: "button", "data-action": "refresh-diff" },
+            on: { click: () => void loadRunDiff() },
+          }),
+        );
+        nodes.push(actions);
+        if (state.runDrawer.diffLoading) {
+          nodes.push(el(doc, "p", { class: "empty-hint", text: "正在加载 Diff…" }));
+        } else if (state.runDrawer.diffError) {
+          nodes.push(el(doc, "div", { class: "error-banner", text: state.runDrawer.diffError }));
+        } else if (state.runDrawer.diff) {
+          nodes.push(renderDiff(doc, state.runDrawer.diff));
+        } else {
+          nodes.push(el(doc, "p", { class: "empty-hint", text: "尚未加载 Diff，请点击刷新" }));
+        }
       }
     }
     replaceChildren(doc, dialogRefs.content, nodes);
@@ -2508,7 +3182,7 @@ export function createMobileApp(options = {}) {
       updateRunsUI();
     }
     try {
-      const payload = await client.request("/mobile/v1/runs", { signal: controller.signal });
+      const payload = await client.request("/mobile/v1/runs?scope=global", { signal: controller.signal });
       if (
         seq !== runsSeq ||
         controller.signal.aborted ||
@@ -2573,7 +3247,10 @@ export function createMobileApp(options = {}) {
     resetSessionControllers();
     stopRunsPolling();
     abortDiff();
+    abortRunDetail();
+    abortAgDetail();
     closeAllDialogs();
+    state.sessionSentMessages = [];
     state.toast = "";
   }
 
@@ -2632,6 +3309,10 @@ export function createMobileApp(options = {}) {
     resetSessionState();
     state.inbox = { sources: {}, items: [] };
     state.inboxError = "";
+    state.inboxFilter = "all";
+    state.inboxProject = "";
+    state.inboxQuery = "";
+    state.inboxRecentExpanded = false;
     state.runs = {
       all: [],
       activeCount: 0,
@@ -2730,6 +3411,8 @@ export function createMobileApp(options = {}) {
     resetSessionControllers();
     stopRunsPolling();
     abortDiff();
+    abortRunDetail();
+    abortAgDetail();
     closeAllDialogs();
     if (doc && typeof doc.removeEventListener === "function") {
       doc.removeEventListener("visibilitychange", handleVisibilityChange);

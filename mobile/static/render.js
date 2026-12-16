@@ -62,6 +62,79 @@ export function replaceChildren(doc, parent, children = []) {
   return parent;
 }
 
+const ICONS = {
+  inbox: [
+    ["path", { d: "M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v8a2.5 2.5 0 0 1-2.5 2.5H10l-4.5 3v-3.2A2.5 2.5 0 0 1 4 14.3V6.5Z" }],
+    ["path", { d: "M8 8.8h8M8 12h5.5" }],
+  ],
+  runs: [
+    ["rect", { x: "4", y: "4", width: "6", height: "6", rx: "1.5" }],
+    ["rect", { x: "14", y: "4", width: "6", height: "6", rx: "1.5" }],
+    ["rect", { x: "4", y: "14", width: "6", height: "6", rx: "1.5" }],
+    ["rect", { x: "14", y: "14", width: "6", height: "6", rx: "1.5" }],
+  ],
+  dots: [
+    ["circle", { cx: "5", cy: "12", r: "1.4", fill: "currentColor", stroke: "none" }],
+    ["circle", { cx: "12", cy: "12", r: "1.4", fill: "currentColor", stroke: "none" }],
+    ["circle", { cx: "19", cy: "12", r: "1.4", fill: "currentColor", stroke: "none" }],
+  ],
+  search: [
+    ["circle", { cx: "11", cy: "11", r: "6.5" }],
+    ["path", { d: "m16 16 4 4" }],
+  ],
+  back: [["path", { d: "m14.5 5-7 7 7 7" }]],
+  chevron: [["path", { d: "m9 5 7 7-7 7" }]],
+  "arrow-up": [
+    ["path", { d: "M12 19V5" }],
+    ["path", { d: "m6 11 6-6 6 6" }],
+  ],
+  stop: [["rect", { x: "6", y: "6", width: "12", height: "12", rx: "2.6", fill: "currentColor", stroke: "none" }]],
+  shield: [
+    ["path", { d: "M12 3.5 19 6v5.2c0 4.3-2.8 7.5-7 9.3-4.2-1.8-7-5-7-9.3V6l7-2.5Z" }],
+    ["path", { d: "m9 12 2 2 4-4" }],
+  ],
+  spark: [
+    ["path", { d: "m12 3.5 1.9 5.6L19.5 11l-5.6 1.9L12 18.5l-1.9-5.6L4.5 11l5.6-1.9L12 3.5Z" }],
+    ["path", { d: "M19 17v3M17.5 18.5h3" }],
+  ],
+  branch: [
+    ["circle", { cx: "6", cy: "5", r: "1.6" }],
+    ["circle", { cx: "6", cy: "19", r: "1.6" }],
+    ["circle", { cx: "18", cy: "7", r: "1.6" }],
+    ["path", { d: "M6 6.6v10.8M18 8.6c0 4.4-4.2 4.8-8.2 5.4" }],
+  ],
+};
+
+export function svgIcon(doc, name, options = {}) {
+  const namespace = "http://www.w3.org/2000/svg";
+  const create = (tag) =>
+    typeof doc.createElementNS === "function" ? doc.createElementNS(namespace, tag) : doc.createElement(tag);
+  const svg = create("svg");
+  const size = Number.isFinite(Number(options.size)) && Number(options.size) > 0 ? Number(options.size) : 20;
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.8");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  if (options.class) {
+    svg.setAttribute("class", String(options.class));
+  }
+  const shapes = ICONS[name] || ICONS.dots;
+  for (const [tag, attrs] of shapes) {
+    const child = create(tag);
+    for (const [key, value] of Object.entries(attrs)) {
+      child.setAttribute(key, String(value));
+    }
+    svg.appendChild(child);
+  }
+  return svg;
+}
+
 export function isSafeHttpUrl(value) {
   const raw = String(value || "").trim();
   if (!raw) {
@@ -361,18 +434,8 @@ function renderPatchLines(doc, patch) {
 export function renderDiff(doc, diff) {
   const payload = diff && typeof diff === "object" ? diff : {};
   const container = el(doc, "div", { class: "diff-view" });
-  const header = el(doc, "div", { class: "diff-header" });
-  header.appendChild(el(doc, "span", { class: "badge diff-mode-badge", text: diffModeLabel(payload.diffMode) }));
-  if (payload.truncated) {
-    header.appendChild(el(doc, "span", { class: "diff-truncated", text: "Diff 已截断，仅展示部分内容" }));
-  }
-  container.appendChild(header);
   const files = Array.isArray(payload.files) ? payload.files : [];
-  if (files.length === 0) {
-    container.appendChild(el(doc, "p", { class: "empty-hint", text: "没有可展示的改动" }));
-    return container;
-  }
-  files.forEach((file, index) => {
+  const entries = files.map((file) => {
     const untracked = isUntrackedFile(file);
     const pathValue = String(
       file.path ?? file.file ?? file.filename ?? file.name ?? file.newPath ?? file.new_path ?? file.oldPath ?? "未知文件",
@@ -383,20 +446,45 @@ export function renderDiff(doc, diff) {
     const computed = countPatchLines(patch);
     const additions = Number.isFinite(Number(file.additions)) ? Number(file.additions) : computed.additions;
     const deletions = Number.isFinite(Number(file.deletions)) ? Number(file.deletions) : computed.deletions;
+    return { untracked, pathValue, status, oldPath, patch, additions, deletions };
+  });
+  const totalAdditions = entries.reduce((sum, entry) => sum + entry.additions, 0);
+  const totalDeletions = entries.reduce((sum, entry) => sum + entry.deletions, 0);
+  const header = el(doc, "div", { class: "diff-header" });
+  header.appendChild(el(doc, "span", { class: "badge diff-mode-badge", text: diffModeLabel(payload.diffMode) }));
+  if (payload.truncated) {
+    header.appendChild(el(doc, "span", { class: "diff-truncated", text: "Diff 已截断，仅展示部分内容" }));
+  }
+  if (entries.length > 0) {
+    header.appendChild(el(doc, "span", { class: "diff-summary", text: `${entries.length} 个文件` }));
+    header.appendChild(el(doc, "span", { class: "diff-additions", text: `+${totalAdditions}` }));
+    header.appendChild(el(doc, "span", { class: "diff-deletions", text: `-${totalDeletions}` }));
+  }
+  container.appendChild(header);
+  if (entries.length === 0) {
+    container.appendChild(el(doc, "p", { class: "empty-hint", text: "没有可展示的改动" }));
+    return container;
+  }
+  entries.forEach((entry, index) => {
+    const { untracked, pathValue, status, oldPath, patch, additions, deletions } = entry;
     const details = el(doc, "details", {
       class: "diff-file",
       props: { open: index === 0 },
     });
     const summary = el(doc, "summary", { class: "diff-file-summary" });
-    summary.appendChild(el(doc, "span", { class: "diff-path", text: pathValue }));
+    const pathGroup = el(doc, "span", { class: "diff-file-path" });
+    pathGroup.appendChild(el(doc, "span", { class: "diff-path", text: pathValue }));
     if (oldPath && oldPath !== pathValue) {
-      summary.appendChild(el(doc, "span", { class: "diff-old-path", text: `← ${oldPath}` }));
+      pathGroup.appendChild(el(doc, "span", { class: "diff-old-path", text: `← ${oldPath}` }));
     }
+    const statsGroup = el(doc, "span", { class: "diff-file-stats" });
     if (status) {
-      summary.appendChild(el(doc, "span", { class: "badge diff-status", text: status }));
+      statsGroup.appendChild(el(doc, "span", { class: "badge diff-status", text: status }));
     }
-    summary.appendChild(el(doc, "span", { class: "diff-additions", text: `+${additions}` }));
-    summary.appendChild(el(doc, "span", { class: "diff-deletions", text: `-${deletions}` }));
+    statsGroup.appendChild(el(doc, "span", { class: "diff-additions", text: `+${additions}` }));
+    statsGroup.appendChild(el(doc, "span", { class: "diff-deletions", text: `-${deletions}` }));
+    summary.appendChild(pathGroup);
+    summary.appendChild(statsGroup);
     details.appendChild(summary);
     if (untracked) {
       details.appendChild(

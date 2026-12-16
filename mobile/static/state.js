@@ -24,6 +24,18 @@ function firstString(...values) {
   return "";
 }
 
+function firstValue(...values) {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim() !== "") {
+      return value.trim();
+    }
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+      return value;
+    }
+  }
+  return "";
+}
+
 function stringifyValue(value) {
   if (value === null || value === undefined) {
     return "";
@@ -44,15 +56,118 @@ function stringifyValue(value) {
   }
 }
 
+function normalizeEpoch(value) {
+  if (!Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  // 上游可能给 Unix 秒（< 1e12）或毫秒；统一收敛为毫秒。
+  return value < 1e12 ? Math.round(value * 1000) : Math.round(value);
+}
+
 function timestampValue(value) {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
+  if (typeof value === "number") {
+    return normalizeEpoch(value);
   }
   if (typeof value !== "string" || value.trim() === "") {
     return 0;
   }
-  const parsed = Date.parse(value);
+  const trimmed = value.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    return normalizeEpoch(Number(trimmed));
+  }
+  const parsed = Date.parse(trimmed);
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function shortProjectName(value) {
+  const raw = stringifyValue(value).trim();
+  if (!raw) {
+    return "";
+  }
+  const normalized = raw.replace(/[\\/]+$/, "");
+  if (!normalized) {
+    return "";
+  }
+  const parts = normalized.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || "";
+}
+
+export function formatRelativeTime(value, now = Date.now()) {
+  const timestamp = timestampValue(value);
+  if (!timestamp) {
+    return "";
+  }
+  const elapsed = Math.max(0, Number(now) - timestamp);
+  const minute = 60 * 1000;
+  const hour = 60 * minute;
+  const day = 24 * hour;
+  if (elapsed < minute) {
+    return "刚刚";
+  }
+  if (elapsed < hour) {
+    return `${Math.floor(elapsed / minute)} 分钟前`;
+  }
+  if (elapsed < day) {
+    return `${Math.floor(elapsed / hour)} 小时前`;
+  }
+  const date = new Date(timestamp);
+  const nowDate = new Date(Number(now));
+  const startOfToday = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime();
+  const startOfTarget = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const dayDiff = Math.round((startOfToday - startOfTarget) / day);
+  if (dayDiff === 1) {
+    return "昨天";
+  }
+  return `${date.getMonth() + 1}-${date.getDate()}`;
+}
+
+export function extractInboxProjects(items) {
+  const latest = new Map();
+  const list = Array.isArray(items) ? items : [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const project = shortProjectName(item.workspace || item.project || item.repoRoot || "");
+    if (!project) {
+      continue;
+    }
+    const stamp = timestampValue(item.updatedAt);
+    if (!latest.has(project) || stamp > latest.get(project)) {
+      latest.set(project, stamp);
+    }
+  }
+  return [...latest.keys()].sort((left, right) => {
+    const delta = latest.get(right) - latest.get(left);
+    if (delta !== 0) {
+      return delta;
+    }
+    return left.localeCompare(right);
+  });
+}
+
+export function filterInboxItems(items, { kind = "all", project = "", query = "" } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const normalizedKind = String(kind || "all").toLowerCase();
+  const targetProject = String(project || "").trim();
+  const needle = String(query || "").trim().toLowerCase();
+  return list.filter((item) => {
+    if (!item || typeof item !== "object") {
+      return false;
+    }
+    if (normalizedKind !== "all" && String(item.kind || "").toLowerCase() !== normalizedKind) {
+      return false;
+    }
+    const workspace = shortProjectName(item.workspace || item.project || item.repoRoot || "");
+    if (targetProject && workspace !== targetProject) {
+      return false;
+    }
+    if (!needle) {
+      return true;
+    }
+    const title = String(item.title || "").toLowerCase();
+    return title.includes(needle) || workspace.toLowerCase().includes(needle);
+  });
 }
 
 export function normalizeFeatures(features) {
@@ -143,13 +258,15 @@ export function runKey(run) {
   return firstString(run.runId, run.run_id, run.key, run.id, run.runKey, run.run_key);
 }
 
-function basename(value) {
-  const normalized = String(value || "").replace(/\/+$/, "");
-  if (!normalized) {
+function worktreeName(value) {
+  const raw = String(value || "").trim();
+  if (!raw) {
     return "";
   }
-  const parts = normalized.split("/");
-  return parts[parts.length - 1] || "";
+  if (raw.startsWith("wt:")) {
+    return shortProjectName(raw.slice(3)) || raw.slice(3).trim();
+  }
+  return shortProjectName(raw);
 }
 
 export function deriveRunLocation(run) {
@@ -158,9 +275,9 @@ export function deriveRunLocation(run) {
   }
   const explicit = firstString(run.worktreeLabel, run.worktree_label, run.worktreeName, run.worktree_name);
   const rawWorktree = typeof run.worktree === "string" ? run.worktree.trim() : "";
-  let name = explicit;
+  let name = worktreeName(explicit);
   if (!name && rawWorktree && !/^(main|master|false|true|0|1)$/i.test(rawWorktree)) {
-    name = rawWorktree.startsWith("wt:") ? rawWorktree.slice(3) : basename(rawWorktree);
+    name = worktreeName(rawWorktree);
   }
   if (!name && rawWorktree.toLowerCase() === "wt") {
     name = "";
@@ -173,7 +290,7 @@ export function deriveRunLocation(run) {
     }
   }
   if (!name && run.isWorktree && root) {
-    name = basename(root);
+    name = shortProjectName(root);
   }
   if (name) {
     return { kind: "worktree", label: name.startsWith("wt:") ? name : `wt:${name}` };
@@ -194,7 +311,7 @@ function normalizeActivity(raw) {
     if (!entry || typeof entry !== "object") {
       continue;
     }
-    const text = firstString(
+    const primary = firstString(
       entry.text,
       entry.message,
       entry.summary,
@@ -202,16 +319,70 @@ function normalizeActivity(raw) {
       entry.content,
       entry.label,
       entry.title,
+      entry.name,
+      entry.step,
+      entry.stage,
+      entry.tool,
+      entry.command,
+      entry.description,
+      entry.output,
     );
+    const status = firstString(entry.status, entry.state, entry.phase);
+    let text = primary;
+    if (!text && status) {
+      text = status;
+    } else if (primary && status && !primary.toLowerCase().includes(status.toLowerCase())) {
+      text = `${primary} · ${status}`;
+    }
     if (!text) {
       continue;
     }
     result.push({
       text,
-      time: firstString(entry.time, entry.at, entry.timestamp, entry.updatedAt, entry.updated_at),
+      time: firstValue(entry.time, entry.at, entry.timestamp, entry.updatedAt, entry.updated_at, entry.startedAt, entry.createdAt),
     });
   }
   return result;
+}
+
+function normalizeCompletion(raw) {
+  if (raw === null || raw === undefined) {
+    return { title: "", summary: "" };
+  }
+  if (typeof raw === "string" || typeof raw === "number") {
+    return { title: "", summary: stringifyValue(raw) };
+  }
+  if (Array.isArray(raw)) {
+    return { title: "", summary: normalizeActivity(raw).map((item) => item.text).join("\n") };
+  }
+  if (typeof raw !== "object") {
+    return { title: "", summary: "" };
+  }
+  const title = firstString(raw.title, raw.headline, raw.name, raw.label, raw.status, raw.state);
+  const summary = firstString(
+    stringifyValue(raw.summary),
+    stringifyValue(raw.text),
+    stringifyValue(raw.message),
+    stringifyValue(raw.detail),
+    stringifyValue(raw.description),
+    stringifyValue(raw.output),
+    stringifyValue(raw.result),
+  );
+  if (!title && !summary) {
+    const fallback = stringifyValue(raw);
+    return { title: "", summary: fallback === "{}" ? "" : fallback };
+  }
+  return { title, summary };
+}
+
+function modelLabel(raw) {
+  if (typeof raw === "string") {
+    return raw.trim();
+  }
+  if (raw && typeof raw === "object") {
+    return firstString(raw.name, raw.id, raw.model, raw.label);
+  }
+  return "";
 }
 
 function normalizeRun(raw, fallbackKey = "") {
@@ -225,25 +396,53 @@ function normalizeRun(raw, fallbackKey = "") {
   }
   const statusRaw = firstString(run.status, run.state, run.runState, run.run_state, run.phase);
   const running = Boolean(run.active || run.running) || isRunningStatus(statusRaw);
-  const project = firstString(
-    run.projectName,
-    run.project_name,
-    run.project,
-    run.workspaceName,
-    run.workspace_name,
-    run.workspace,
-    run.repo,
-    run.repository,
-    run.repoName,
+  const project = shortProjectName(
+    firstString(
+      run.projectName,
+      run.project_name,
+      run.project,
+      run.workspaceName,
+      run.workspace_name,
+      run.workspace,
+      run.projectPath,
+      run.project_path,
+      run.repo,
+      run.repository,
+      run.repoName,
+      run.repo_name,
+    ),
   );
-  const title = firstString(run.title, run.name, run.task, run.label, run.prompt, run.goal, key);
+  const repo = shortProjectName(firstString(run.repo, run.repository, run.repoName, run.repo_name));
+  const title = firstString(
+    run.summaryTitle,
+    run.summary_title,
+    run.humanTitle,
+    run.human_title,
+    run.humanReadableTitle,
+    run.human_readable_title,
+    run.displayTitle,
+    run.display_title,
+    run.headline,
+    run.title,
+    run.name,
+    run.task,
+    run.label,
+    run.prompt,
+    run.goal,
+    key,
+  );
   const briefing = firstString(
+    stringifyValue(run.briefText),
+    stringifyValue(run.brief_text),
     stringifyValue(run.briefing),
     stringifyValue(run.brief),
     stringifyValue(run.summary),
     stringifyValue(run.description),
   );
+  const completion = normalizeCompletion(run.completion || run.completionInfo || run.completion_info);
   const conclusion = firstString(
+    stringifyValue(run.outputText),
+    stringifyValue(run.output_text),
     stringifyValue(run.conclusion),
     stringifyValue(run.result),
     stringifyValue(run.outcome),
@@ -254,21 +453,82 @@ function normalizeRun(raw, fallbackKey = "") {
     stringifyValue(run.answer),
   );
   const activityRaw = run.activity || run.events || run.timeline || run.logs || run.progress || [];
+  const stagesRaw = run.stages || run.steps || run.stageList || run.stage_list || [];
+  const activity = normalizeActivity(activityRaw);
+  const stages = normalizeActivity(stagesRaw);
   return {
     key,
     title,
     status: statusRaw || (running ? "running" : "idle"),
     running,
     project,
-    repo: firstString(run.repo, run.repository, run.repoName, run.repo_name),
+    repo,
     repoRoot: firstString(run.repoRoot, run.repo_root, run.root, run.worktreePath, run.worktree_path),
     location: deriveRunLocation(run),
-    updatedAt: firstString(run.updatedAt, run.updated_at, run.createdAt, run.created_at, run.startedAt, run.finishedAt),
-    activity: normalizeActivity(activityRaw),
+    updatedAt: firstValue(
+      run.updatedAt,
+      run.updated_at,
+      run.completedAt,
+      run.completed_at,
+      run.finishedAt,
+      run.finished_at,
+      run.createdAt,
+      run.created_at,
+      run.startedAt,
+      run.started_at,
+      run.time,
+      run.at,
+    ),
+    activity,
+    stages,
     briefing,
+    completion,
     conclusion,
+    model: modelLabel(run.model ?? run.modelName ?? run.model_name ?? run.modelId ?? run.model_id),
+    role: firstString(run.role, run.agentRole, run.agent_role, run.actorRole, run.actor_role),
+    worker: firstString(run.worker, run.workerName, run.worker_name),
     raw,
   };
+}
+
+function collectProjects(rawProjects, runs) {
+  const names = [];
+  if (Array.isArray(rawProjects)) {
+    for (const item of rawProjects) {
+      if (typeof item === "string") {
+        names.push(shortProjectName(item));
+      } else if (item && typeof item === "object") {
+        names.push(
+          shortProjectName(
+            firstString(
+              item.name,
+              item.projectName,
+              item.project_name,
+              item.project,
+              item.workspaceName,
+              item.workspace_name,
+              item.workspace,
+              item.path,
+            ),
+          ),
+        );
+      }
+    }
+  } else if (rawProjects && typeof rawProjects === "object") {
+    for (const [key, value] of Object.entries(rawProjects)) {
+      if (value && typeof value === "object") {
+        names.push(
+          shortProjectName(firstString(value.name, value.projectName, value.project_name, value.workspace, key)),
+        );
+      } else {
+        names.push(shortProjectName(key));
+      }
+    }
+  }
+  for (const run of runs) {
+    names.push(run.project);
+  }
+  return [...new Set(names.filter(Boolean))].sort((left, right) => left.localeCompare(right));
 }
 
 export function extractRunsPayload(payload) {
@@ -288,7 +548,15 @@ export function extractRunsPayload(payload) {
   }
   if (root.selected && typeof root.selected === "object") {
     const selectedKey = runKey(root.selected);
-    if (!selectedKey || !rawRuns.some((item) => runKey(item) === selectedKey)) {
+    const selectedIndex = selectedKey
+      ? rawRuns.findIndex((item) => item && typeof item === "object" && runKey(item) === selectedKey)
+      : -1;
+    if (selectedIndex >= 0) {
+      // selected 通常带 stages/briefText/outputText 等详情；与同 key 摘要合并并优先详情。
+      rawRuns = rawRuns.map((item, index) =>
+        index === selectedIndex ? { ...item, ...root.selected } : item,
+      );
+    } else {
       rawRuns = [root.selected, ...rawRuns];
     }
   }
@@ -307,9 +575,7 @@ export function extractRunsPayload(payload) {
   );
   const activeFromRuns = runs.filter((run) => run.running).length;
   const activeCount = Number.isFinite(reportedActive) && reportedActive >= 0 ? reportedActive : activeFromRuns;
-  const projects = [...new Set(runs.map((run) => run.project).filter(Boolean))].sort((left, right) =>
-    left.localeCompare(right),
-  );
+  const projects = collectProjects(root.projects, runs);
   return { runs, activeCount, projects };
 }
 
@@ -338,8 +604,8 @@ export function formatUpdatedAt(value) {
   if (!value) {
     return "";
   }
-  const parsed = Date.parse(value);
-  if (!Number.isFinite(parsed)) {
+  const parsed = timestampValue(value);
+  if (!parsed) {
     return String(value);
   }
   const date = new Date(parsed);
