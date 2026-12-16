@@ -19,7 +19,21 @@ func (a *ACPAgent) handleCodexApprovalEvent(ctx context.Context, evt *codexTurnE
 	if evt.Approval.Respond == nil {
 		return errCodexApprovalResponderMissing
 	}
-	optionID, resolveErr := a.resolvePermissionOptionWithError(ctx, evt.Approval.Request)
+	req := evt.Approval.Request
+	submitted := false
+	req.Submit = func(submitCtx context.Context, optionID string) error {
+		if !isApprovalOption(req.Options, optionID) {
+			return fmt.Errorf("approval handler returned unknown option %q", optionID)
+		}
+		err := a.submitCodexInteraction(submitCtx, evt, func() error {
+			return evt.Approval.Respond(submitCtx, optionID)
+		})
+		if err == nil {
+			submitted = true
+		}
+		return err
+	}
+	optionID, resolveErr := a.resolvePermissionOptionWithError(ctx, req)
 	if resolveErr != nil {
 		if errors.Is(resolveErr, ErrApprovalResolvedExternally) || errors.Is(resolveErr, ErrApprovalTurnTerminal) ||
 			errors.Is(resolveErr, ErrCodexInteractionResolvedExternally) || errors.Is(resolveErr, ErrCodexTurnTerminal) {
@@ -27,6 +41,9 @@ func (a *ACPAgent) handleCodexApprovalEvent(ctx context.Context, evt *codexTurnE
 			return nil
 		}
 		return resolveErr
+	}
+	if submitted {
+		return nil
 	}
 	if err := a.submitCodexInteraction(ctx, evt, func() error {
 		return evt.Approval.Respond(ctx, optionID)

@@ -1,0 +1,206 @@
+package mobile
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/TingRuDeng/weclaw/config"
+)
+
+func mobileTestConfig(origin string) config.MobileConfig {
+	return config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:18012", PublicOrigin: origin,
+		AllowInsecureHTTP: strings.HasPrefix(origin, "http://"),
+	}
+}
+
+func TestDeviceStorePersistsOnlyHashWithPrivatePermissions(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "mobile", "devices.json")
+	manager, err := NewDeviceManager(mobileTestConfig("https://mobile.example.com"), WithDeviceStorePath(storePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer, err := manager.CreatePair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := manager.ConsumePair(PairCredentials{Secret: offer.Secret}, "native", "harmony", "Mate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileInfo, err := os.Stat(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fileInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("store mode = %o, want 600", fileInfo.Mode().Perm())
+	}
+	dirInfo, err := os.Stat(filepath.Dir(storePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("store dir mode = %o, want 700", dirInfo.Mode().Perm())
+	}
+	raw, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), session.DeviceToken) {
+		t.Fatal("raw device token must not be persisted")
+	}
+	var stored struct {
+		Devices []struct {
+			ID        string `json:"id"`
+			TokenHash string `json:"token_hash"`
+		} `json:"devices"`
+	}
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if len(stored.Devices) != 1 || stored.Devices[0].TokenHash == "" ||
+		len(stored.Devices[0].TokenHash) != 64 {
+		t.Fatalf("stored devices = %#v", stored)
+	}
+
+	reloaded, err := NewDeviceManager(mobileTestConfig("https://mobile.example.com"), WithDeviceStorePath(storePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reloaded.Authenticate(session.DeviceToken); err != nil {
+		t.Fatalf("reloaded Authenticate err = %v", err)
+	}
+	if _, err := reloaded.Revoke(session.Device.ID); err != nil {
+		t.Fatal(err)
+	}
+	afterRevoke, err := NewDeviceManager(mobileTestConfig("https://mobile.example.com"), WithDeviceStorePath(storePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := afterRevoke.Authenticate(session.DeviceToken); !errors.Is(err, ErrDeviceRevoked) {
+		t.Fatalf("reloaded revoked token err = %v, want ErrDeviceRevoked", err)
+	}
+}
+
+func TestDeviceStoreRejectsSymlinkAndLoosePermissions(t *testing.T) {
+	t.Run("symlink file", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "mobile")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(dir, "target.json")
+		if err := os.WriteFile(target, []byte(`{"version":1,"devices":[]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "devices.json")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewDeviceManager(mobileTestConfig("https://mobile.example.com"), WithDeviceStorePath(link)); err == nil {
+			t.Fatal("NewDeviceManager() error=nil, want symlink rejection")
+		}
+	})
+	t.Run("loose file permissions", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "mobile", "devices.json")
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(`{"version":1,"devices":[]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewDeviceManager(mobileTestConfig("https://mobile.example.com"), WithDeviceStorePath(path)); err == nil {
+			t.Fatal("NewDeviceManager() error=nil, want 0644 rejection")
+		}
+	})
+	t.Run("symlink directory", func(t *testing.T) {
+		realDir := filepath.Join(t.TempDir(), "real")
+		if err := os.MkdirAll(realDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(t.TempDir(), "mobile")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(linkDir, "devices.json")
+		if _, err := NewDeviceManager(mobileTestConfig("https://mobile.example.com"), WithDeviceStorePath(path)); err == nil {
+			t.Fatal("NewDeviceManager() error=nil, want directory symlink rejection")
+		}
+	})
+}
+
+func TestDeviceAuthenticationExpiry(t *testing.T) {
+	now := time.Now()
+	manager, err := NewDeviceManager(mobileTestConfig("http://mobile.example.com"),
+		WithDeviceStorePath(filepath.Join(t.TempDir(), "devices.json")),
+		WithDeviceClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer, err := manager.CreatePair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := manager.ConsumePair(PairCredentials{Code: offer.Code}, "web", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.Device.ExpiresAt != now.Add(webHTTPDeviceTTL).UTC().Format(time.RFC3339) {
+		t.Fatalf("http web device expiry = %q", session.Device.ExpiresAt)
+	}
+	now = now.Add(webHTTPDeviceTTL + time.Second)
+	if _, err := manager.Authenticate(session.DeviceToken); !errors.Is(err, ErrDeviceExpired) {
+		t.Fatalf("expired Authenticate err = %v, want ErrDeviceExpired", err)
+	}
+}
+
+func TestCreatePairKeepsOnlyOneActiveRecord(t *testing.T) {
+	manager, err := NewDeviceManager(mobileTestConfig("https://mobile.example.com"),
+		WithDeviceStorePath(filepath.Join(t.TempDir(), "devices.json")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := manager.CreatePair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := manager.CreatePair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.ConsumePair(PairCredentials{Code: first.Code}, "web", "", ""); !errors.Is(err, ErrPairInvalid) {
+		t.Fatalf("old pair code err=%v, want invalid", err)
+	}
+	if _, err := manager.ConsumePair(PairCredentials{Secret: first.Secret}, "web", "", ""); !errors.Is(err, ErrPairInvalid) {
+		t.Fatalf("old pair secret err=%v, want invalid", err)
+	}
+	if _, err := manager.ConsumePair(PairCredentials{Code: second.Code}, "web", "", ""); err != nil {
+		t.Fatalf("current pair code err=%v", err)
+	}
+	third, err := manager.CreatePair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		if _, err := manager.ConsumePair(PairCredentials{Secret: "wrong"}, "web", "", ""); !errors.Is(err, ErrPairInvalid) {
+			t.Fatalf("wrong attempt %d err=%v", i, err)
+		}
+	}
+	if _, err := manager.ConsumePair(PairCredentials{Secret: third.Secret}, "web", "", ""); err != nil {
+		t.Fatalf("current pair secret err=%v", err)
+	}
+	fourth, err := manager.CreatePair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		_, _ = manager.ConsumePair(PairCredentials{Secret: "wrong"}, "web", "", "")
+	}
+	if _, err := manager.ConsumePair(PairCredentials{Code: fourth.Code}, "web", "", ""); !errors.Is(err, ErrPairInvalid) {
+		t.Fatalf("fifth wrong attempt must invalidate current pair: %v", err)
+	}
+}

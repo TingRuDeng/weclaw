@@ -15,6 +15,7 @@ import (
 	"github.com/TingRuDeng/weclaw/codexauth"
 	"github.com/TingRuDeng/weclaw/internal/auththrottle"
 	"github.com/TingRuDeng/weclaw/messaging"
+	"github.com/TingRuDeng/weclaw/mobile"
 	"github.com/TingRuDeng/weclaw/observability"
 	"github.com/TingRuDeng/weclaw/platform"
 )
@@ -35,6 +36,7 @@ type Server struct {
 	codexCLI          CodexCLIHostController
 	traces            observability.QueryProvider
 	outbox            TerminalOutboxController
+	mobileDevices     MobileDeviceManager
 	addr              string
 	token             string
 	allowInsecureHTTP bool
@@ -79,6 +81,13 @@ type CodexCLIHostController interface {
 type TerminalOutboxController interface {
 	TerminalOutboxStatus(context.Context) (messaging.TerminalOutboxStatus, error)
 	RedriveTerminalOutbox(context.Context, string) (messaging.TerminalOutboxRedriveResult, error)
+}
+
+// MobileDeviceManager 仅暴露手机配对与设备吊销元数据，不返回 Token 摘要。
+type MobileDeviceManager interface {
+	CreatePair() (mobile.PairOffer, error)
+	ListDevices() []mobile.Device
+	Revoke(id string) (mobile.Device, error)
 }
 
 // Option 调整 API 服务运行参数，避免构造函数继续膨胀。
@@ -148,6 +157,13 @@ func WithTerminalOutboxController(controller TerminalOutboxController) Option {
 	}
 }
 
+// WithMobileDeviceManager 配置仅本机回环可访问的手机配对与设备管理入口。
+func WithMobileDeviceManager(manager MobileDeviceManager) Option {
+	return func(s *Server) {
+		s.mobileDevices = manager
+	}
+}
+
 // NewServer creates an API server.
 func NewServer(addr string, options ...Option) *Server {
 	if addr == "" {
@@ -175,6 +191,9 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/codex/accounts/remove", s.handleCodexAccountRemove)
 	mux.HandleFunc("/api/codex/accounts/doctor", s.handleCodexAccountDoctor)
 	mux.HandleFunc("/api/codex/cli/prepare", s.handleCodexCLIPrepare)
+	mux.HandleFunc("/api/mobile/pair", s.handleMobilePair)
+	mux.HandleFunc("/api/mobile/devices", s.handleMobileDevices)
+	mux.HandleFunc("/api/mobile/devices/", s.handleMobileDevicePath)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprintln(w, "ok")

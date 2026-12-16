@@ -347,6 +347,10 @@ func (h *Handler) unsubscribePreviousCodexThread(
 		result.handoffReleaseRetainedByTask = true
 		return result
 	}
+	if h.hasMobileCodexThreadReference(previousThreadID) {
+		result.handoffReleaseRetained = true
+		return result
+	}
 	subscriptionAgent, ok := req.agent.(agent.CodexThreadSubscriptionAgent)
 	if !ok {
 		return result

@@ -49,6 +49,8 @@ type ApprovalRequest struct {
 	Options    []ApprovalOption
 	StateProbe ApprovalRequestStateProbe
 	Resolution CodexInteractionResolution
+	// Submit 允许内嵌处理器直接通过共享 broker 提交审批并取得真实结果。
+	Submit func(context.Context, string) error
 }
 
 // ApprovalHandler 由消息层实现，用于把 Codex 审批请求转成平台交互。

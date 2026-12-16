@@ -3,6 +3,10 @@ package config
 import (
 	"fmt"
 	"log"
+	"net"
+	"net/netip"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -15,6 +19,7 @@ type Config struct {
 	APIAddr              string                    `json:"api_addr,omitempty"`
 	APIToken             string                    `json:"api_token,omitempty"`
 	APIAllowInsecureHTTP bool                      `json:"api_allow_insecure_http,omitempty"`
+	Mobile               MobileConfig              `json:"mobile,omitempty"`
 	UpdateSource         string                    `json:"update_source,omitempty"`
 	SaveDir              string                    `json:"save_dir,omitempty"`
 	LegacyAdminUsers     []string                  `json:"admin_users,omitempty"`           // 仅兼容保留旧配置；运行时忽略且不会自动迁移
@@ -24,6 +29,21 @@ type Config struct {
 	Progress             ProgressConfig            `json:"progress,omitempty"`
 	Agents               map[string]AgentConfig    `json:"agents"`
 	Platforms            map[string]PlatformConfig `json:"platforms,omitempty"`
+}
+
+// MobileConfig 保存手机控制面的独立监听、公网来源与 AI Runs 桥接配置。
+type MobileConfig struct {
+	Enabled           bool               `json:"enabled,omitempty"`
+	Addr              string             `json:"addr,omitempty"`
+	PublicOrigin      string             `json:"public_origin,omitempty"`
+	AllowInsecureHTTP bool               `json:"allow_insecure_http,omitempty"`
+	AIRuns            MobileAIRunsConfig `json:"ai_runs,omitempty"`
+}
+
+// MobileAIRunsConfig 控制只读 AI Runs 监控台桥接是否启用及是否允许按需拉起。
+type MobileAIRunsConfig struct {
+	Enabled   bool `json:"enabled,omitempty"`
+	AutoStart bool `json:"auto_start,omitempty"`
 }
 
 // PlatformConfig 保存单个平台的启用状态、访问控制和展示覆盖配置。
@@ -423,7 +443,85 @@ func (c *Config) Validate() error {
 	if err := validateFeishuPlatformConfig(c.Platforms["feishu"]); err != nil {
 		return err
 	}
+	if c.Mobile.Enabled {
+		normalized, _, err := c.Mobile.normalize()
+		if err != nil {
+			return err
+		}
+		c.Mobile = normalized
+		if c.Mobile.AIRuns.AutoStart && !c.Mobile.AIRuns.Enabled {
+			return fmt.Errorf("mobile.ai_runs.auto_start requires mobile.ai_runs.enabled=true")
+		}
+	}
 	return nil
+}
+
+// normalize 返回传入规范化后的移动端配置副本。
+func (m MobileConfig) normalize() (MobileConfig, *url.URL, error) {
+	m.Addr = strings.TrimSpace(m.Addr)
+	if m.Addr == "" {
+		m.Addr = "127.0.0.1:18012"
+	}
+	host, port, err := net.SplitHostPort(m.Addr)
+	if err != nil || strings.TrimSpace(port) == "" {
+		return MobileConfig{}, nil, fmt.Errorf("mobile.addr must be host:port; got %q", m.Addr)
+	}
+	portNumber, portErr := strconv.Atoi(port)
+	if portErr != nil || portNumber < 0 || portNumber > 65535 {
+		return MobileConfig{}, nil, fmt.Errorf("mobile.addr has an invalid port")
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return MobileConfig{}, nil, fmt.Errorf("mobile.addr must not use a wildcard host")
+	}
+	if ip, parseErr := netip.ParseAddr(strings.Trim(host, "[]")); parseErr == nil {
+		if ip.IsUnspecified() {
+			return MobileConfig{}, nil, fmt.Errorf("mobile.addr must not use a wildcard host")
+		}
+		host = ip.String()
+	}
+	if !isMobileLoopbackHost(host) && !m.AllowInsecureHTTP {
+		return MobileConfig{}, nil, fmt.Errorf("mobile non-loopback addr requires allow_insecure_http=true")
+	}
+	m.PublicOrigin = strings.TrimRight(strings.TrimSpace(m.PublicOrigin), "/")
+	if m.PublicOrigin == "" {
+		return MobileConfig{}, nil, fmt.Errorf("mobile.public_origin is required when mobile is enabled")
+	}
+	origin, err := url.Parse(m.PublicOrigin)
+	if err != nil || origin.Opaque != "" || origin.User != nil || origin.Host == "" ||
+		origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" ||
+		(origin.Scheme != "http" && origin.Scheme != "https") {
+		return MobileConfig{}, nil, fmt.Errorf("mobile.public_origin must be an http(s) origin without path, query, fragment, or userinfo")
+	}
+	if strings.Contains(m.PublicOrigin, "?") || strings.Contains(m.PublicOrigin, "#") {
+		return MobileConfig{}, nil, fmt.Errorf("mobile.public_origin must not contain query or fragment")
+	}
+	if origin.Scheme == "http" && !m.AllowInsecureHTTP {
+		return MobileConfig{}, nil, fmt.Errorf("mobile http public_origin requires allow_insecure_http=true")
+	}
+	return m, origin, nil
+}
+
+// Normalize 返回补全默认监听地址并规范化 Origin 的移动端配置。
+func (m MobileConfig) Normalize() (MobileConfig, *url.URL, error) {
+	return m.normalize()
+}
+
+// EffectiveMobileAddr 返回移动端服务实际监听地址，未配置时使用回环默认端口。
+func (c Config) EffectiveMobileAddr() string {
+	addr := strings.TrimSpace(c.Mobile.Addr)
+	if addr == "" {
+		return "127.0.0.1:18012"
+	}
+	return addr
+}
+
+func isMobileLoopbackHost(host string) bool {
+	if strings.EqualFold(strings.Trim(host, "[]"), "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	return err == nil && ip.IsLoopback()
 }
 
 func validateProgressConfig(scope string, cfg *ProgressConfig) error {

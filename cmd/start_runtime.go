@@ -16,8 +16,10 @@ import (
 	"github.com/TingRuDeng/weclaw/api"
 	"github.com/TingRuDeng/weclaw/config"
 	"github.com/TingRuDeng/weclaw/ilink"
+	"github.com/TingRuDeng/weclaw/internal/airuns"
 	"github.com/TingRuDeng/weclaw/internal/antigravity"
 	"github.com/TingRuDeng/weclaw/messaging"
+	"github.com/TingRuDeng/weclaw/mobile"
 	"github.com/TingRuDeng/weclaw/observability"
 	"github.com/TingRuDeng/weclaw/platform"
 )
@@ -34,6 +36,7 @@ type startRuntime struct {
 	configModTime   time.Time
 	runBridgeFn     func() error
 	shutdown        *runtimeShutdownDecision
+	mobileServer    *mobile.Server
 }
 
 // runtimeShutdownDecision records the coordinated Host policy once and applies
@@ -482,7 +485,7 @@ func newStartRegistry(accounts []*ilink.Credentials, cfg *config.Config, handler
 }
 
 // startServices 启动热加载、HTTP API 与重启完成通知。
-func (runtime startRuntime) startServices() error {
+func (runtime *startRuntime) startServices() error {
 	if err := runtime.handler.StartTerminalOutbox(runtime.ctx, runtime.registry, messaging.DefaultTerminalOutboxFile()); err != nil {
 		return fmt.Errorf("start terminal outbox: %w", err)
 	}
@@ -490,7 +493,48 @@ func (runtime startRuntime) startServices() error {
 		return fmt.Errorf("start Codex follower reconciler: %w", err)
 	}
 	go runSoftConfigReloader(runtime.ctx, runtime.handler, runtime.registry, runtime.configModTime)
-	apiServer := api.NewServer(runtime.apiAddress(),
+	var mobileManager *mobile.DeviceManager
+	var mobileServer *mobile.Server
+	if runtime.cfg.Mobile.Enabled {
+		manager, err := mobile.NewDeviceManager(runtime.cfg.Mobile)
+		if err != nil {
+			return fmt.Errorf("prepare mobile device manager: %w", err)
+		}
+		mobileManager = manager
+		var runsClient mobile.RunsClient
+		if runtime.cfg.Mobile.AIRuns.Enabled {
+			allowed := make([]string, 0, len(runtime.cfg.Agents))
+			for _, agentCfg := range runtime.cfg.Agents {
+				if cwd := strings.TrimSpace(agentCfg.Cwd); cwd != "" {
+					allowed = append(allowed, cwd)
+				}
+			}
+			client, err := airuns.NewClient(airuns.Options{
+				Enabled: true, AutoStart: runtime.cfg.Mobile.AIRuns.AutoStart,
+				AllowedWorkspaces: allowed,
+			})
+			if err != nil {
+				return fmt.Errorf("prepare ai runs client: %w", err)
+			}
+			runsClient = client
+		}
+		server, err := mobile.NewServer(runtime.cfg.Mobile, runtime.handler.ControlFacade(),
+			mobile.WithDeviceManager(manager), mobile.WithRunsClient(runsClient))
+		if err != nil {
+			return fmt.Errorf("prepare mobile server: %w", err)
+		}
+		ln, err := server.Listen()
+		if err != nil {
+			return fmt.Errorf("listen mobile server: %w", err)
+		}
+		mobileServer = server
+		go func() {
+			if err := server.Serve(runtime.ctx, ln); err != nil {
+				log.Printf("Mobile server error: %v", err)
+			}
+		}()
+	}
+	apiOptions := []api.Option{
 		api.WithToken(runtime.cfg.APIToken),
 		api.WithAllowInsecureHTTP(runtime.cfg.APIAllowInsecureHTTP),
 		api.WithRegistry(runtime.registry),
@@ -500,7 +544,11 @@ func (runtime startRuntime) startServices() error {
 		api.WithCodexCLIHostController(runtime.handler),
 		api.WithTraceQueryProvider(runtime.trace),
 		api.WithTerminalOutboxController(runtime.handler),
-	)
+	}
+	if mobileManager != nil {
+		apiOptions = append(apiOptions, api.WithMobileDeviceManager(mobileManager))
+	}
+	apiServer := api.NewServer(runtime.apiAddress(), apiOptions...)
 	ln, err := apiServer.Listen()
 	if err != nil {
 		return err
@@ -511,6 +559,7 @@ func (runtime startRuntime) startServices() error {
 		}
 	}()
 	go runtime.handler.DeliverPendingRestartNotifications(runtime.ctx, runtime.registry, Version)
+	runtime.mobileServer = mobileServer
 	return nil
 }
 
@@ -585,7 +634,13 @@ func (runtime startRuntime) runUntilShutdown(signals <-chan os.Signal) error {
 	if runtime.cancel != nil {
 		runtime.cancel()
 	}
+	if runtime.mobileServer != nil {
+		_ = runtime.mobileServer.Close()
+	}
 	if runtime.handler != nil {
+		if facade := runtime.handler.ControlFacade(); facade != nil {
+			facade.Close()
+		}
 		runtime.handler.StopAntigravityObservers()
 	}
 	if bridgeFinished {

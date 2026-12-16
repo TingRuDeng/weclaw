@@ -24,7 +24,8 @@ func (h *Handler) unsubscribeCodexThreadIfUnusedLocked(
 		return false, nil
 	}
 	if h.ensureCodexSessions().activeFrontendUsesThreadExcept(threadID, excludeBindingKey) ||
-		h.hasNonterminalCodexTaskForThread(threadID) {
+		h.hasNonterminalCodexTaskForThread(threadID) ||
+		h.hasMobileCodexThreadReference(threadID) {
 		return false, nil
 	}
 	if versioned, ok := subscriptionAgent.(agent.CodexThreadVersionedSubscriptionAgent); ok {

@@ -121,12 +121,17 @@ type Handler struct {
 	lastAuditErrorAt        time.Time
 	// antigravityMu 保护 /ag 内存绑定、单调 generation 与待提交正文缓存。
 	// 锁顺序固定为 antigravityMu -> h.mu，持有 antigravityMu 时不调用观察器。
-	antigravityMu       sync.Mutex
-	antigravityClient   AntigravityClient
-	antigravityBindings map[string]*antigravityBinding
-	antigravityNextGen  uint64
-	antigravityPending  map[string]antigravityPendingNew
-	antigravityNav      map[string]antigravityNavigationView
+	antigravityMu        sync.Mutex
+	antigravityClient    AntigravityClient
+	antigravityBindings  map[string]*antigravityBinding
+	antigravityNextGen   uint64
+	antigravityPending   map[string]antigravityPendingNew
+	antigravityNav       map[string]antigravityNavigationView
+	controlOnce          sync.Once
+	controlFacade        *ControlFacade
+	mobileCodexRefsMu    sync.Mutex
+	mobileCodexRefs      map[string]int
+	mobileCodexRefAgents map[string]string
 }
 
 // SetPlatformRegistry 绑定运行中的账号级访问控制注册表，供远程授权变更立即生效。

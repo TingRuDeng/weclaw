@@ -25,6 +25,8 @@ type UserInputRequest struct {
 	RequestID  string
 	Questions  []UserInputQuestion
 	Resolution CodexInteractionResolution
+	// Submit 允许内嵌处理器直接通过共享 broker 提交回答并取得真实结果。
+	Submit func(context.Context, UserInputAnswers) error
 }
 
 type UserInputAnswers map[string][]string
@@ -87,7 +89,23 @@ func (a *ACPAgent) handleCodexUserInputEvent(ctx context.Context, evt *codexTurn
 	if handler == nil {
 		return retryCodexUserInputEvent(evt, fmt.Errorf("Codex 结构化问答缺少消息处理器"))
 	}
-	answers, err := handler(ctx, evt.UserInput.Request)
+	request := evt.UserInput.Request
+	submitted := false
+	if evt.UserInput.Respond != nil {
+		request.Submit = func(submitCtx context.Context, answers UserInputAnswers) error {
+			if err := validateUserInputAnswers(request, answers); err != nil {
+				return err
+			}
+			err := a.submitCodexInteraction(submitCtx, evt, func() error {
+				return evt.UserInput.Respond(submitCtx, answers)
+			})
+			if err == nil {
+				submitted = true
+			}
+			return err
+		}
+	}
+	answers, err := handler(ctx, request)
 	if err != nil {
 		if errors.Is(err, ErrCodexInteractionResolvedExternally) || errors.Is(err, ErrCodexTurnTerminal) {
 			a.resolveCodexInteraction(evt, err)
@@ -97,6 +115,9 @@ func (a *ACPAgent) handleCodexUserInputEvent(ctx context.Context, evt *codexTurn
 	}
 	if err := validateUserInputAnswers(evt.UserInput.Request, answers); err != nil {
 		return retryCodexUserInputEvent(evt, err)
+	}
+	if submitted {
+		return nil
 	}
 	if evt.UserInput.Respond == nil {
 		return retryCodexUserInputEvent(evt, fmt.Errorf("Codex 结构化问答缺少 provider responder"))

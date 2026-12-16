@@ -48,6 +48,8 @@ type Server struct {
 
 	transcriptMu     sync.Mutex
 	transcriptStates map[string]*transcriptTaskState
+	summaryMu        sync.Mutex
+	summaryCache     map[string]*transcriptSummary
 }
 
 // maxTranscriptStateCacheEntries bounds the per-conversation task cache.
@@ -419,11 +421,39 @@ func (s *Server) conversationView(upstream UpstreamConversation) Conversation {
 	if runState == "" {
 		runState = "RUN_STATE_IDLE"
 	}
-	return Conversation{
+	conversation := Conversation{
 		ID: upstream.ID, Title: upstream.Title, ProjectID: upstream.ProjectID,
 		ProjectName:          ProjectName(LoadProjects(s.projectsDir), upstream.ProjectID),
 		ParentConversationID: upstream.ParentConversationID, Archived: upstream.Archived, RunState: runState,
 	}
+	if path, err := TranscriptPath(s.appDataDir, upstream.ID); err == nil {
+		summary, summaryErr := s.cachedTranscriptSummary(upstream.ID, path)
+		if summaryErr == nil {
+			conversation.UpdatedAt = summary.updatedAt
+			conversation.AwaitDesktop = summary.awaitDesktop
+		}
+	}
+	return conversation
+}
+
+func (s *Server) cachedTranscriptSummary(conversationID string, path string) (transcriptSummary, error) {
+	s.summaryMu.Lock()
+	cached := s.summaryCache[conversationID]
+	s.summaryMu.Unlock()
+	summary, err := readTranscriptSummary(path, cached)
+	if err != nil {
+		return transcriptSummary{}, err
+	}
+	if summary.size > 0 || summary.updatedAt != "" {
+		s.summaryMu.Lock()
+		if s.summaryCache == nil || len(s.summaryCache) >= maxTranscriptStateCacheEntries {
+			s.summaryCache = make(map[string]*transcriptSummary)
+		}
+		copy := summary
+		s.summaryCache[conversationID] = &copy
+		s.summaryMu.Unlock()
+	}
+	return summary, nil
 }
 
 func (s *Server) baselineFor(conversationID string) (Baseline, error) {

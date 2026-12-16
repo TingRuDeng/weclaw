@@ -608,31 +608,34 @@ func (h *Handler) handleAntigravityMessage(runtime platformMessageRuntime) {
 		runtime.sendText("Antigravity Sidecar 未连接，消息未发送。")
 		return
 	}
-	conversation, baseline, err := client.GetConversation(runtime.ctx, binding.conversationID)
-	if err != nil {
-		runtime.sendText("Antigravity 会话不可用，消息未发送：" + err.Error())
-		return
-	}
-	switch strings.TrimSpace(conversation.RunState) {
-	case "RUN_STATE_RUNNING":
+	unlock, lockErr := h.lockAntigravityConversation(runtime.ctx, binding.conversationID)
+	if lockErr != nil {
 		runtime.sendText("Antigravity 桌面端正在运行，请等本轮结束后重新发送。")
 		return
-	case "RUN_STATE_CANCELLING":
-		runtime.sendText("Antigravity 桌面端正在取消本轮，请稍后重新发送。")
-		return
 	}
-	if !baseline.HasHistory {
-		runtime.sendText("Antigravity 会话还没有历史轮次，请先在桌面端发送首句，或使用 /ag new。")
-		return
-	}
-	current, ok := h.antigravityBindingSnapshot(runtime.msg.AccountID, runtime.routeUserID)
-	if !ok || current.generation != binding.generation {
-		runtime.sendText("Antigravity 窗口绑定已变化，消息未发送。")
-		return
-	}
-	if err := client.SendMessage(runtime.ctx, binding.conversationID, antigravityFeishuPrefix+runtime.text); err != nil {
-		runtime.sendText("提交结果待核对：消息可能未送达 Antigravity。请先在桌面端确认本轮是否收到消息，WeClaw 不会自动重发。")
-		return
-	}
-	runtime.sendText("已提交到 Antigravity，正在同步本轮进展。")
+	reply := func() string {
+		defer unlock()
+		conversation, baseline, err := client.GetConversation(runtime.ctx, binding.conversationID)
+		if err != nil {
+			return "Antigravity 会话不可用，消息未发送：" + err.Error()
+		}
+		switch strings.TrimSpace(conversation.RunState) {
+		case "RUN_STATE_RUNNING":
+			return "Antigravity 桌面端正在运行，请等本轮结束后重新发送。"
+		case "RUN_STATE_CANCELLING":
+			return "Antigravity 桌面端正在取消本轮，请稍后重新发送。"
+		}
+		if !baseline.HasHistory {
+			return "Antigravity 会话还没有历史轮次，请先在桌面端发送首句，或使用 /ag new。"
+		}
+		current, ok := h.antigravityBindingSnapshot(runtime.msg.AccountID, runtime.routeUserID)
+		if !ok || current.generation != binding.generation {
+			return "Antigravity 窗口绑定已变化，消息未发送。"
+		}
+		if err := client.SendMessage(runtime.ctx, binding.conversationID, antigravityFeishuPrefix+runtime.text); err != nil {
+			return "提交结果待核对：消息可能未送达 Antigravity。请先在桌面端确认本轮是否收到消息，WeClaw 不会自动重发。"
+		}
+		return "已提交到 Antigravity，正在同步本轮进展。"
+	}()
+	runtime.sendText(reply)
 }

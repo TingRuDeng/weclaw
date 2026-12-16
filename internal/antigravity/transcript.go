@@ -340,6 +340,83 @@ type transcriptTaskState struct {
 	lastPlannerCalls []transcriptCall
 }
 
+const maxTranscriptSummaryTailBytes = 256 << 10
+
+// transcriptSummary 仅读取 transcript 尾部窗口并缓存结果，避免列表请求全量重扫历史会话。
+type transcriptSummary struct {
+	size         int64
+	modTime      time.Time
+	updatedAt    string
+	awaitDesktop bool
+}
+
+// readTranscriptSummary 从 transcript 文件修改时间与尾部未解决 ask_question 证据计算轻量摘要。
+func readTranscriptSummary(path string, cached *transcriptSummary) (transcriptSummary, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return transcriptSummary{}, nil
+		}
+		return transcriptSummary{}, fmt.Errorf("open antigravity transcript: %w", err)
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil {
+		return transcriptSummary{}, fmt.Errorf("stat antigravity transcript: %w", err)
+	}
+	if cached != nil && cached.size == info.Size() && cached.modTime.Equal(info.ModTime()) {
+		return *cached, nil
+	}
+	summary := transcriptSummary{
+		size: info.Size(), modTime: info.ModTime(),
+		updatedAt: info.ModTime().UTC().Format(time.RFC3339),
+	}
+	if info.Size() <= 0 {
+		return summary, nil
+	}
+	start := info.Size() - maxTranscriptSummaryTailBytes
+	if start < 0 {
+		start = 0
+	}
+	buf := make([]byte, info.Size()-start)
+	n, readErr := file.ReadAt(buf, start)
+	if readErr != nil && readErr != io.EOF {
+		return transcriptSummary{}, fmt.Errorf("read antigravity transcript: %w", readErr)
+	}
+	data := buf[:n]
+	if start > 0 {
+		newline := bytes.IndexByte(data, '\n')
+		if newline < 0 {
+			return summary, nil
+		}
+		start += int64(newline) + 1
+		data = data[newline+1:]
+	}
+	var state transcriptTaskState
+	offset := start
+	for len(data) > 0 {
+		lineEnd := bytes.IndexByte(data, '\n')
+		if lineEnd < 0 {
+			break
+		}
+		events, ok := stepTranscriptLine(data[:lineEnd], offset, &state)
+		offset += int64(lineEnd) + 1
+		data = data[lineEnd+1:]
+		if !ok {
+			continue
+		}
+		for _, event := range events {
+			switch event.Kind {
+			case EventTurnInput, EventReply:
+				summary.awaitDesktop = false
+			case EventAwaitDesktop:
+				summary.awaitDesktop = true
+			}
+		}
+	}
+	return summary, nil
+}
+
 func (s *transcriptTaskState) clone() *transcriptTaskState {
 	if s == nil {
 		return nil

@@ -37,6 +37,8 @@ type Conversation struct {
 	ParentConversationID string `json:"parent_conversation_id,omitempty"`
 	Archived             bool   `json:"archived,omitempty"`
 	RunState             string `json:"run_state,omitempty"`
+	UpdatedAt            string `json:"updated_at,omitempty"`
+	AwaitDesktop         bool   `json:"await_desktop,omitempty"`
 }
 
 // Background task kinds reported by the transcript parser.
