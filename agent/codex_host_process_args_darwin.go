@@ -5,15 +5,40 @@ package agent
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
+const (
+	// 对应 macOS <sys/proc.h> 的进程状态与标志位。
+	darwinProcStatZombie  = 5          // SZOMB
+	darwinProcFlagExiting = 0x00002000 // P_WEXIT
+)
+
 func readCodexHostProcessArgs(pid int) (string, []string, error) {
-	data, err := unix.SysctlRaw("kern.procargs2", pid)
+	return readDarwinCodexHostProcessArgsWith(
+		pid,
+		func(pid int) ([]byte, error) { return unix.SysctlRaw("kern.procargs2", pid) },
+		func(pid int) (*unix.KinfoProc, error) { return unix.SysctlKinfoProc("kern.proc.pid", pid) },
+		func(pid int) error { return syscall.Kill(pid, 0) },
+	)
+}
+
+func readDarwinCodexHostProcessArgsWith(pid int, readProcArgs func(int) ([]byte, error), readKinfo func(int) (*unix.KinfoProc, error), probeAlive func(int) error) (string, []string, error) {
+	data, err := readProcArgs(pid)
 	if err != nil {
+		if !errors.Is(err, unix.EINVAL) || pid <= 0 {
+			return "", nil, err
+		}
+		// macOS 对僵尸或正在退出的进程返回 EINVAL，但对跨用户/受 SIP 保护的存活进程也可能返回 EINVAL，
+		// 因此只有内核状态明确证明进程已死亡时才降级为 ESRCH，其余情况保持 fail-closed。
+		if darwinCodexHostProcessExited(pid, readKinfo, probeAlive) {
+			return "", nil, syscall.ESRCH
+		}
 		return "", nil, err
 	}
 	if len(data) > codexHostSnapshotScanLimit {
@@ -21,6 +46,17 @@ func readCodexHostProcessArgs(pid int) (string, []string, error) {
 	}
 	executable, args, _, err := parseDarwinProcessDetails(data)
 	return executable, args, err
+}
+
+func darwinCodexHostProcessExited(pid int, readKinfo func(int) (*unix.KinfoProc, error), probeAlive func(int) error) bool {
+	kinfo, kerr := readKinfo(pid)
+	if kerr == nil && kinfo != nil {
+		return kinfo.Proc.P_stat == darwinProcStatZombie || (kinfo.Proc.P_flag&darwinProcFlagExiting) != 0
+	}
+	if errors.Is(kerr, unix.ESRCH) || errors.Is(kerr, unix.ENOENT) {
+		return true
+	}
+	return errors.Is(probeAlive(pid), syscall.ESRCH)
 }
 
 func parseDarwinCodexHostArgs(data []byte) ([]string, error) {
