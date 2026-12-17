@@ -45,6 +45,7 @@ export default class EntryAbility extends UIAbility {
 
   onForeground(): void {
     this.foreground = true;
+    EntryAbilityHolder.notifyForeground();
   }
 
   onBackground(): void {
@@ -77,6 +78,7 @@ export default class EntryAbility extends UIAbility {
 
 export class EntryAbilityHolder {
   private static ability: EntryAbility | null = null;
+  private static foregroundListener: (() => void) | null = null;
 
   static set(ability: EntryAbility): void {
     EntryAbilityHolder.ability = ability;
@@ -84,6 +86,22 @@ export class EntryAbilityHolder {
 
   static get(): EntryAbility | null {
     return EntryAbilityHolder.ability;
+  }
+
+  static setForegroundListener(listener: (() => void) | null): void {
+    EntryAbilityHolder.foregroundListener = listener;
+  }
+
+  static notifyForeground(): void {
+    const listener = EntryAbilityHolder.foregroundListener;
+    if (listener === null) {
+      return;
+    }
+    try {
+      listener();
+    } catch {
+      // 页面恢复回调失败不得影响 Ability 生命周期。
+    }
   }
 
   static clear(): void {

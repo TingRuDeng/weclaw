@@ -19,7 +19,13 @@ hvigorw assembleHap --mode module -p module=entry@default -p product=default -p 
 
 `hvigorw` 默认把缓存写入用户主目录的 `.hvigor`；在受限环境中用 `HVIGOR_USER_HOME` 指定可写目录。
 
-产物路径：`entry/build/default/outputs/default/entry-default-unsigned.hap`。
+产物路径：`entry/build/default/outputs/default/entry-default-unsigned.hap`；启用自动签名后同时生成 `entry-default-signed.hap`。
+
+## 签名
+
+`products[0]`（`"name": "default"`）固定包含 `"signingConfig": "default"`。开启 DevEco Studio 自动签名后，IDE 会在被忽略的 `.sign/sign-config.json5` 中写入同名签名方案，构建产物为 `entry-default-signed.hap`，可直接安装到真机。
+
+`.sign/sign-config.json5` 未生成或 `signingConfigs` 为空时，hvigor 跳过签名并只产出 `entry-default-unsigned.hap`，退出码仍为 0；此时保留 `"signingConfig": "default"` 不会阻断构建。未签名包缺少签名文件，真机安装会报 `code:9568320 error: no signature file`。
 
 `compileSdkVersion` 固定为 `26.0.1`，与本机 DevEco Studio 内置 SDK 版本一致；`compatibleSdkVersion` 与 `targetSdkVersion` 为 `26.0.0`。编译器的版本校验要求 `compileSdkVersion` 精确匹配已安装 SDK，写成 `26.0.0` 会被拒绝。
 

@@ -14,15 +14,11 @@ export const NATIVE_SYNC_METHODS: string[] = [
   'openHostSwitcher',
   'setStatusBarStyle',
   'notifyNetworkState',
+  'scanPairQR',
 ];
 
-export const NATIVE_ASYNC_METHODS: string[] = ['scanPairQR'];
-
-export interface ScanPairResult {
-  secret: string;
-  pairId: string;
-  code: string;
-}
+// asyncMethodList 为单向派发，无法回传结果；scanPairQR 必须留在 methodList 才能把 Promise 结果交给页面。
+export const NATIVE_ASYNC_METHODS: string[] = [];
 
 export class NativeBridgeHost {
   contextProvider: () => common.UIAbilityContext | null = () => null;
@@ -139,11 +135,18 @@ export class NativeBridge {
     this.host.networkStateHandler(normalized, this.baseUrlFor(active));
   }
 
-  private sameOriginPayload(payload: PairPayload): ScanPairResult {
-    return { secret: payload.secret, pairId: payload.pairId, code: payload.code };
+  private pairPayloadText(payload: PairPayload): string {
+    if (payload.secret !== '') {
+      const pairIdPart = payload.pairId !== '' ? `&pairId=${encodeURIComponent(payload.pairId)}` : '';
+      return `#pair=${encodeURIComponent(payload.secret)}${pairIdPart}`;
+    }
+    if (payload.pairId !== '') {
+      return `#pairId=${encodeURIComponent(payload.pairId)}`;
+    }
+    return payload.code;
   }
 
-  async scanPairQR(): Promise<ScanPairResult | null> {
+  async scanPairQR(): Promise<string> {
     if (!this.originMatches()) {
       throw new Error('Origin 不匹配，拒绝扫码');
     }
@@ -178,7 +181,11 @@ export class NativeBridge {
     }
     const activeOrigin = this.host.activeOriginProvider();
     if (payload.origin === '' || activeOrigin === '' || payload.origin === activeOrigin) {
-      return this.sameOriginPayload(payload);
+      const text = this.pairPayloadText(payload);
+      if (text === '') {
+        throw new Error('二维码内容无效');
+      }
+      return text;
     }
     const confirmed = await this.host.confirmHandler(
       '切换主机？',

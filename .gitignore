@@ -42,7 +42,9 @@ clients/harmonyos/**/oh_modules/
 clients/harmonyos/build/
 clients/harmonyos/**/build/
 clients/harmonyos/.deveco/
+clients/harmonyos/.idea/
 clients/harmonyos/.tooling/
+clients/harmonyos/.sign/
 clients/harmonyos/local.properties
 clients/harmonyos/build-profile.json5
 clients/harmonyos/signing/*.p12

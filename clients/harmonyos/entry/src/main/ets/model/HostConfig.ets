@@ -102,7 +102,12 @@ function parsePairParams(raw: string): PairPayload | null {
   if (search === '') {
     return null;
   }
-  const params = new url.URLParams(search);
+  let params: url.URLParams;
+  try {
+    params = new url.URLParams(search);
+  } catch {
+    return null;
+  }
   const secret = String(params.get('pair') || '').trim();
   const pairId = String(params.get('pairId') || params.get('pair_id') || '').trim();
   if (secret === '' && pairId === '') {
@@ -126,7 +131,8 @@ export function parsePairPayload(raw: string): PairPayload | null {
   if (text === '') {
     return null;
   }
-  if (text.startsWith('http://') || text.startsWith('https://')) {
+  const lowered = text.toLowerCase();
+  if (lowered.startsWith('http://') || lowered.startsWith('https://')) {
     return parsePairParams(text);
   }
   if (/^\d{8}$/.test(text)) {

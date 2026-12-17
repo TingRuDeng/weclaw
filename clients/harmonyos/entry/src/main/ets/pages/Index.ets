@@ -2,6 +2,7 @@ import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { HostEntry, HostStore, isPlaintextHttp, normalizeCanonicalOrigin, originOfUrl, parsePairPayload } from '../model/HostConfig';
 import { TokenVault } from '../security/TokenVault';
 import {
@@ -24,6 +25,8 @@ const DARK_INK = '#F1EDE4';
 const DARK_CARD = '#232120';
 const DARK_LINE = '#3A3631';
 const BACK_TIMEOUT_MS = 250;
+const LOG_DOMAIN = 0x0A10;
+const LOG_TAG = 'WeClawShell';
 
 @Entry
 @Component
@@ -39,6 +42,7 @@ struct Index {
   @State private busy: boolean = false;
   @State private darkMode: boolean = false;
   @State private assetsReady: boolean = false;
+  @State private offlineDetail: string = '';
 
   private controller: webview.WebviewController = new webview.WebviewController();
   private hostStore: HostStore | null = null;
@@ -82,6 +86,9 @@ struct Index {
     this.darkMode = context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     this.assetsReady = true;
     this.wireBridge();
+    EntryAbilityHolder.setForegroundListener(() => {
+      this.handleForeground();
+    });
     const ability = EntryAbilityHolder.get();
     if (ability !== null) {
       ability.updateStatusBarStyle(this.darkMode ? 'dark' : 'light');
@@ -96,12 +103,16 @@ struct Index {
     }
     this.registered = false;
     this.controllerAttached = false;
+    EntryAbilityHolder.setForegroundListener(null);
   }
 
   onBackPress(): boolean {
-    if (this.panelVisible) {
+    if (this.panelVisible && this.currentOrigin !== '') {
       this.panelVisible = false;
       return true;
+    }
+    if (this.currentOrigin === '') {
+      return false;
     }
     if (this.backInFlight) {
       return true;
@@ -303,7 +314,6 @@ struct Index {
     if (this.controllerAttached) {
       try {
         this.controller.stop();
-        this.controller.loadUrl('about:blank');
         webview.WebCookieManager.clearAllCookiesSync();
       } catch {
         this.notice = '清理旧会话失败，已中止切换主机';
@@ -372,17 +382,46 @@ struct Index {
     if (!wasCurrent) {
       return;
     }
-    try {
-      this.controller.stop();
-      this.controller.loadUrl('about:blank');
-      webview.WebCookieManager.clearAllCookiesSync();
-    } catch {
-      // 控制器未绑定时无需清理页面。
+    if (this.controllerAttached) {
+      try {
+        this.controller.stop();
+        webview.WebCookieManager.clearAllCookiesSync();
+      } catch {
+        this.notice = '主机已删除，但清理旧会话失败，已中止切换主机';
+        this.offlineVisible = false;
+        this.panelVisible = true;
+        this.pendingLoadUrl = '';
+        return;
+      }
+    } else {
+      try {
+        webview.WebCookieManager.clearAllCookiesSync();
+      } catch {
+        this.notice = '主机已删除，但清理旧会话失败，已中止切换主机';
+        this.offlineVisible = false;
+        this.panelVisible = true;
+        this.pendingLoadUrl = '';
+        return;
+      }
     }
     this.offlineVisible = false;
     this.loadFailed = false;
+    this.offlineDetail = '';
     if (this.currentOrigin === '') {
+      this.pendingLoadUrl = '';
+      if (this.controllerAttached) {
+        try {
+          this.controller.loadUrl('about:blank');
+        } catch {
+          // 控制器已挂载但导航失败时保持主机面板。
+        }
+      }
       this.panelVisible = true;
+      return;
+    }
+    if (!this.controllerAttached) {
+      this.pendingLoadUrl = `${this.currentOrigin}/`;
+      this.panelVisible = false;
       return;
     }
     this.panelVisible = false;
@@ -504,7 +543,7 @@ struct Index {
 
   private interceptLoad(url: string): boolean {
     const text = String(url || '').trim();
-    if (text === 'about:blank') {
+    if (text === '' || text === 'about:blank') {
       return false;
     }
     const lowered = text.toLowerCase();
@@ -531,11 +570,47 @@ struct Index {
     }
     this.offlineVisible = false;
     this.loadFailed = false;
+    this.offlineDetail = '';
     try {
       this.controller.loadUrl(`${this.currentOrigin}/`);
     } catch {
       this.showOffline(this.currentOrigin);
     }
+  }
+
+  private handleForeground(): void {
+    if (this.currentOrigin === '' || this.panelVisible) {
+      return;
+    }
+    if (!this.offlineVisible && !this.loadFailed) {
+      return;
+    }
+    hilog.info(LOG_DOMAIN, LOG_TAG, 'foreground retry current host');
+    this.retryCurrentHost();
+  }
+
+  private isCurrentHostUrl(raw: string): boolean {
+    const text = String(raw || '').trim();
+    if (text === '' || text === 'about:blank') {
+      return false;
+    }
+    return originOfUrl(text) === this.currentOrigin;
+  }
+
+  private showHttpFailure(code: number): void {
+    this.loadFailed = true;
+    this.offlineDetail = `HTTP ${code}`;
+    hilog.error(LOG_DOMAIN, LOG_TAG, 'main frame http failure: code=%{public}d origin=%{public}s', code, this.currentOrigin);
+    this.showOffline(this.currentOrigin);
+  }
+
+  private showNetworkFailure(code: number, info: string): void {
+    this.loadFailed = true;
+    const raw = String(info || '').trim();
+    const safeInfo = /^[A-Za-z0-9_:-]{1,64}$/.test(raw) ? raw : '';
+    this.offlineDetail = safeInfo !== '' ? `${safeInfo} (${code})` : `网络错误 ${code}`;
+    hilog.error(LOG_DOMAIN, LOG_TAG, 'main frame load failure: code=%{public}d origin=%{public}s', code, this.currentOrigin);
+    this.showOffline(this.currentOrigin);
   }
 
   private hostTokenLabel(host: HostEntry): string {
@@ -750,6 +825,13 @@ struct Index {
         .fontColor(ACCENT)
         .width('100%')
         .maxLines(2)
+      if (this.offlineDetail !== '') {
+        Text(this.offlineDetail)
+          .fontSize(12)
+          .fontColor(MUTED)
+          .width('100%')
+          .maxLines(3)
+      }
       this.primaryButton('重试', () => this.retryCurrentHost())
       Button('切换主机')
         .height(42)
@@ -770,11 +852,12 @@ struct Index {
   build() {
     Stack() {
       if (this.assetsReady) {
-        Web({ src: 'about:blank', controller: this.controller })
+        Web({ src: '', controller: this.controller })
           .javaScriptAccess(true)
           .domStorageAccess(true)
           .mixedMode(MixedMode.None)
           .fileAccess(false)
+          .backgroundColor(this.palette())
           .width('100%')
           .height('100%')
           .onControllerAttached(() => {
@@ -786,19 +869,49 @@ struct Index {
           .onPermissionRequest((event: OnPermissionRequestEvent) => {
             event.request.deny();
           })
-          .onPageBegin((_event: OnPageBeginEvent) => {
+          .onPageBegin((event: OnPageBeginEvent) => {
+            if (!this.isCurrentHostUrl(event.url)) {
+              return;
+            }
             this.loadFailed = false;
           })
-          .onPageEnd((_event: OnPageEndEvent) => {
-            if (!this.loadFailed) {
+          .onPageEnd((event: OnPageEndEvent) => {
+            if (!this.isCurrentHostUrl(event.url)) {
+              return;
+            }
+            if (!this.loadFailed && originOfUrl(event.url) === this.currentOrigin) {
+              this.offlineDetail = '';
               this.offlineVisible = false;
             }
           })
           .onErrorReceive((event: OnErrorReceiveEvent) => {
-            if (event.request.isMainFrame()) {
-              this.loadFailed = true;
-              this.showOffline(this.currentOrigin);
+            if (!event.request.isMainFrame()) {
+              return;
             }
+            if (!this.isCurrentHostUrl(event.request.getRequestUrl())) {
+              return;
+            }
+            this.showNetworkFailure(event.error.getErrorCode(), event.error.getErrorInfo());
+          })
+          .onHttpErrorReceive((event: OnHttpErrorReceiveEvent) => {
+            if (!event.request.isMainFrame()) {
+              return;
+            }
+            if (!this.isCurrentHostUrl(event.request.getRequestUrl())) {
+              return;
+            }
+            const code = event.response.getResponseCode();
+            if (code >= 400) {
+              this.showHttpFailure(code);
+            }
+          })
+          .onConsole((event: OnConsoleEvent) => {
+            const message = event.message;
+            if (message.getMessageLevel() !== MessageLevel.Error) {
+              return false;
+            }
+            hilog.error(LOG_DOMAIN, LOG_TAG, 'console error at line=%{public}d', message.getLineNumber());
+            return false;
           })
       }
 
