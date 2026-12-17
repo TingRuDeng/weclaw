@@ -64,6 +64,7 @@ func buildCodexDesktopThreadState(spec codexDesktopThreadStateSpec) CodexThreadS
 		ThreadID: spec.threadID, Model: codexDesktopString(spec.raw["latestModel"]),
 		Effort: codexDesktopString(spec.raw["latestReasoningEffort"]),
 	}
+	var recentMessages []CodexThreadMessage
 	for index, turnID := range spec.projection.order {
 		turn := spec.projection.turns[turnID]
 		state.LastTurnID, state.LastTurnStatus, state.LastTurnError = turnID, turn.status, turn.errorText
@@ -73,7 +74,31 @@ func buildCodexDesktopThreadState(spec codexDesktopThreadStateSpec) CodexThreadS
 		if index == len(spec.projection.order)-1 {
 			projectCodexDesktopItemText(&state, turn)
 		}
+		for _, itemID := range turn.order {
+			item := turn.items[itemID]
+			role := ""
+			switch strings.ToLower(strings.TrimSpace(item.itemType)) {
+			case "usermessage":
+				role = "user"
+			case "agentmessage":
+				phase := strings.ToLower(strings.TrimSpace(item.phase))
+				if phase != "" && phase != "final_answer" {
+					continue
+				}
+				role = "assistant"
+			default:
+				continue
+			}
+			text := strings.TrimSpace(item.text)
+			if text == "" {
+				continue
+			}
+			recentMessages = appendCodexRecentMessage(recentMessages, CodexThreadMessage{
+				ID: strings.TrimSpace(itemID), Role: role, Text: text, TurnID: strings.TrimSpace(turnID),
+			})
+		}
 	}
+	state.RecentMessages = recentMessages
 	for _, request := range spec.requests {
 		state.WaitingOnUserInput = state.WaitingOnUserInput || request.Method == "item/tool/requestUserInput"
 		state.WaitingOnApproval = state.WaitingOnApproval || strings.Contains(request.Method, "requestApproval")

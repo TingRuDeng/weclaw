@@ -1080,7 +1080,8 @@ a {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pulse-dot {
+  .pulse-dot,
+  .send-spinner {
     animation: none;
   }
 
@@ -1238,6 +1239,61 @@ a {
   background: transparent;
 }
 
+.chat-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.chat-turn {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.chat-turn.user-turn {
+  align-items: flex-end;
+}
+
+.chat-turn.assistant-turn {
+  align-items: stretch;
+  gap: 4px;
+}
+
+.live-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 2px 0 4px;
+}
+
+.live-turn .progress-details {
+  margin-bottom: 2px;
+}
+
+.thinking-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 2px;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.thinking-row .thinking-dot,
+.thinking-indicator .pulse-dot {
+  width: 7px;
+  height: 7px;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.thinking-text {
+  color: var(--text-muted);
+}
+
 .progress-details > summary {
   display: flex;
   align-items: center;
@@ -1343,6 +1399,14 @@ a {
   padding: 2px 0 0;
   background: transparent;
   border: none;
+}
+
+.assistant-turn .reply-body {
+  padding: 2px 0 0;
+}
+
+.live-reply-body {
+  min-width: 0;
 }
 
 .reply-block > .section-title {
@@ -1612,6 +1676,53 @@ a {
 .composer-send {
   background: var(--accent);
   color: #fff;
+}
+
+.composer-send.busy {
+  background: color-mix(in srgb, var(--accent) 82%, var(--surface));
+}
+
+.send-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.send-spinner {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, #fff 38%, transparent);
+  border-top-color: #fff;
+  animation: send-spinner-rotate 0.75s linear infinite;
+}
+
+@keyframes send-spinner-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.scroll-bottom-btn {
+  position: fixed;
+  right: 16px;
+  bottom: calc(96px + env(safe-area-inset-bottom));
+  z-index: 12;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--hairline) 80%, transparent);
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface);
+  color: var(--accent-strong);
+  box-shadow: var(--shadow-soft);
+}
+
+.scroll-bottom-btn:active {
+  transform: translateY(1px);
 }
 
 .runs-toolbar {

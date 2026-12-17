@@ -487,6 +487,166 @@ func (a *ACPAgent) readCodexAppServerThreadState(ctx context.Context, threadID s
 	return state, err
 }
 
+// ReadCodexThreadRecentMessages 读取最近若干轮用户/助手可见消息，供手机首屏恢复完整历史。
+func (a *ACPAgent) ReadCodexThreadRecentMessages(
+	ctx context.Context,
+	conversationID string,
+	threadID string,
+	maxTurns int,
+) ([]CodexThreadMessage, error) {
+	if a.protocol != protocolCodexAppServer {
+		return nil, fmt.Errorf("agent is not codex app-server")
+	}
+	conversationID = strings.TrimSpace(conversationID)
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return nil, fmt.Errorf("empty thread id")
+	}
+	if maxTurns <= 0 {
+		maxTurns = 10
+	}
+	useDesktop := false
+	if binding, ok := a.runtimeBindingForThread(conversationID, threadID); ok && binding.Runtime == CodexRuntimeDesktop {
+		if a.desktopRuntime == nil {
+			return nil, ErrCodexRuntimeUnavailable
+		}
+		useDesktop = true
+	} else if a.codexRuntimeModeSnapshot() == CodexRuntimeDesktop && a.desktopRuntime != nil {
+		useDesktop = true
+	}
+	if useDesktop {
+		state, err := a.desktopRuntime.threadState(threadID)
+		if err != nil {
+			return nil, err
+		}
+		return limitCodexRecentMessages(state.RecentMessages, maxTurns), nil
+	}
+	if err := a.ensureStarted(ctx); err != nil {
+		return nil, err
+	}
+	turnsDesc, err := a.readCodexRecentTurns(ctx, threadID, maxTurns, "notLoaded")
+	if err != nil {
+		if isCodexThreadPendingFirstTurn(err) {
+			return []CodexThreadMessage{}, nil
+		}
+		return nil, err
+	}
+	if len(turnsDesc) == 0 {
+		return []CodexThreadMessage{}, nil
+	}
+	loadedDesc := make([]codexTurnSnapshot, 0, len(turnsDesc))
+	for _, turn := range turnsDesc {
+		items, _, itemsErr := a.readCodexAppServerTurnItems(ctx, threadID, turn.ID)
+		if itemsErr != nil {
+			if !errors.Is(itemsErr, errCodexThreadItemsListUnsupported) {
+				return nil, itemsErr
+			}
+			// Codex 0.147.0 不支持按 turn 拉 items，一次性读取带正文的最近多轮。
+			fullTurns, fullErr := a.readCodexRecentTurns(ctx, threadID, maxTurns, "full")
+			if fullErr != nil {
+				if isCodexThreadPendingFirstTurn(fullErr) {
+					return []CodexThreadMessage{}, nil
+				}
+				return nil, fullErr
+			}
+			loadedDesc = fullTurns
+			break
+		}
+		loaded := turn
+		loaded.Items = items
+		loadedDesc = append(loadedDesc, loaded)
+		if codexRecentTurnsReachedBudget(loadedDesc) {
+			break
+		}
+	}
+	ordered := make([]codexTurnSnapshot, len(loadedDesc))
+	for index := range loadedDesc {
+		ordered[len(loadedDesc)-1-index] = loadedDesc[index]
+	}
+	return recentCodexMessages(ordered), nil
+}
+
+func (a *ACPAgent) readCodexRecentTurns(
+	ctx context.Context,
+	threadID string,
+	maxTurns int,
+	itemsView string,
+) ([]codexTurnSnapshot, error) {
+	params := map[string]interface{}{
+		"threadId": strings.TrimSpace(threadID), "limit": maxTurns,
+		"sortDirection": "desc", "itemsView": itemsView,
+	}
+	result, err := a.rpc(ctx, "thread/turns/list", params)
+	if err != nil {
+		return nil, err
+	}
+	var page codexThreadTurnsListResponse
+	if err := json.Unmarshal(result, &page); err != nil {
+		return nil, fmt.Errorf("parse thread/turns/list result: %w", err)
+	}
+	return page.Data, nil
+}
+
+// limitCodexRecentMessages 安全复制 Desktop 历史，并按最近 maxTurns 轮与统一预算裁剪。
+func limitCodexRecentMessages(messages []CodexThreadMessage, maxTurns int) []CodexThreadMessage {
+	if len(messages) == 0 {
+		return nil
+	}
+	allowedTurns := make(map[string]bool)
+	remaining := maxTurns
+	for index := len(messages) - 1; index >= 0 && remaining > 0; index -= 1 {
+		turnID := strings.TrimSpace(messages[index].TurnID)
+		if turnID == "" || allowedTurns[turnID] {
+			continue
+		}
+		allowedTurns[turnID] = true
+		remaining--
+	}
+	result := make([]CodexThreadMessage, 0, len(messages))
+	for _, message := range messages {
+		turnID := strings.TrimSpace(message.TurnID)
+		if len(allowedTurns) > 0 && turnID != "" && !allowedTurns[turnID] {
+			continue
+		}
+		result = appendCodexRecentMessage(result, CodexThreadMessage{
+			ID: strings.TrimSpace(message.ID), Role: strings.TrimSpace(message.Role),
+			Text: strings.TrimSpace(message.Text), TurnID: turnID,
+		})
+	}
+	return result
+}
+
+func codexRecentTurnsReachedBudget(turnsDesc []codexTurnSnapshot) bool {
+	count := 0
+	totalBytes := 0
+	for _, turn := range turnsDesc {
+		for _, item := range turn.Items {
+			switch strings.ToLower(strings.TrimSpace(item.Type)) {
+			case "usermessage":
+				text := strings.TrimSpace(codexItemText(item))
+				if text != "" {
+					count++
+					totalBytes += len(text)
+				}
+			case "agentmessage":
+				phase := strings.ToLower(strings.TrimSpace(item.Phase))
+				if phase != "" && phase != "final_answer" {
+					continue
+				}
+				text := strings.TrimSpace(codexItemText(item))
+				if text != "" {
+					count++
+					totalBytes += len(text)
+				}
+			}
+		}
+		if count >= maxCodexRecentMessages || totalBytes >= maxCodexRecentBytes {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *ACPAgent) readCodexAppServerThreadStateResult(ctx context.Context, threadID string) (CodexThreadState, bool, error) {
 	thread, pendingFirstTurn, _, err := a.readCodexAppServerThreadMetadata(ctx, threadID)
 	if err != nil || pendingFirstTurn {

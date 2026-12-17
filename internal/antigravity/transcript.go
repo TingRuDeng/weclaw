@@ -22,6 +22,12 @@ const transcriptCacheSampleBytes = 64
 // renders at most 12 lines, so a 24-event window covers it with margin.
 const maxBaselinePendingEvents = 24
 
+// 最近历史消息只保留尾部窗口，避免长篇历史撑大 baseline 快照。
+const (
+	maxBaselineRecentMessages = 20
+	maxBaselineRecentBytes    = 256 << 10
+)
+
 // ReadTranscript reads complete JSON lines from offset and reports whether the
 // cursor is still continuous with the current file identity.
 func ReadTranscript(path, requestedFileID string, requestedOffset int64) (ObserveResult, error) {
@@ -138,6 +144,7 @@ func readBaselineWithState(path string) (Baseline, *transcriptTaskState, error) 
 	var offset int64
 	var (
 		pendingEvents       []Event
+		recentMessages      []TranscriptMessage
 		currentTurnStart    int64
 		hasCurrentTurnStart bool
 		currentTurnSettled  bool
@@ -181,12 +188,18 @@ func readBaselineWithState(path string) (Baseline, *transcriptTaskState, error) 
 						hasCurrentTurnStart = true
 						pendingEvents = nil
 						currentTurnSettled = false
+						recentMessages = appendBaselineRecentMessage(recentMessages, TranscriptMessage{
+							Role: "user", Text: event.Text, Offset: event.Offset,
+						})
 					case EventReply:
 						// A reply always settles the current turn, so a
 						// completed turn is never replayed as fresh progress.
 						baseline.LatestReply = event.Text
 						pendingEvents = nil
 						currentTurnSettled = true
+						recentMessages = appendBaselineRecentMessage(recentMessages, TranscriptMessage{
+							Role: "assistant", Text: event.Text, Offset: event.Offset,
+						})
 					default:
 						if currentTurnSettled || !hasCurrentTurnStart {
 							currentTurnStart = event.Offset
@@ -215,6 +228,7 @@ func readBaselineWithState(path string) (Baseline, *transcriptTaskState, error) 
 	}
 	baseline.Offset = offset
 	state.offset = offset
+	baseline.RecentMessages = recentMessages
 	if stampErr := stampTranscriptState(file, info, state); stampErr != nil {
 		return Baseline{}, nil, stampErr
 	}
@@ -224,6 +238,27 @@ func readBaselineWithState(path string) (Baseline, *transcriptTaskState, error) 
 		baseline.PendingEvents = pendingEvents
 	}
 	return baseline, state, nil
+}
+
+// appendBaselineRecentMessage 保留最近的对话消息，超出条数或字节预算时从最旧条目裁剪。
+func appendBaselineRecentMessage(messages []TranscriptMessage, message TranscriptMessage) []TranscriptMessage {
+	message.Text = strings.TrimSpace(message.Text)
+	if strings.TrimSpace(message.Role) == "" || message.Text == "" {
+		return messages
+	}
+	messages = append(messages, message)
+	if len(messages) > maxBaselineRecentMessages {
+		messages = messages[len(messages)-maxBaselineRecentMessages:]
+	}
+	totalBytes := 0
+	for _, entry := range messages {
+		totalBytes += len(entry.Text)
+	}
+	for len(messages) > 1 && totalBytes > maxBaselineRecentBytes {
+		totalBytes -= len(messages[0].Text)
+		messages = messages[1:]
+	}
+	return messages
 }
 
 // ReadBaseline returns the current complete-line frontier and latest candidate

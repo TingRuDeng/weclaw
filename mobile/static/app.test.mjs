@@ -605,7 +605,8 @@ function mountApp({ fetchHandler, native = null, hash = "", hidden = false, init
   const scheduler = new FakeScheduler();
   const fetchImpl = createFetch(fetchHandler);
   let uuidCounter = 0;
-  const window = {
+  const window = new FakeNode();
+  Object.assign(window, {
     document,
     location,
     history,
@@ -616,7 +617,18 @@ function mountApp({ fetchHandler, native = null, hash = "", hidden = false, init
     crypto: {
       randomUUID: () => `uuid-${++uuidCounter}`,
     },
-  };
+    innerHeight: 800,
+    scrollY: 0,
+    scrollTo(optionsOrX, maybeY) {
+      const top =
+        optionsOrX && typeof optionsOrX === "object"
+          ? Number(optionsOrX.top)
+          : Number(maybeY);
+      if (Number.isFinite(top)) {
+        window.scrollY = Math.max(0, top);
+      }
+    },
+  });
   if (native) {
     window.WeClawNative = native;
   }
@@ -1456,6 +1468,10 @@ test("await_desktop 恢复信号解锁输入，空终态保持锁定语义", asy
   let sendButton = findByClass(env.root, "composer-send");
   assert.equal(awaitBanner.hidden, true);
   assert.equal(textarea.disabled, false);
+  assert.equal(sendButton.disabled, true);
+  textarea.value = "草稿";
+  fire(textarea, "input");
+  sendButton = findByClass(env.root, "composer-send");
   assert.equal(sendButton.disabled, false);
 
   sessionStream.emit("turn.progress", { text: "等待桌面端回答", awaitDesktop: true });
@@ -2337,8 +2353,8 @@ test("会话页：隐藏外层顶栏、空进度隐藏、Antigravity 隐藏停�
   env.EventSource.latest().emit("turn.progress", { text: "步骤一" });
   await flush();
   assert.equal(progressDetails.hidden, false);
-  assert.equal(progressDetails.open, false);
-  assert.match(progressDetails.textContent, /执行步骤 \(1\)/);
+  assert.equal(progressDetails.open, true);
+  assert.match(progressDetails.textContent, /步骤一 \(1\)/);
   assert.match(progressDetails.textContent, /步骤一/);
 
   const sidebarToggle = find(
@@ -3275,8 +3291,10 @@ test("会话发送成功即时展示用户气泡并跨快照保留，失败不�
   assert.equal(env.app.getState().sessionSentMessages[0], "批量 2");
   assert.equal(env.app.getState().sessionSentMessages[9], "批量 11");
   bubbles = findAll(env.root, (node) => hasClass(node, "user-bubble"));
-  assert.equal(bubbles.length, 10);
-  assert.equal(bubbles[0].textContent, "批量 2");
+  assert.equal(bubbles.length, 12);
+  assert.equal(bubbles[0].textContent, "你好");
+  assert.equal(bubbles[1].textContent, "批量 1");
+  assert.equal(bubbles[11].textContent, "批量 11");
 
   const sidebarToggle = find(
     findByClass(env.root, "session-top"),
@@ -3794,4 +3812,539 @@ test("窄屏关闭侧边栏不可聚焦，宽屏切换恢复交互且 dispose �
   triggerMediaChange(false);
   assert.equal(sidebar.inert, false);
   assert.equal(sidebar.getAttribute("aria-hidden"), null);
+});
+
+async function openChatSession(t, { fetchHandler, kind = "codex", id = "thread-1", snapshot = null }) {
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  env.EventSource.latest().emit("snapshot", {
+    sources: {},
+    items: [{ kind, id, title: "Chat Thread", state: "idle", attention: "none" }],
+  });
+  await flush();
+  find(
+    env.root,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === id,
+  ).click();
+  await flush();
+  const stream = env.EventSource.latest();
+  if (snapshot) {
+    stream.emit("snapshot", snapshot);
+    await flush();
+  }
+  return { env, stream };
+}
+
+function chatSessionFetch(extra) {
+  return async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-chat",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: false },
+      });
+    }
+    return extra(request);
+  };
+}
+
+test("聊天流：按时间渲染多轮历史消息，无 messages 时回退 latestReply", async (t) => {
+  const { env, stream } = await openChatSession(t, {
+    fetchHandler: chatSessionFetch(async (request) =>
+      jsonResponse(500, { error: { code: "unexpected", message: request.url } }),
+    ),
+    snapshot: {
+      kind: "codex",
+      id: "thread-1",
+      title: "Chat Thread",
+      state: "idle",
+      attention: "none",
+      capabilities: { send: true, interrupt: true, respond: true },
+      messages: [
+        { id: "m1", role: "user", text: "问一" },
+        { id: "m2", role: "assistant", text: "答一" },
+        { id: "m3", role: "user", text: "问二" },
+        { id: "m4", role: "assistant", text: "**答二**" },
+      ],
+      latestReply: "**答二**",
+    },
+  });
+  const turns = findAll(env.root, (node) => hasClass(node, "chat-turn"));
+  assert.deepEqual(
+    turns.map((node) => (hasClass(node, "user-turn") ? "user" : "assistant")),
+    ["user", "assistant", "user", "assistant"],
+  );
+  assert.deepEqual(
+    findAll(env.root, (node) => hasClass(node, "user-bubble")).map((node) => node.textContent),
+    ["问一", "问二"],
+  );
+  const assistantBodies = findAll(env.root, (node) => hasClass(node, "assistant-turn"));
+  assert.equal(assistantBodies.length, 2);
+  assert.equal(find(turns[1], (node) => hasClass(node, "reply-body")).textContent, "答一");
+  assert.equal(find(turns[3], (node) => node.tagName === "STRONG").textContent, "答二");
+
+  stream.emit("snapshot", {
+    kind: "codex",
+    id: "thread-1",
+    title: "Chat Thread",
+    state: "idle",
+    attention: "none",
+    latestReply: "仅最新回复",
+    capabilities: { send: true, interrupt: true, respond: true },
+  });
+  await flush();
+  assert.equal(findAll(env.root, (node) => hasClass(node, "user-bubble")).length, 0);
+  assert.equal(findAll(env.root, (node) => hasClass(node, "assistant-turn")).length, 1);
+  assert.match(
+    findByClass(env.root, "reply-body").textContent,
+    /仅最新回复/,
+  );
+});
+
+test("聊天流：新消息追加在底部、turn.started 去重、进度零重建且终态结算收起", async (t) => {
+  const { env, stream } = await openChatSession(t, {
+    fetchHandler: chatSessionFetch(async (request) => {
+      if (request.url === "/mobile/v1/sessions/codex/thread-1/messages" && request.method === "POST") {
+        const body = JSON.parse(request.body || "{}");
+        return jsonResponse(202, {
+          accepted: true,
+          action: "start",
+          turnId: "turn-2",
+          clientMessageId: body.clientMessageId,
+        });
+      }
+      return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+    }),
+    snapshot: {
+      kind: "codex",
+      id: "thread-1",
+      title: "Chat Thread",
+      state: "idle",
+      attention: "none",
+      capabilities: { send: true, interrupt: true, respond: true },
+      messages: [
+        { id: "old-user", role: "user", text: "旧问题" },
+        { id: "old-reply", role: "assistant", text: "旧回答" },
+      ],
+    },
+  });
+  const oldReplyBody = find(
+    env.root,
+    (node) => hasClass(node, "reply-body") && node.textContent.includes("旧回答"),
+  );
+  assert.ok(oldReplyBody);
+  const oldMarkdown = find(oldReplyBody, (node) => hasClass(node, "markdown"));
+  assert.ok(oldMarkdown);
+
+  const textarea = find(env.root, (node) => node.tagName === "TEXTAREA");
+  textarea.value = "新问题";
+  fire(textarea, "input");
+  findByClass(env.root, "composer-send").click();
+  await flush();
+  assert.equal(env.app.getState().sessionLiveTurn.phase, "accepted");
+  const liveTurn = findByClass(env.root, "live-turn");
+  assert.equal(liveTurn.hidden, false);
+  assert.match(liveTurn.textContent, /等待响应…/);
+  const userBubbles = findAll(env.root, (node) => hasClass(node, "user-bubble"));
+  assert.deepEqual(userBubbles.map((node) => node.textContent), ["旧问题", "新问题"]);
+  const feedTurns = findAll(env.root, (node) => hasClass(node, "chat-turn"));
+  assert.equal(feedTurns.length, 3);
+  assert.ok(hasClass(feedTurns[2], "user-turn"));
+  assert.equal(feedTurns[2].textContent, "新问题");
+
+  stream.emit("turn.started", { offset: 10, turnId: "turn-2", text: "新问题" });
+  await flush();
+  assert.equal(findAll(env.root, (node) => hasClass(node, "user-bubble")).length, 2);
+  assert.equal(env.app.getState().sessionLiveTurn.phase, "running");
+  assert.match(findByClass(env.root, "live-turn").textContent, /正在思考…/);
+
+  stream.emit("turn.progress", { text: "正在读取文件", progress: ["正在读取文件"] });
+  await flush();
+  const liveProgress = findByClass(findByClass(env.root, "live-turn"), "progress-details");
+  assert.equal(liveProgress.hidden, false);
+  assert.equal(liveProgress.open, true);
+  assert.match(liveProgress.textContent, /正在读取文件 \(1\)/);
+  assert.equal(oldReplyBody._mdSignature, "旧回答");
+  assert.equal(oldReplyBody.parentNode !== null, true);
+  assert.equal(oldMarkdown.parentNode, oldReplyBody);
+
+  stream.emit("turn.progress", {
+    text: "正在修改文件",
+    progress: ["正在读取文件", "正在修改文件"],
+  });
+  await flush();
+  assert.match(
+    findByClass(findByClass(env.root, "live-turn"), "progress-details").textContent,
+    /正在修改文件 \(2\)/,
+  );
+  assert.equal(find(oldReplyBody, (node) => hasClass(node, "markdown")), oldMarkdown);
+
+  stream.emit("turn.terminal", { turnId: "turn-2", state: "idle", reply: "新回答" });
+  await flush();
+  assert.equal(env.app.getState().sessionLiveTurn, null);
+  assert.equal(findByClass(env.root, "live-turn").hidden, true);
+  const assistantTurns = findAll(env.root, (node) => hasClass(node, "assistant-turn"));
+  assert.equal(assistantTurns.length, 2);
+  assert.match(assistantTurns[0].textContent, /旧回答/);
+  assert.match(assistantTurns[1].textContent, /新回答/);
+  const settledDetails = findByClass(assistantTurns[1], "progress-details");
+  assert.equal(settledDetails.open, false);
+  assert.match(settledDetails.textContent, /已完成 · 2 个步骤/);
+  assert.equal(oldReplyBody.parentNode !== null, true);
+  assert.equal(env.app.getState().sessionReply, "新回答");
+});
+
+test("聊天流：空输入禁用发送，409 delivery_unknown 与失败不落用户气泡也不建活轮次", async (t) => {
+  let postCalls = 0;
+  const { env } = await openChatSession(t, {
+    fetchHandler: chatSessionFetch(async (request) => {
+      if (request.url === "/mobile/v1/sessions/codex/thread-1/messages" && request.method === "POST") {
+        postCalls += 1;
+        const body = JSON.parse(request.body || "{}");
+        if (body.text === "会失败") {
+          return jsonResponse(409, { error: { code: "delivery_unknown", message: "结果未知" } });
+        }
+        return jsonResponse(500, { error: { code: "unexpected", message: "服务错误" } });
+      }
+      return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+    }),
+    snapshot: {
+      kind: "codex",
+      id: "thread-1",
+      title: "Chat Thread",
+      state: "idle",
+      attention: "none",
+      capabilities: { send: true, interrupt: true, respond: true },
+    },
+  });
+  const textarea = find(env.root, (node) => node.tagName === "TEXTAREA");
+  let sendButton = findByClass(env.root, "composer-send");
+  assert.equal(sendButton.disabled, true);
+  textarea.value = "   ";
+  fire(textarea, "input");
+  sendButton = findByClass(env.root, "composer-send");
+  assert.equal(sendButton.disabled, true);
+  sendButton.click();
+  await flush();
+  assert.equal(postCalls, 0);
+
+  textarea.value = "会失败";
+  fire(textarea, "input");
+  sendButton = findByClass(env.root, "composer-send");
+  assert.equal(sendButton.disabled, false);
+  sendButton.click();
+  await flush();
+  assert.equal(postCalls, 1);
+  assert.equal(findAll(env.root, (node) => hasClass(node, "user-bubble")).length, 0);
+  assert.equal(env.app.getState().sessionMessages.length, 0);
+  assert.equal(env.app.getState().sessionLiveTurn, null);
+  assert.equal(findByClass(env.root, "live-turn").hidden, true);
+  assert.match(env.app.getState().sessionNotice, /结果未确认，不自动重发/);
+  assert.equal(textarea.value, "会失败");
+
+  textarea.value = "服务错误";
+  fire(textarea, "input");
+  findByClass(env.root, "composer-send").click();
+  await flush();
+  assert.equal(postCalls, 2);
+  assert.equal(findAll(env.root, (node) => hasClass(node, "user-bubble")).length, 0);
+  assert.equal(env.app.getState().sessionLiveTurn, null);
+  assert.ok(env.app.getState().sessionError);
+});
+
+test("聊天流：智能贴底跟随、上翻显示回底按钮、点击回底与 dispose 清理滚动监听", async (t) => {
+  const { env, stream } = await openChatSession(t, {
+    fetchHandler: chatSessionFetch(async (request) =>
+      jsonResponse(500, { error: { code: "unexpected", message: request.url } }),
+    ),
+  });
+  env.document.documentElement.scrollHeight = 1600;
+  env.window.innerHeight = 800;
+  env.window.scrollY = 0;
+  stream.emit("snapshot", {
+    kind: "codex",
+    id: "thread-1",
+    title: "Chat Thread",
+    state: "idle",
+    attention: "none",
+    latestReply: "历史回复",
+    capabilities: { send: true, interrupt: true, respond: true },
+  });
+  await flush();
+  assert.equal(env.window.scrollY, 800);
+  assert.equal((env.window.listeners.get("scroll") || []).length, 1);
+
+  env.window.scrollY = 200;
+  env.window.dispatchEvent(new FakeEvent("scroll", { target: env.window }));
+  const scrollButton = findByClass(env.root, "scroll-bottom-btn");
+  assert.ok(scrollButton);
+  assert.equal(scrollButton.hidden, false);
+  assert.equal(scrollButton.getAttribute("data-action"), "scroll-bottom");
+  assert.equal(scrollButton.getAttribute("aria-label"), "回到底部");
+
+  stream.emit("turn.progress", { text: "正在读取文件" });
+  await flush();
+  assert.equal(env.window.scrollY, 200);
+  assert.equal(scrollButton.hidden, false);
+
+  scrollButton.click();
+  assert.equal(env.window.scrollY, 800);
+  assert.equal(scrollButton.hidden, true);
+
+  env.document.documentElement.scrollHeight = 2200;
+  stream.emit("turn.progress", { text: "正在修改文件" });
+  await flush();
+  assert.equal(env.window.scrollY, 1400);
+
+  env.app.dispose();
+  assert.equal((env.window.listeners.get("scroll") || []).length, 0);
+});
+
+test("聊天流：202 后陈旧 idle 快照不清除 accepted 活轮次，用户气泡保持在旧回复下方", async (t) => {
+  const { env, stream } = await openChatSession(t, {
+    fetchHandler: chatSessionFetch(async (request) => {
+      if (request.url === "/mobile/v1/sessions/codex/thread-1/messages" && request.method === "POST") {
+        const body = JSON.parse(request.body || "{}");
+        return jsonResponse(202, {
+          accepted: true,
+          action: "start",
+          turnId: "turn-2",
+          clientMessageId: body.clientMessageId,
+        });
+      }
+      return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+    }),
+    snapshot: {
+      kind: "codex",
+      id: "thread-1",
+      title: "Chat Thread",
+      state: "idle",
+      attention: "none",
+      capabilities: { send: true, interrupt: true, respond: true },
+      messages: [
+        { id: "old-user", role: "user", text: "旧问题" },
+        { id: "old-reply", role: "assistant", text: "旧回答" },
+      ],
+    },
+  });
+  const textarea = find(env.root, (node) => node.tagName === "TEXTAREA");
+  textarea.value = "新问题";
+  fire(textarea, "input");
+  findByClass(env.root, "composer-send").click();
+  await flush();
+  let live = env.app.getState().sessionLiveTurn;
+  assert.ok(live);
+  assert.equal(live.phase, "accepted");
+  assert.equal(live.turnId, "turn-2");
+  assert.equal(live.userText, "新问题");
+  assert.equal(live.anchorAssistantText, "旧回答");
+  assert.ok(live.userKey);
+
+  stream.emit("snapshot", {
+    kind: "codex",
+    id: "thread-1",
+    title: "Chat Thread",
+    state: "idle",
+    attention: "none",
+    capabilities: { send: true, interrupt: true, respond: true },
+    messages: [
+      { id: "old-user", role: "user", text: "旧问题" },
+      { id: "old-reply", role: "assistant", text: "旧回答" },
+    ],
+  });
+  await flush();
+  live = env.app.getState().sessionLiveTurn;
+  assert.ok(live);
+  assert.equal(live.active, true);
+  assert.equal(live.phase, "accepted");
+  assert.match(findByClass(env.root, "live-turn").textContent, /等待响应…/);
+  let turns = findAll(env.root, (node) => hasClass(node, "chat-turn"));
+  assert.equal(turns.length, 3);
+  assert.match(turns[1].textContent, /旧回答/);
+  assert.ok(hasClass(turns[2], "user-turn"));
+  assert.equal(turns[2].textContent, "新问题");
+  const pendingLocal = env.app.getState().sessionMessages.find(
+    (message) => message.local && message.text === "新问题",
+  );
+  assert.ok(pendingLocal);
+  assert.equal(pendingLocal.turnId, "turn-2");
+  assert.equal(Boolean(pendingLocal.linked), false);
+
+  stream.emit("turn.started", { offset: 20, turnId: "turn-2", text: "新问题" });
+  await flush();
+  assert.equal(env.app.getState().sessionLiveTurn.phase, "running");
+  assert.equal(findAll(env.root, (node) => hasClass(node, "user-bubble")).length, 2);
+
+  stream.emit("turn.terminal", { turnId: "turn-2", state: "idle", reply: "新回答" });
+  await flush();
+  assert.equal(env.app.getState().sessionLiveTurn, null);
+  turns = findAll(env.root, (node) => hasClass(node, "chat-turn"));
+  assert.equal(turns.length, 4);
+  assert.equal(turns[2].textContent, "新问题");
+  assert.match(turns[3].textContent, /新回答/);
+  const settledLocal = env.app.getState().sessionMessages.find(
+    (message) => message.local && message.text === "新问题",
+  );
+  assert.equal(settledLocal.linked, true);
+});
+
+test("聊天流：快照含新助手回复但缺少本地用户消息时，气泡插在新回复之前", async (t) => {
+  const scenarios = [
+    {
+      text: "带轮次问题",
+      turnId: "turn-9",
+      snapshotTurnId: "turn-9",
+      newReply: "新回复带轮次",
+    },
+    {
+      text: "无轮次问题",
+      turnId: "",
+      snapshotTurnId: "",
+      newReply: "新回复无轮次",
+    },
+  ];
+  for (const scenario of scenarios) {
+    const { env, stream } = await openChatSession(t, {
+      fetchHandler: chatSessionFetch(async (request) => {
+        if (request.url === "/mobile/v1/sessions/codex/thread-1/messages" && request.method === "POST") {
+          const body = JSON.parse(request.body || "{}");
+          const payload = {
+            accepted: true,
+            action: "start",
+            clientMessageId: body.clientMessageId,
+          };
+          if (scenario.turnId) {
+            payload.turnId = scenario.turnId;
+          }
+          return jsonResponse(202, payload);
+        }
+        return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+      }),
+      snapshot: {
+        kind: "codex",
+        id: "thread-1",
+        title: "Chat Thread",
+        state: "idle",
+        attention: "none",
+        capabilities: { send: true, interrupt: true, respond: true },
+        messages: [{ id: "old-reply", role: "assistant", text: "旧回答" }],
+      },
+    });
+    const textarea = find(env.root, (node) => node.tagName === "TEXTAREA");
+    textarea.value = scenario.text;
+    fire(textarea, "input");
+    findByClass(env.root, "composer-send").click();
+    await flush();
+    assert.equal(env.app.getState().sessionLiveTurn.phase, "accepted");
+
+    const newAssistant = {
+      id: "new-reply",
+      role: "assistant",
+      text: scenario.newReply,
+    };
+    if (scenario.snapshotTurnId) {
+      newAssistant.turnId = scenario.snapshotTurnId;
+    }
+    stream.emit("snapshot", {
+      kind: "codex",
+      id: "thread-1",
+      title: "Chat Thread",
+      state: "idle",
+      attention: "none",
+      capabilities: { send: true, interrupt: true, respond: true },
+      messages: [
+        { id: "old-reply", role: "assistant", text: "旧回答" },
+        newAssistant,
+      ],
+    });
+    await flush();
+    assert.equal(env.app.getState().sessionLiveTurn, null);
+    const turns = findAll(env.root, (node) => hasClass(node, "chat-turn"));
+    assert.equal(turns.length, 3);
+    assert.match(turns[0].textContent, /旧回答/);
+    assert.ok(hasClass(turns[1], "user-turn"));
+    assert.equal(turns[1].textContent, scenario.text);
+    assert.match(turns[2].textContent, new RegExp(scenario.newReply));
+    assert.deepEqual(
+      findAll(env.root, (node) => hasClass(node, "user-bubble")).map((node) => node.textContent),
+      [scenario.text],
+    );
+  }
+});
+
+test("聊天流：Antigravity 迟到 turn.started 按精确 ID 去重且不重开运行态", async (t) => {
+  const { env, stream } = await openChatSession(t, {
+    kind: "antigravity",
+    id: "conv-1",
+    fetchHandler: chatSessionFetch(async (request) =>
+      jsonResponse(500, { error: { code: "unexpected", message: request.url } }),
+    ),
+    snapshot: {
+      kind: "antigravity",
+      id: "conv-1",
+      title: "Chat Thread",
+      state: "idle",
+      attention: "none",
+      capabilities: { send: true, interrupt: false, respond: false },
+      messages: [
+        { id: "ag-120", role: "user", text: "你好" },
+        { id: "ag-200", role: "assistant", text: "收到" },
+      ],
+    },
+  });
+  stream.emit("turn.started", { offset: 120, text: "你好" });
+  await flush();
+  const state = env.app.getState();
+  assert.equal(state.sessionMessages.length, 2);
+  assert.deepEqual(
+    state.sessionMessages.map((message) => `${message.role}:${message.text}`),
+    ["user:你好", "assistant:收到"],
+  );
+  assert.equal(state.sessionLiveTurn, null);
+  assert.equal(state.session.state, "idle");
+  assert.equal(findByClass(env.root, "live-turn").hidden, true);
+  assert.deepEqual(
+    findAll(env.root, (node) => hasClass(node, "user-bubble")).map((node) => node.textContent),
+    ["你好"],
+  );
+});
+
+test("聊天流：Antigravity 新偏移同文案 turn.started 不误吞合法重复指令", async (t) => {
+  const { env, stream } = await openChatSession(t, {
+    kind: "antigravity",
+    id: "conv-1",
+    fetchHandler: chatSessionFetch(async (request) =>
+      jsonResponse(500, { error: { code: "unexpected", message: request.url } }),
+    ),
+    snapshot: {
+      kind: "antigravity",
+      id: "conv-1",
+      title: "Chat Thread",
+      state: "idle",
+      attention: "none",
+      capabilities: { send: true, interrupt: false, respond: false },
+      messages: [
+        { id: "ag-120", role: "user", text: "继续" },
+        { id: "ag-200", role: "assistant", text: "已继续" },
+      ],
+    },
+  });
+  stream.emit("turn.started", { offset: 360, text: "继续" });
+  await flush();
+  const state = env.app.getState();
+  assert.equal(state.sessionMessages.length, 3);
+  const appended = state.sessionMessages[2];
+  assert.equal(appended.role, "user");
+  assert.equal(appended.text, "继续");
+  assert.equal(appended.id, "ag-360");
+  assert.ok(state.sessionLiveTurn);
+  assert.equal(state.sessionLiveTurn.phase, "running");
+  assert.equal(state.session.state, "running");
+  assert.deepEqual(
+    findAll(env.root, (node) => hasClass(node, "user-bubble")).map((node) => node.textContent),
+    ["继续", "继续"],
+  );
 });

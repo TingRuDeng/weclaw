@@ -3,6 +3,7 @@ package messaging
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -87,9 +88,74 @@ func antigravitySnapshotFromConversation(conversation antigravity.Conversation, 
 		Kind: ControlKindAntigravity, ID: conversation.ID, Title: conversation.Title,
 		Workspace: conversation.ProjectName, State: state, Attention: attention,
 		RunState: runState, UpdatedAt: conversation.UpdatedAt, LatestReply: baseline.LatestReply,
+		Messages: antigravitySessionMessages(baseline.RecentMessages),
 		Progress: progress, Capabilities: Capabilities{Send: true, Interrupt: false, Respond: false},
 		AwaitDesktop: conversation.AwaitDesktop, Respondable: false,
 	}
+}
+
+func antigravitySessionMessageID(offset int64) string {
+	if offset <= 0 {
+		return ""
+	}
+	return "ag-" + strconv.FormatInt(offset, 10)
+}
+
+func antigravitySessionMessages(messages []antigravity.TranscriptMessage) []SessionMessage {
+	if len(messages) == 0 {
+		return nil
+	}
+	result := make([]SessionMessage, 0, len(messages))
+	for _, message := range messages {
+		result = appendSessionMessage(result, SessionMessage{
+			ID:   antigravitySessionMessageID(message.Offset),
+			Role: message.Role,
+			Text: message.Text,
+		})
+	}
+	return result
+}
+
+// antigravityToolProgressText 只根据工具名生成固定中文状态，绝不携带参数、命令或输出。
+func antigravityToolProgressText(tool string) string {
+	raw := strings.TrimSpace(tool)
+	name := sanitizeAntigravityToolName(tool)
+	if name == "" {
+		return ""
+	}
+	switch name {
+	case "read_file", "view_file", "view_file_outline":
+		return "正在读取文件"
+	case "edit_file", "write_file", "multi_replace_file_content", "replace_file_content":
+		return "正在修改文件"
+	case "run_command":
+		return "正在执行命令"
+	case "grep_search", "find_by_name", "list_dir":
+		return "正在检索代码"
+	case "search_web", "read_url_content":
+		return "正在查阅资料"
+	case "invoke_subagent", "call_mcp_tool":
+		return "正在调用协作工具"
+	default:
+		return "正在执行：" + raw
+	}
+}
+
+func sanitizeAntigravityToolName(tool string) string {
+	tool = strings.ToLower(strings.TrimSpace(tool))
+	if tool == "" || len(tool) > 64 {
+		return ""
+	}
+	for _, char := range tool {
+		switch {
+		case char >= 'a' && char <= 'z':
+		case char >= '0' && char <= '9':
+		case char == '_' || char == '-' || char == '.':
+		default:
+			return ""
+		}
+	}
+	return tool
 }
 
 func progressFromAntigravityEvents(events []antigravity.Event) []string {
@@ -132,6 +198,11 @@ func (c *ControlFacade) refreshAntigravitySnapshot(ctx context.Context, session 
 	}
 	if strings.TrimSpace(snapshot.LatestReply) == "" && strings.TrimSpace(session.agLatestReply) != "" {
 		snapshot.LatestReply = session.agLatestReply
+	}
+	if len(snapshot.Messages) == 0 && len(session.agMessages) > 0 {
+		snapshot.Messages = copySessionMessages(session.agMessages)
+	} else if len(snapshot.Messages) > 0 {
+		session.agMessages = copySessionMessages(snapshot.Messages)
 	}
 	if !session.agBaselineReady {
 		session.agCursorFileID = baseline.FileID
@@ -336,6 +407,7 @@ func (c *ControlFacade) runAntigravityObserver(session *controlSession) {
 			session.agSawCancelling = false
 			session.agCancelling = false
 			session.agLatestReply = baseline.LatestReply
+			session.agMessages = copySessionMessages(snapshot.Messages)
 			session.setSnapshotLocked(snapshot)
 			fileID, offset = baseline.FileID, baseline.Offset
 			session.mu.Unlock()
@@ -377,6 +449,7 @@ func (c *ControlFacade) runAntigravityObserver(session *controlSession) {
 			session.agLastError = ""
 			session.agTurnReply = ""
 			session.agLatestReply = authBaseline.LatestReply
+			session.agMessages = antigravitySessionMessages(authBaseline.RecentMessages)
 			session.agHasBlocking = antigravity.HasBlockingTasks(authBaseline.ActiveTasks)
 			session.agTurnStarted = false
 			session.agBaselineReady = true
@@ -385,6 +458,7 @@ func (c *ControlFacade) runAntigravityObserver(session *controlSession) {
 			snapshot.RunState = strings.TrimSpace(authConversation.RunState)
 			snapshot.AwaitDesktop = authConversation.AwaitDesktop
 			snapshot.LatestReply = authBaseline.LatestReply
+			snapshot.Messages = copySessionMessages(session.agMessages)
 			snapshot.Attention = ControlAttentionNone
 			if authConversation.AwaitDesktop {
 				snapshot.Attention = ControlAttentionDesktop
@@ -447,6 +521,9 @@ func (c *ControlFacade) applyAntigravityObserve(session *controlSession, result 
 	}
 	session.agCursorOffset = result.NextOffset
 	events := result.Events
+	if len(session.agMessages) == 0 && len(snapshot.Messages) > 0 {
+		session.agMessages = copySessionMessages(snapshot.Messages)
+	}
 	for _, event := range events {
 		switch event.Kind {
 		case antigravity.EventTurnInput:
@@ -457,11 +534,15 @@ func (c *ControlFacade) applyAntigravityObserve(session *controlSession, result 
 			session.agSawCancelling = false
 			session.agLastError = ""
 			session.agTurnReply = ""
+			session.agMessages = appendSessionMessage(session.agMessages, SessionMessage{
+				ID: antigravitySessionMessageID(event.Offset), Role: "user", Text: event.Text,
+			})
+			snapshot.Messages = copySessionMessages(session.agMessages)
 			snapshot.Attention = ControlAttentionNone
 			snapshot.State = ControlStateRunning
 			session.setSnapshotLocked(snapshot)
 			session.broadcastLocked("turn.started", map[string]any{
-				"offset": event.Offset, "fromFeishu": event.FromFeishu,
+				"offset": event.Offset, "fromFeishu": event.FromFeishu, "text": event.Text,
 			})
 		case antigravity.EventProgress:
 			session.agActivity = true
@@ -492,6 +573,13 @@ func (c *ControlFacade) applyAntigravityObserve(session *controlSession, result 
 			})
 		case antigravity.EventTool:
 			session.agActivity = true
+			if text := antigravityToolProgressText(event.Tool); text != "" &&
+				(len(session.agProgress) == 0 || session.agProgress[len(session.agProgress)-1] != text) {
+				session.agProgress = appendAntigravityProgress(session.agProgress, text)
+				session.broadcastLocked("turn.progress", map[string]any{
+					"text": text, "progress": append([]string(nil), session.agProgress...),
+				})
+			}
 		case antigravity.EventError:
 			session.agActivity = true
 			if text := strings.TrimSpace(event.Text); text != "" {
@@ -504,6 +592,10 @@ func (c *ControlFacade) applyAntigravityObserve(session *controlSession, result 
 				session.agTurnReply = text
 				session.agLatestReply = text
 				snapshot.LatestReply = text
+				session.agMessages = appendSessionMessage(session.agMessages, SessionMessage{
+					ID: antigravitySessionMessageID(event.Offset), Role: "assistant", Text: text,
+				})
+				snapshot.Messages = copySessionMessages(session.agMessages)
 				session.broadcastLocked("turn.reply", map[string]any{"text": text})
 			}
 		}

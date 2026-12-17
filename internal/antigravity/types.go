@@ -55,17 +55,25 @@ type BackgroundTask struct {
 	Daemon bool   `json:"daemon,omitempty"`
 }
 
+// TranscriptMessage 是从可见 transcript 尾部提取的单条清洗后对话消息，不包含工具参数或命令输出。
+type TranscriptMessage struct {
+	Role   string `json:"role"`
+	Text   string `json:"text"`
+	Offset int64  `json:"offset,omitempty"`
+}
+
 // Baseline is the visible log frontier at the time a caller binds or creates a
 // conversation. CurrentTurnStart and PendingEvents are optional additions: an
 // older sidecar omits them, and an older client ignores them.
 type Baseline struct {
-	FileID           string           `json:"file_id"`
-	Offset           int64            `json:"offset"`
-	HasHistory       bool             `json:"has_history"`
-	LatestReply      string           `json:"latest_reply,omitempty"`
-	ActiveTasks      []BackgroundTask `json:"active_tasks,omitempty"`
-	CurrentTurnStart int64            `json:"current_turn_start,omitempty"`
-	PendingEvents    []Event          `json:"pending_events,omitempty"`
+	FileID           string              `json:"file_id"`
+	Offset           int64               `json:"offset"`
+	HasHistory       bool                `json:"has_history"`
+	LatestReply      string              `json:"latest_reply,omitempty"`
+	RecentMessages   []TranscriptMessage `json:"recent_messages,omitempty"`
+	ActiveTasks      []BackgroundTask    `json:"active_tasks,omitempty"`
+	CurrentTurnStart int64               `json:"current_turn_start,omitempty"`
+	PendingEvents    []Event             `json:"pending_events,omitempty"`
 }
 
 // HasBlockingTasks reports whether any observed task still requires a passive

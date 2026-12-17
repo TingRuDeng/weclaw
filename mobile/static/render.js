@@ -102,6 +102,10 @@ const ICONS = {
     ["path", { d: "M12 19V5" }],
     ["path", { d: "m6 11 6-6 6 6" }],
   ],
+  "arrow-down": [
+    ["path", { d: "M12 5v14" }],
+    ["path", { d: "m6 13 6 6 6-6" }],
+  ],
   stop: [["rect", { x: "6", y: "6", width: "12", height: "12", rx: "2.6", fill: "currentColor", stroke: "none" }]],
   shield: [
     ["path", { d: "M12 3.5 19 6v5.2c0 4.3-2.8 7.5-7 9.3-4.2-1.8-7-5-7-9.3V6l7-2.5Z" }],

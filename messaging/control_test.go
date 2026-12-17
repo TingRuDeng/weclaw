@@ -859,3 +859,276 @@ func TestCodexObserverStreamsExternalTurnAndInterrupt(t *testing.T) {
 	}
 	facade.Close()
 }
+
+func TestControlAntigravityRecentMessagesToolProgressAndStartedText(t *testing.T) {
+	h, _, _ := setupControlHandler(t, nil)
+	ag := &controlFakeAG{
+		conv: antigravity.Conversation{ID: "conv-a", RunState: "RUN_STATE_RUNNING"},
+		baseline: antigravity.Baseline{
+			FileID: "f1", Offset: 10, LatestReply: "旧答",
+			RecentMessages: []antigravity.TranscriptMessage{
+				{Role: "user", Text: "旧问", Offset: 1},
+				{Role: "assistant", Text: "旧答", Offset: 5},
+			},
+		},
+	}
+	h.SetAntigravityClient(ag)
+	facade := h.ControlFacade()
+	snapshot, err := facade.SessionSnapshot(context.Background(), "antigravity", "conv-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Messages) != 2 ||
+		snapshot.Messages[0].Role != "user" || snapshot.Messages[0].Text != "旧问" ||
+		snapshot.Messages[1].Role != "assistant" || snapshot.Messages[1].Text != "旧答" {
+		t.Fatalf("snapshot messages = %+v", snapshot.Messages)
+	}
+	if snapshot.LatestReply != "旧答" {
+		t.Fatalf("latest reply = %q, want 旧答", snapshot.LatestReply)
+	}
+
+	session := facade.session(controlSessionKey{Kind: ControlKindAntigravity, ID: "conv-a"})
+	subscriber := &sessionSubscriber{events: make(chan SessionEvent, 64)}
+	session.mu.Lock()
+	session.nextSubscriber = 1
+	session.subscribers[1] = subscriber
+	session.mu.Unlock()
+	state := facade.applyAntigravityObserve(session, antigravity.ObserveResult{
+		Conversation: antigravity.Conversation{ID: "conv-a", RunState: "RUN_STATE_RUNNING"},
+		NextFileID:   "f1",
+		NextOffset:   40,
+		Events: []antigravity.Event{
+			{Kind: antigravity.EventTurnInput, Text: "新问题", Offset: 11},
+			{Kind: antigravity.EventTool, Tool: "read_file", Offset: 12},
+			{Kind: antigravity.EventTool, Tool: "read_file", Offset: 13},
+			{Kind: antigravity.EventTool, Tool: "run_command", Offset: 14},
+			{Kind: antigravity.EventTool, Tool: "bad tool; rm -rf /", Offset: 15},
+			{Kind: antigravity.EventReply, Text: "新回答", Offset: 20},
+		},
+	})
+	if state.terminal {
+		t.Fatal("running observe must not be terminal")
+	}
+	var (
+		startedText string
+		progress    []string
+		replyText   string
+	)
+	for {
+		select {
+		case event := <-subscriber.events:
+			data, _ := event.Data.(map[string]any)
+			switch event.Type {
+			case "turn.started":
+				startedText, _ = data["text"].(string)
+			case "turn.progress":
+				if text, _ := data["text"].(string); text != "" {
+					progress = append(progress, text)
+				}
+			case "turn.reply":
+				replyText, _ = data["text"].(string)
+			}
+			continue
+		default:
+		}
+		break
+	}
+	if startedText != "新问题" {
+		t.Fatalf("turn.started text = %q, want 新问题", startedText)
+	}
+	if replyText != "新回答" {
+		t.Fatalf("turn.reply text = %q, want 新回答", replyText)
+	}
+	wantProgress := []string{"正在读取文件", "正在执行命令"}
+	if strings.Join(progress, "|") != strings.Join(wantProgress, "|") {
+		t.Fatalf("progress = %#v, want %#v", progress, wantProgress)
+	}
+	session.mu.Lock()
+	updated := copySessionMessages(session.snapshot.Messages)
+	session.mu.Unlock()
+	if len(updated) != 4 {
+		t.Fatalf("updated messages = %+v, want 4", updated)
+	}
+	if updated[2].Role != "user" || updated[2].Text != "新问题" ||
+		updated[3].Role != "assistant" || updated[3].Text != "新回答" {
+		t.Fatalf("updated tail = %+v", updated[2:])
+	}
+
+	for _, test := range []struct {
+		tool string
+		want string
+	}{
+		{"read_file", "正在读取文件"},
+		{"view_file_outline", "正在读取文件"},
+		{"multi_replace_file_content", "正在修改文件"},
+		{"run_command", "正在执行命令"},
+		{"grep_search", "正在检索代码"},
+		{"read_url_content", "正在查阅资料"},
+		{"call_mcp_tool", "正在调用协作工具"},
+		{"custom_tool", "正在执行：custom_tool"},
+		{"", ""},
+		{"bad tool", ""},
+	} {
+		if got := antigravityToolProgressText(test.tool); got != test.want {
+			t.Fatalf("tool progress text(%q) = %q, want %q", test.tool, got, test.want)
+		}
+	}
+	facade.Close()
+}
+
+func TestControlCodexRecentMessagesMapAndFinishWatchUpsert(t *testing.T) {
+	fake := &controlFakeCodex{state: agent.CodexThreadState{
+		ThreadID: "thread-1",
+		RecentMessages: []agent.CodexThreadMessage{
+			{ID: "u1", Role: "user", Text: "问题", TurnID: "turn-1"},
+			{ID: "a1", Role: "assistant", Text: "回答", TurnID: "turn-1"},
+		},
+	}}
+	h, _, _ := setupControlHandler(t, fake)
+	facade := h.ControlFacade()
+	snapshot, err := facade.SessionSnapshot(context.Background(), "codex", "thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Messages) != 2 ||
+		snapshot.Messages[0].Role != "user" || snapshot.Messages[0].Text != "问题" ||
+		snapshot.Messages[1].Role != "assistant" || snapshot.Messages[1].Text != "回答" ||
+		snapshot.Messages[1].TurnID != "turn-1" {
+		t.Fatalf("codex snapshot messages = %+v", snapshot.Messages)
+	}
+
+	session := facade.session(controlSessionKey{Kind: ControlKindCodex, ID: "thread-1"})
+	session.mu.Lock()
+	session.snapshot = SessionSnapshot{
+		Kind: ControlKindCodex, ID: "thread-1", State: ControlStateRunning,
+		Messages: []SessionMessage{{ID: "u2", Role: "user", Text: "新问题", TurnID: "turn-2"}},
+	}
+	session.mu.Unlock()
+	facade.finishCodexWatch(session, "turn-2", codexWatchOutcome{text: "新回答"})
+	session.mu.Lock()
+	updated := copySessionMessages(session.snapshot.Messages)
+	session.mu.Unlock()
+	if len(updated) != 2 || updated[1].Role != "assistant" || updated[1].Text != "新回答" || updated[1].TurnID != "turn-2" {
+		t.Fatalf("updated codex messages = %+v", updated)
+	}
+	facade.Close()
+}
+
+type controlHistoryFakeCodex struct {
+	*controlFakeCodex
+	historyMu    sync.Mutex
+	history      []agent.CodexThreadMessage
+	historyErr   error
+	historyCalls int
+	maxTurns     []int
+}
+
+func (f *controlHistoryFakeCodex) ReadCodexThreadRecentMessages(
+	_ context.Context,
+	_ string,
+	_ string,
+	maxTurns int,
+) ([]agent.CodexThreadMessage, error) {
+	f.historyMu.Lock()
+	defer f.historyMu.Unlock()
+	f.historyCalls++
+	f.maxTurns = append(f.maxTurns, maxTurns)
+	if f.historyErr != nil {
+		return nil, f.historyErr
+	}
+	return append([]agent.CodexThreadMessage(nil), f.history...), nil
+}
+
+func (f *controlHistoryFakeCodex) historySnapshot() (int, []int) {
+	f.historyMu.Lock()
+	defer f.historyMu.Unlock()
+	return f.historyCalls, append([]int(nil), f.maxTurns...)
+}
+
+func TestControlCodexSnapshotLoadsMultiTurnHistoryAndMergesLatestRefresh(t *testing.T) {
+	base := &controlFakeCodex{state: agent.CodexThreadState{
+		ThreadID: "thread-1",
+		RecentMessages: []agent.CodexThreadMessage{
+			{ID: "u3", Role: "user", Text: "问3", TurnID: "turn-3"},
+			{ID: "a3", Role: "assistant", Text: "答3", TurnID: "turn-3"},
+		},
+	}}
+	fake := &controlHistoryFakeCodex{
+		controlFakeCodex: base,
+		history: []agent.CodexThreadMessage{
+			{ID: "u1", Role: "user", Text: "问1", TurnID: "turn-1"},
+			{ID: "a1", Role: "assistant", Text: "答1", TurnID: "turn-1"},
+			{ID: "u2", Role: "user", Text: "问2", TurnID: "turn-2"},
+			{ID: "a2", Role: "assistant", Text: "答2", TurnID: "turn-2"},
+			{ID: "u3", Role: "user", Text: "问3", TurnID: "turn-3"},
+			{ID: "a3", Role: "assistant", Text: "答3", TurnID: "turn-3"},
+		},
+	}
+	h, _, _ := setupControlHandler(t, fake)
+	facade := h.ControlFacade()
+	snapshot, err := facade.SessionSnapshot(context.Background(), "codex", "thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Messages) != 6 ||
+		snapshot.Messages[0].Text != "问1" ||
+		snapshot.Messages[len(snapshot.Messages)-1].Text != "答3" {
+		t.Fatalf("initial messages = %+v, want 3 turns", snapshot.Messages)
+	}
+	calls, turns := fake.historySnapshot()
+	if calls != 1 || len(turns) != 1 || turns[0] != 10 {
+		t.Fatalf("history calls=%d maxTurns=%v, want one call with 10", calls, turns)
+	}
+
+	base.mu.Lock()
+	base.state = agent.CodexThreadState{
+		ThreadID: "thread-1",
+		RecentMessages: []agent.CodexThreadMessage{
+			{ID: "u3", Role: "user", Text: "问3", TurnID: "turn-3"},
+			{ID: "", Role: "assistant", Text: "答3-更新", TurnID: "turn-3"},
+		},
+	}
+	base.mu.Unlock()
+	snapshot, err = facade.SessionSnapshot(context.Background(), "codex", "thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Messages) != 6 {
+		t.Fatalf("refreshed messages = %+v, want earlier history preserved without duplicates", snapshot.Messages)
+	}
+	if snapshot.Messages[0].Text != "问1" || snapshot.Messages[3].Text != "答2" ||
+		snapshot.Messages[5].Text != "答3-更新" {
+		t.Fatalf("refreshed order = %+v", snapshot.Messages)
+	}
+	calls, _ = fake.historySnapshot()
+	if calls != 1 {
+		t.Fatalf("history calls=%d after refresh, want history bootstrap only once", calls)
+	}
+	facade.Close()
+}
+
+func TestControlCodexSnapshotHistoryReadFailureFallsBackToStateMessages(t *testing.T) {
+	base := &controlFakeCodex{state: agent.CodexThreadState{
+		ThreadID: "thread-1",
+		RecentMessages: []agent.CodexThreadMessage{
+			{ID: "u1", Role: "user", Text: "问1", TurnID: "turn-1"},
+			{ID: "a1", Role: "assistant", Text: "答1", TurnID: "turn-1"},
+		},
+	}}
+	fake := &controlHistoryFakeCodex{
+		controlFakeCodex: base,
+		historyErr:       errors.New("history unavailable"),
+	}
+	h, _, _ := setupControlHandler(t, fake)
+	facade := h.ControlFacade()
+	snapshot, err := facade.SessionSnapshot(context.Background(), "codex", "thread-1")
+	if err != nil {
+		t.Fatalf("SessionSnapshot() error=%v, want graceful fallback", err)
+	}
+	if len(snapshot.Messages) != 2 ||
+		snapshot.Messages[0].Text != "问1" ||
+		snapshot.Messages[1].Text != "答1" {
+		t.Fatalf("fallback messages = %+v, want state.RecentMessages", snapshot.Messages)
+	}
+	facade.Close()
+}

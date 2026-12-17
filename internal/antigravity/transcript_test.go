@@ -1099,3 +1099,104 @@ func TestReadTranscriptWithStateRebuildsPrefixSkipsOversizedAndResetsOnRotation(
 		t.Fatalf("truncated tasks = %+v", truncated.ActiveTasks)
 	}
 }
+
+func TestReadBaselineExtractsRecentMessagesInOrder(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeTranscript(t, path,
+		transcriptJSONLine(t, map[string]any{"type": "USER_INPUT", "content": "第一问"}),
+		transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "第一答"}),
+		transcriptJSONLine(t, map[string]any{
+			"type": "PLANNER_RESPONSE", "content": "",
+			"tool_calls": []any{map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "echo secret-output"}}},
+		}),
+		transcriptJSONLine(t, map[string]any{"type": "USER_INPUT", "content": "第二问"}),
+		transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "第二答"}),
+	)
+	baseline, err := ReadBaseline(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(baseline.RecentMessages) != 4 {
+		t.Fatalf("recent messages = %+v, want 4", baseline.RecentMessages)
+	}
+	want := []struct {
+		role string
+		text string
+	}{
+		{"user", "第一问"},
+		{"assistant", "第一答"},
+		{"user", "第二问"},
+		{"assistant", "第二答"},
+	}
+	for index, entry := range want {
+		message := baseline.RecentMessages[index]
+		if message.Role != entry.role || message.Text != entry.text {
+			t.Fatalf("recent message %d = %+v, want %+v", index, message, entry)
+		}
+	}
+	for _, message := range baseline.RecentMessages {
+		if strings.Contains(message.Text, "secret-output") {
+			t.Fatalf("tool payload leaked into recent messages: %+v", baseline.RecentMessages)
+		}
+	}
+	if len(baseline.PendingEvents) != 0 {
+		t.Fatalf("completed turn must not expose pending events: %+v", baseline.PendingEvents)
+	}
+}
+
+func TestReadBaselineCapsRecentMessagesAndBytes(t *testing.T) {
+	t.Run("20 message cap keeps latest", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "transcript.jsonl")
+		var lines []string
+		for index := 1; index <= 15; index++ {
+			lines = append(lines,
+				transcriptJSONLine(t, map[string]any{"type": "USER_INPUT", "content": "问-" + strconv.Itoa(index)}),
+				transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "答-" + strconv.Itoa(index)}),
+			)
+		}
+		writeTranscript(t, path, lines...)
+		baseline, err := ReadBaseline(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(baseline.RecentMessages) != maxBaselineRecentMessages {
+			t.Fatalf("recent messages = %d, want %d", len(baseline.RecentMessages), maxBaselineRecentMessages)
+		}
+		first := baseline.RecentMessages[0]
+		last := baseline.RecentMessages[len(baseline.RecentMessages)-1]
+		if first.Role != "user" || first.Text != "问-6" || last.Role != "assistant" || last.Text != "答-15" {
+			t.Fatalf("recent window = %+v .. %+v, want 问-6 .. 答-15", first, last)
+		}
+	})
+
+	t.Run("256 KiB byte budget trims oldest", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "transcript.jsonl")
+		chunk := strings.Repeat("a", 100<<10)
+		var lines []string
+		for index := 1; index <= 4; index++ {
+			lines = append(lines,
+				transcriptJSONLine(t, map[string]any{"type": "USER_INPUT", "content": "问-" + strconv.Itoa(index) + chunk}),
+				transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "答-" + strconv.Itoa(index) + chunk}),
+			)
+		}
+		writeTranscript(t, path, lines...)
+		baseline, err := ReadBaseline(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(baseline.RecentMessages) == 0 {
+			t.Fatal("byte budget must keep at least the latest message")
+		}
+		total := 0
+		for _, message := range baseline.RecentMessages {
+			total += len(message.Text)
+		}
+		if total > maxBaselineRecentBytes {
+			t.Fatalf("recent bytes = %d, want <= %d", total, maxBaselineRecentBytes)
+		}
+		last := baseline.RecentMessages[len(baseline.RecentMessages)-1]
+		if last.Role != "assistant" || !strings.HasPrefix(last.Text, "答-4") {
+			t.Fatalf("latest message was not kept: %+v", last)
+		}
+	})
+}

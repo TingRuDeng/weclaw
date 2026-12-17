@@ -211,6 +211,8 @@ export function createMobileApp(options = {}) {
     sessionProgress: [],
     sessionProgressErrors: [],
     sessionReply: "",
+    sessionMessages: [],
+    sessionLiveTurn: null,
     sessionInteractions: [],
     sessionError: "",
     sessionNotice: "",
@@ -280,6 +282,13 @@ export function createMobileApp(options = {}) {
   let sidebarMediaQuery = null;
   let sidebarMediaListener = null;
   let disposed = false;
+  let autoScrollSticky = true;
+  let programmaticSmoothScroll = false;
+  let lastScrollDistance = 0;
+  let sessionScrollAttached = false;
+  let sessionFirstSnapshot = true;
+  let liveTurnCounter = 0;
+  let localSendSeq = 0;
 
   function currentTheme() {
     let saved = "";
@@ -1842,29 +1851,58 @@ export function createMobileApp(options = {}) {
     noticeBanner.appendChild(noticeText);
     noticeBanner.appendChild(refreshButton);
     const errorBanner = el(doc, "div", { class: "error-banner", props: { hidden: true } });
-    const userBubbleList = el(doc, "div", { class: "user-bubble-list", props: { hidden: true } });
-    const progressBlock = el(doc, "details", { class: "progress-details", props: { hidden: true } });
-    const progressSummary = el(doc, "summary", { class: "progress-summary" });
-    progressSummary.appendChild(
+    const chatFeed = el(doc, "div", { class: "chat-feed" });
+    const liveTurn = el(doc, "section", { class: "live-turn", props: { hidden: true } });
+    const liveProgressBlock = el(doc, "details", { class: "progress-details", props: { hidden: true } });
+    const liveProgressSummary = el(doc, "summary", { class: "progress-summary" });
+    liveProgressSummary.appendChild(
       el(doc, "span", { class: "progress-summary-icon" }, [svgIcon(doc, "spark", { size: 15 })]),
     );
-    const progressLabel = el(doc, "span", { class: "progress-summary-label", text: "执行步骤 (0)" });
-    progressSummary.appendChild(progressLabel);
-    const progressList = el(doc, "ul", { class: "progress-list" });
-    progressBlock.appendChild(progressSummary);
-    progressBlock.appendChild(progressList);
-    const replyBlock = el(doc, "div", { class: "reply-block" });
-    const replyBody = el(doc, "div", { class: "reply-body" });
-    replyBlock.appendChild(replyBody);
+    const liveProgressLabel = el(doc, "span", { class: "progress-summary-label", text: "执行步骤 (0)" });
+    liveProgressSummary.appendChild(liveProgressLabel);
+    const liveProgressList = el(doc, "ul", { class: "progress-list" });
+    liveProgressBlock.appendChild(liveProgressSummary);
+    liveProgressBlock.appendChild(liveProgressList);
+    const thinkingRow = el(doc, "div", { class: "thinking-indicator thinking-row", props: { hidden: true } });
+    thinkingRow.appendChild(el(doc, "span", { class: "thinking-dot pulse-dot" }));
+    const thinkingText = el(doc, "span", { class: "thinking-text", text: "等待响应…" });
+    thinkingRow.appendChild(thinkingText);
+    const liveReplyBody = el(doc, "div", { class: "live-reply-body reply-body", props: { hidden: true } });
+    liveTurn.appendChild(liveProgressBlock);
+    liveTurn.appendChild(thinkingRow);
+    liveTurn.appendChild(liveReplyBody);
+    liveProgressBlock.addEventListener("toggle", () => {
+      if (!state.sessionLiveTurn || !state.sessionLiveTurn.active) {
+        return;
+      }
+      if (liveProgressBlock.open === screenRefs.liveProgressProgrammaticOpen) {
+        return;
+      }
+      state.sessionLiveTurn.userToggledProgress = Boolean(liveProgressBlock.open);
+      screenRefs.liveProgressProgrammaticOpen = Boolean(liveProgressBlock.open);
+    });
 
     const stream = el(doc, "div", { class: "session-stream" });
     stream.appendChild(awaitBanner);
     stream.appendChild(syncWarning);
     stream.appendChild(noticeBanner);
     stream.appendChild(errorBanner);
-    stream.appendChild(userBubbleList);
-    stream.appendChild(progressBlock);
-    stream.appendChild(replyBlock);
+    stream.appendChild(chatFeed);
+    stream.appendChild(liveTurn);
+
+    const scrollBottomButton = el(doc, "button", {
+      class: "scroll-bottom-btn",
+      attrs: { type: "button", "data-action": "scroll-bottom", "aria-label": "回到底部" },
+      props: { hidden: true },
+      on: {
+        click: () => {
+          autoScrollSticky = true;
+          scrollChatToBottom("smooth");
+          updateScrollBottomButton();
+        },
+      },
+    });
+    scrollBottomButton.appendChild(svgIcon(doc, "arrow-down", { size: 18 }));
 
     const dock = el(doc, "div", { class: "session-dock" });
     const interactionsArea = el(doc, "div", { class: "interactions-area" });
@@ -1875,12 +1913,13 @@ export function createMobileApp(options = {}) {
         placeholder: "输入消息…",
         value: state.composerText || "",
       },
-      attrs: { "aria-label": "消息输入" },
+      attrs: { "aria-label": "消息输入", enterkeyhint: "send" },
     });
     composerInput.addEventListener("input", (event) => {
       const value = String((event && event.target && event.target.value) || "");
       state.composerText = value;
       autoGrowTextarea(event && event.target ? event.target : composerInput);
+      updateComposerControls();
     });
     const stopButton = el(doc, "button", {
       class: "composer-stop",
@@ -1894,7 +1933,11 @@ export function createMobileApp(options = {}) {
       attrs: { type: "button", "data-action": "send", "aria-label": "发送" },
       on: { click: () => void sendMessage() },
     });
-    sendButton.appendChild(svgIcon(doc, "arrow-up", { size: 18 }));
+    const sendIconWrap = el(doc, "span", { class: "send-icon" });
+    sendIconWrap.appendChild(svgIcon(doc, "arrow-up", { size: 18 }));
+    const sendSpinner = el(doc, "span", { class: "send-spinner", props: { hidden: true } });
+    sendButton.appendChild(sendIconWrap);
+    sendButton.appendChild(sendSpinner);
     composer.appendChild(composerInput);
     composer.appendChild(stopButton);
     composer.appendChild(sendButton);
@@ -1902,6 +1945,7 @@ export function createMobileApp(options = {}) {
     dock.appendChild(composer);
     section.appendChild(top);
     section.appendChild(stream);
+    section.appendChild(scrollBottomButton);
     section.appendChild(dock);
     refs.main.appendChild(section);
     screenRefs = {
@@ -1920,21 +1964,30 @@ export function createMobileApp(options = {}) {
       noticeText,
       refreshButton,
       errorBanner,
-      userBubbleList,
-      userBubbleSignature: "",
-      progressBlock,
-      progressSummary,
-      progressLabel,
-      progressSignature: "",
-      progressList,
-      replyBlock,
-      replyBody,
+      chatFeed,
+      feedNodes: new Map(),
+      liveTurn,
+      liveProgressBlock,
+      liveProgressSummary,
+      liveProgressLabel,
+      liveProgressSignature: "",
+      liveProgressProgrammaticOpen: null,
+      liveProgressList,
+      liveReplyBody,
+      liveReplySignature: "",
+      thinkingRow,
+      thinkingText,
+      scrollBottomButton,
       interactionsArea,
       dock,
       composerInput,
       sendButton,
+      sendIconWrap,
+      sendSpinner,
     };
     autoGrowTextarea(composerInput);
+    updateComposerControls();
+    attachSessionScrollListener();
     updateSidebarToggles();
   }
 
@@ -1972,6 +2025,616 @@ export function createMobileApp(options = {}) {
       return "approval";
     }
     return "user_input";
+  }
+
+  function markdownRenderOptions() {
+    return {
+      copyText: (text) => {
+        if (typeof globalThis.navigator?.clipboard?.writeText === "function") {
+          return globalThis.navigator.clipboard.writeText(text);
+        }
+        return Promise.resolve();
+      },
+    };
+  }
+
+  function normalizeSessionMessage(raw, index) {
+    const item = raw && typeof raw === "object" ? raw : {};
+    const role = item.role === "user" ? "user" : "assistant";
+    const text = typeof item.text === "string" ? item.text : "";
+    if (!text.trim()) {
+      return null;
+    }
+    const id = item.id !== undefined && item.id !== null ? String(item.id).trim() : "";
+    return {
+      id,
+      key: id ? `msg-${id}` : `msg-${index}-${role}-${text.slice(0, 24)}`,
+      role,
+      text,
+      turnId: item.turnId ? String(item.turnId) : "",
+      progress: [],
+      progressErrors: [],
+    };
+  }
+
+  function createLiveTurn(options = {}) {
+    liveTurnCounter += 1;
+    const progress = Array.isArray(options.progress) ? options.progress.map(String) : [];
+    const progressErrors = Array.isArray(options.progressErrors)
+      ? progress.map((_, index) => Boolean(options.progressErrors[index]))
+      : progress.map(() => false);
+    return {
+      active: true,
+      key: `live-${liveTurnCounter}`,
+      turnId: String(options.turnId || ""),
+      phase: options.phase || "accepted",
+      progress,
+      progressErrors,
+      reply: String(options.reply || ""),
+      userToggledProgress: null,
+      userKey: options.userKey ? String(options.userKey) : "",
+      userText: options.userText ? String(options.userText) : "",
+      anchorAssistantText:
+        options.anchorAssistantText !== undefined ? String(options.anchorAssistantText) : "",
+      anchorAssistantKey: options.anchorAssistantKey ? String(options.anchorAssistantKey) : "",
+      anchorAssistantId: options.anchorAssistantId ? String(options.anchorAssistantId) : "",
+      anchorCount:
+        options.anchorCount !== undefined && Number.isFinite(Number(options.anchorCount))
+          ? Number(options.anchorCount)
+          : null,
+      sendSeq: Number.isFinite(Number(options.sendSeq)) ? Number(options.sendSeq) : 0,
+    };
+  }
+
+  function updateLocalUserMessage(key, patch) {
+    if (!key || !state.sessionMessages.length) {
+      return false;
+    }
+    let changed = false;
+    const messages = state.sessionMessages.map((message) => {
+      if (!message || message.key !== key) {
+        return message;
+      }
+      changed = true;
+      return { ...message, ...patch };
+    });
+    if (changed) {
+      state.sessionMessages = messages;
+    }
+    return changed;
+  }
+
+  function markLiveLocalUserLinked(live, turnId) {
+    if (!live) {
+      return;
+    }
+    const patch = { linked: true };
+    const resolvedTurnId = String(turnId || live.turnId || "").trim();
+    if (resolvedTurnId) {
+      patch.turnId = resolvedTurnId;
+    }
+    if (live.userKey && updateLocalUserMessage(live.userKey, patch)) {
+      return;
+    }
+    const userText = String(live.userText || "").trim();
+    if (!userText) {
+      return;
+    }
+    for (let index = state.sessionMessages.length - 1; index >= 0; index -= 1) {
+      const message = state.sessionMessages[index];
+      if (
+        message &&
+        message.local &&
+        message.role === "user" &&
+        String(message.text || "").trim() === userText
+      ) {
+        updateLocalUserMessage(message.key, patch);
+        return;
+      }
+    }
+  }
+
+  function findAssistantIndexByTurnId(messages, turnId) {
+    const target = String(turnId || "").trim();
+    if (!target) {
+      return -1;
+    }
+    return messages.findIndex(
+      (message) =>
+        message &&
+        message.role === "assistant" &&
+        String(message.turnId || "").trim() === target,
+    );
+  }
+
+  function findAssistantAnchorIndex(messages, local) {
+    const anchorKey = String(local.anchorAssistantKey || "");
+    if (anchorKey) {
+      const index = messages.findIndex(
+        (message) => message && message.role === "assistant" && message.key === anchorKey,
+      );
+      if (index >= 0) {
+        return index;
+      }
+    }
+    const anchorId = String(local.anchorAssistantId || "");
+    if (anchorId) {
+      const index = messages.findIndex(
+        (message) => message && message.role === "assistant" && String(message.id || "") === anchorId,
+      );
+      if (index >= 0) {
+        return index;
+      }
+    }
+    const anchorText = String(local.anchorAssistantText || "");
+    if (anchorText) {
+      for (let index = messages.length - 1; index >= 0; index -= 1) {
+        const message = messages[index];
+        if (
+          message &&
+          message.role === "assistant" &&
+          String(message.text || "") === anchorText
+        ) {
+          return index;
+        }
+      }
+    }
+    return -1;
+  }
+
+  function findNewAssistantIndexForLocal(messages, local, hasSnapshotMessages, latestReply) {
+    const sameTurn = findAssistantIndexByTurnId(messages, local.turnId);
+    if (sameTurn >= 0) {
+      return sameTurn;
+    }
+    const anchorText = String(local.anchorAssistantText || "");
+    if (!hasSnapshotMessages) {
+      const latest = typeof latestReply === "string" ? latestReply : "";
+      if (latest.trim() && latest !== anchorText) {
+        const index = messages.findIndex(
+          (message) =>
+            message &&
+            message.role === "assistant" &&
+            String(message.text || "") === latest,
+        );
+        if (index >= 0) {
+          return index;
+        }
+      }
+      return -1;
+    }
+    const anchorIndex = findAssistantAnchorIndex(messages, local);
+    if (anchorIndex >= 0) {
+      for (let index = anchorIndex + 1; index < messages.length; index += 1) {
+        if (messages[index] && messages[index].role === "assistant") {
+          return index;
+        }
+      }
+      return -1;
+    }
+    if (!anchorText) {
+      return messages.findIndex((message) => message && message.role === "assistant");
+    }
+    return messages.findIndex(
+      (message) =>
+        message &&
+        message.role === "assistant" &&
+        String(message.text || "") !== anchorText,
+    );
+  }
+
+  function matchedUserMessageIndex(messages, live) {
+    const userKey = String((live && live.userKey) || "");
+    if (userKey) {
+      const index = messages.findIndex(
+        (message) => message && message.role === "user" && message.key === userKey,
+      );
+      if (index >= 0) {
+        return index;
+      }
+    }
+    const userText = String((live && live.userText) || "").trim();
+    if (userText) {
+      for (let index = messages.length - 1; index >= 0; index -= 1) {
+        const message = messages[index];
+        if (message && message.role === "user" && String(message.text || "").trim() === userText) {
+          return index;
+        }
+      }
+    }
+    return -1;
+  }
+
+  function snapshotConfirmsAcceptedTurn(live, messages, hasSnapshotMessages, latestReply) {
+    if (!live) {
+      return false;
+    }
+    const turnId = String(live.turnId || "").trim();
+    if (
+      turnId &&
+      messages.some(
+        (message) =>
+          message &&
+          message.role === "assistant" &&
+          String(message.turnId || "").trim() === turnId,
+      )
+    ) {
+      return true;
+    }
+    const userIndex = matchedUserMessageIndex(messages, live);
+    if (userIndex >= 0) {
+      for (let index = userIndex + 1; index < messages.length; index += 1) {
+        const message = messages[index];
+        if (message && message.role === "assistant") {
+          return true;
+        }
+      }
+    }
+    if (!hasSnapshotMessages) {
+      const latest = typeof latestReply === "string" ? latestReply.trim() : "";
+      return Boolean(latest) && latest !== String(live.anchorAssistantText || "").trim();
+    }
+    return false;
+  }
+
+  function ensureFeedProgressElements(record) {
+    if (record.progressDetails) {
+      return;
+    }
+    const details = el(doc, "details", { class: "progress-details", props: { open: false } });
+    const summary = el(doc, "summary", { class: "progress-summary" });
+    summary.appendChild(
+      el(doc, "span", { class: "progress-summary-icon" }, [svgIcon(doc, "spark", { size: 15 })]),
+    );
+    record.progressSummaryLabel = el(doc, "span", { class: "progress-summary-label" });
+    summary.appendChild(record.progressSummaryLabel);
+    record.progressList = el(doc, "ul", { class: "progress-list" });
+    details.appendChild(summary);
+    details.appendChild(record.progressList);
+    record.progressDetails = details;
+    record.node.appendChild(details);
+  }
+
+  function createFeedMessageRecord(message) {
+    if (message.role === "user") {
+      const node = el(doc, "div", { class: "chat-turn user-turn" });
+      const bubble = el(doc, "div", { class: "user-bubble", text: "" });
+      node.appendChild(bubble);
+      return { role: "user", node, bubble };
+    }
+    const node = el(doc, "div", { class: "chat-turn assistant-turn" });
+    const record = {
+      role: "assistant",
+      node,
+      progressDetails: null,
+      progressSummaryLabel: null,
+      progressList: null,
+      progressSignature: "",
+      replyBlock: null,
+      replyBody: null,
+    };
+    if (Array.isArray(message.progress) && message.progress.length > 0) {
+      ensureFeedProgressElements(record);
+    }
+    record.replyBlock = el(doc, "div", { class: "reply-block" });
+    record.replyBody = el(doc, "div", { class: "reply-body" });
+    record.replyBlock.appendChild(record.replyBody);
+    node.appendChild(record.replyBlock);
+    return record;
+  }
+
+  function updateFeedMessageRecord(record, message) {
+    if (message.role === "user") {
+      const text = String(message.text || "");
+      if (record.bubble.textContent !== text) {
+        record.bubble.textContent = text;
+      }
+      return;
+    }
+    const progress = Array.isArray(message.progress) ? message.progress.map(String) : [];
+    const progressErrors = Array.isArray(message.progressErrors) ? message.progressErrors : [];
+    if (progress.length > 0) {
+      ensureFeedProgressElements(record);
+      const progressSignature = `${progress.length}\n${progress
+        .map((text, index) => `${progressErrors[index] ? "1" : "0"}:${text}`)
+        .join("\n")}`;
+      if (record.progressSignature !== progressSignature) {
+        record.progressSignature = progressSignature;
+        record.progressSummaryLabel.textContent = `已完成 · ${progress.length} 个步骤`;
+        replaceChildren(
+          doc,
+          record.progressList,
+          progress.map((text, index) =>
+            el(doc, "li", {
+              class: progressErrors[index] ? "progress-error" : "",
+              text,
+            }),
+          ),
+        );
+      }
+    }
+    const text = String(message.text || "");
+    if (!record.replyBlock) {
+      record.replyBlock = el(doc, "div", { class: "reply-block" });
+      record.replyBody = el(doc, "div", { class: "reply-body" });
+      record.replyBlock.appendChild(record.replyBody);
+      record.node.appendChild(record.replyBlock);
+    }
+    if (record.replyBody._mdSignature !== text) {
+      record.replyBody._mdSignature = text;
+      const markdownNode = text.trim()
+        ? renderMarkdown(doc, text, markdownRenderOptions())
+        : null;
+      if (markdownNode) {
+        markdownNode._mdSignature = text;
+      }
+      replaceChildren(
+        doc,
+        record.replyBody,
+        markdownNode ? [markdownNode] : [],
+      );
+    }
+  }
+
+  function syncFeedChildren(desired) {
+    const parent = screenRefs.chatFeed;
+    const current = Array.isArray(parent.childNodes) ? [...parent.childNodes] : [];
+    let prefixMatches = true;
+    const shared = Math.min(current.length, desired.length);
+    for (let index = 0; index < shared; index += 1) {
+      if (current[index] !== desired[index]) {
+        prefixMatches = false;
+        break;
+      }
+    }
+    if (prefixMatches && desired.length >= current.length) {
+      for (let index = current.length; index < desired.length; index += 1) {
+        parent.appendChild(desired[index]);
+      }
+      return;
+    }
+    if (prefixMatches && desired.length < current.length) {
+      for (let index = current.length - 1; index >= desired.length; index -= 1) {
+        if (current[index].parentNode === parent) {
+          parent.removeChild(current[index]);
+        }
+      }
+      return;
+    }
+    replaceChildren(doc, parent, desired);
+  }
+
+  function updateChatFeed() {
+    if (!screenRefs || !screenRefs.chatFeed) {
+      return;
+    }
+    const messages = Array.isArray(state.sessionMessages) ? state.sessionMessages : [];
+    const desired = [];
+    const aliveKeys = new Set();
+    for (const message of messages) {
+      if (!message || !message.key) {
+        continue;
+      }
+      aliveKeys.add(message.key);
+      let record = screenRefs.feedNodes.get(message.key);
+      if (!record || record.role !== message.role) {
+        record = createFeedMessageRecord(message);
+        screenRefs.feedNodes.set(message.key, record);
+      }
+      updateFeedMessageRecord(record, message);
+      desired.push(record.node);
+    }
+    for (const key of [...screenRefs.feedNodes.keys()]) {
+      if (!aliveKeys.has(key)) {
+        screenRefs.feedNodes.delete(key);
+      }
+    }
+    syncFeedChildren(desired);
+  }
+
+  function liveProgressLabelText(live) {
+    const progress = Array.isArray(live.progress) ? live.progress : [];
+    if (progress.length === 0) {
+      return "";
+    }
+    const latest = String(progress[progress.length - 1] || "");
+    return `${latest} (${progress.length})`;
+  }
+
+  function updateLiveTurnUI() {
+    if (!screenRefs || !screenRefs.liveTurn) {
+      return;
+    }
+    const live = state.sessionLiveTurn;
+    if (!live || !live.active) {
+      screenRefs.liveTurn.hidden = true;
+      screenRefs.liveProgressBlock.hidden = true;
+      screenRefs.liveReplyBody.hidden = true;
+      screenRefs.thinkingRow.hidden = true;
+      return;
+    }
+    screenRefs.liveTurn.hidden = false;
+    const progress = Array.isArray(live.progress) ? live.progress.map(String) : [];
+    const errors = Array.isArray(live.progressErrors) ? live.progressErrors : [];
+    const hasProgress = progress.length > 0;
+    screenRefs.liveProgressBlock.hidden = !hasProgress;
+    if (hasProgress) {
+      const signature = `${live.phase}\n${progress.length}\n${progress
+        .map((text, index) => `${errors[index] ? "1" : "0"}:${text}`)
+        .join("\n")}`;
+      if (screenRefs.liveProgressSignature !== signature) {
+        screenRefs.liveProgressSignature = signature;
+        screenRefs.liveProgressLabel.textContent = liveProgressLabelText(live);
+        replaceChildren(
+          doc,
+          screenRefs.liveProgressList,
+          progress.map((text, index) =>
+            el(doc, "li", { class: errors[index] ? "progress-error" : "", text }),
+          ),
+        );
+      }
+      const shouldOpen =
+        live.userToggledProgress !== null ? Boolean(live.userToggledProgress) : true;
+      if (screenRefs.liveProgressBlock.open !== shouldOpen) {
+        screenRefs.liveProgressBlock.open = shouldOpen;
+      }
+      screenRefs.liveProgressProgrammaticOpen = shouldOpen;
+    } else {
+      if (screenRefs.liveProgressSignature !== "") {
+        screenRefs.liveProgressSignature = "";
+        screenRefs.liveProgressLabel.textContent = "执行步骤 (0)";
+        replaceChildren(doc, screenRefs.liveProgressList, []);
+      }
+    }
+    const reply = String(live.reply || "");
+    if (reply.trim()) {
+      screenRefs.liveReplyBody.hidden = false;
+      if (screenRefs.liveReplySignature !== reply) {
+        screenRefs.liveReplySignature = reply;
+        screenRefs.liveReplyBody._mdSignature = reply;
+        const markdownNode = renderMarkdown(doc, reply, markdownRenderOptions());
+        markdownNode._mdSignature = reply;
+        replaceChildren(
+          doc,
+          screenRefs.liveReplyBody,
+          [markdownNode],
+        );
+      }
+    } else {
+      screenRefs.liveReplyBody.hidden = true;
+      if (screenRefs.liveReplySignature !== "") {
+        screenRefs.liveReplySignature = "";
+        screenRefs.liveReplyBody._mdSignature = "";
+        replaceChildren(doc, screenRefs.liveReplyBody, []);
+      }
+    }
+    const showThinking = !hasProgress && !reply.trim();
+    screenRefs.thinkingRow.hidden = !showThinking;
+    if (showThinking) {
+      screenRefs.thinkingText.textContent = live.phase === "accepted" ? "等待响应…" : "正在思考…";
+    }
+  }
+
+  function updateComposerControls() {
+    if (!screenRefs || screenRefs.screen !== "session") {
+      return;
+    }
+    const session = state.session || {};
+    const locked = Boolean(session.awaitDesktop || session.attention === "await_desktop");
+    screenRefs.composerInput.disabled = locked;
+    screenRefs.composerInput.placeholder = locked ? "等待桌面端处理，输入已锁定" : "输入消息…";
+    const hasText = Boolean(String(state.composerText || "").trim());
+    screenRefs.sendButton.disabled = locked || state.composerBusy || !hasText;
+    const sendLabel = state.composerBusy
+      ? "发送中"
+      : state.sessionKind === "codex" && String(session.state || "").toLowerCase() === "running"
+        ? "Steer"
+        : "发送";
+    screenRefs.sendButton.setAttribute("aria-label", sendLabel);
+    screenRefs.sendButton.className = state.composerBusy ? "composer-send busy" : "composer-send";
+    if (screenRefs.sendIconWrap) {
+      screenRefs.sendIconWrap.hidden = Boolean(state.composerBusy);
+    }
+    if (screenRefs.sendSpinner) {
+      screenRefs.sendSpinner.hidden = !state.composerBusy;
+    }
+  }
+
+  function scrollViewportMetrics() {
+    const docEl = doc && doc.documentElement;
+    const body = doc && doc.body;
+    const scrollHeight = Math.max(
+      Number(docEl && docEl.scrollHeight) || 0,
+      Number(body && body.scrollHeight) || 0,
+    );
+    const clientHeight =
+      Number(docEl && docEl.clientHeight) || Number(win && win.innerHeight) || 0;
+    const scrollTop =
+      Number(win && win.scrollY) ||
+      Number(docEl && docEl.scrollTop) ||
+      Number(body && body.scrollTop) ||
+      0;
+    return { scrollHeight, clientHeight, scrollTop };
+  }
+
+  function distanceFromBottom() {
+    const { scrollHeight, clientHeight, scrollTop } = scrollViewportMetrics();
+    return Math.max(0, scrollHeight - clientHeight - scrollTop);
+  }
+
+  function scrollChatToBottom(behavior = "auto") {
+    const { scrollHeight, clientHeight } = scrollViewportMetrics();
+    const top = Math.max(0, scrollHeight - clientHeight);
+    if (behavior === "smooth") {
+      programmaticSmoothScroll = true;
+      lastScrollDistance = distanceFromBottom();
+    }
+    if (win && typeof win.scrollTo === "function") {
+      try {
+        win.scrollTo({ top, behavior });
+        return;
+      } catch {
+        try {
+          win.scrollTo(0, top);
+          return;
+        } catch {
+          // 回退到直接设置滚动位置。
+        }
+      }
+    }
+    const docEl = doc && doc.documentElement;
+    if (docEl) {
+      docEl.scrollTop = top;
+    }
+  }
+
+  function updateScrollBottomButton() {
+    if (!screenRefs || !screenRefs.scrollBottomButton) {
+      return;
+    }
+    const distance = distanceFromBottom();
+    screenRefs.scrollBottomButton.hidden = autoScrollSticky || distance <= 96;
+  }
+
+  function handleWindowScroll() {
+    if (disposed || state.screen !== "session") {
+      return;
+    }
+    const distance = distanceFromBottom();
+    if (programmaticSmoothScroll) {
+      if (distance <= 96) {
+        programmaticSmoothScroll = false;
+        autoScrollSticky = true;
+      } else if (distance > lastScrollDistance + 96) {
+        // 平滑回底途中用户主动上翻时立即交还控制。
+        programmaticSmoothScroll = false;
+        autoScrollSticky = false;
+      }
+      lastScrollDistance = distance;
+      updateScrollBottomButton();
+      return;
+    }
+    lastScrollDistance = distance;
+    autoScrollSticky = distance <= 96;
+    updateScrollBottomButton();
+  }
+
+  function attachSessionScrollListener() {
+    if (sessionScrollAttached || disposed || !win || typeof win.addEventListener !== "function") {
+      return;
+    }
+    win.addEventListener("scroll", handleWindowScroll, { passive: true });
+    sessionScrollAttached = true;
+  }
+
+  function detachSessionScrollListener() {
+    if (!sessionScrollAttached) {
+      return;
+    }
+    if (win && typeof win.removeEventListener === "function") {
+      win.removeEventListener("scroll", handleWindowScroll);
+    }
+    sessionScrollAttached = false;
   }
 
   function updateSessionUI() {
@@ -2048,73 +2711,10 @@ export function createMobileApp(options = {}) {
     screenRefs.errorBanner.textContent = state.sessionError || "";
     screenRefs.errorBanner.hidden = !state.sessionError;
 
-    const sentSignature = state.sessionSentMessages.join("\u0000");
-    if (screenRefs.userBubbleSignature !== sentSignature) {
-      screenRefs.userBubbleSignature = sentSignature;
-      replaceChildren(
-        doc,
-        screenRefs.userBubbleList,
-        state.sessionSentMessages.map((text) => el(doc, "div", { class: "user-bubble", text })),
-      );
-    }
-    screenRefs.userBubbleList.hidden = state.sessionSentMessages.length === 0;
-
-    const progressCount = state.sessionProgress.length;
-    const progressSignature =
-      progressCount === 0
-        ? ""
-        : `${progressCount}\n${state.sessionProgress
-            .map((text, index) => `${state.sessionProgressErrors[index] ? "1" : "0"}:${text}`)
-            .join("\n")}`;
-    if (progressCount === 0) {
-      screenRefs.progressBlock.hidden = true;
-      screenRefs.progressLabel.textContent = "执行步骤 (0)";
-      if (screenRefs.progressSignature !== "") {
-        screenRefs.progressSignature = "";
-        replaceChildren(doc, screenRefs.progressList, []);
-      }
-    } else {
-      screenRefs.progressBlock.hidden = false;
-      screenRefs.progressLabel.textContent = `执行步骤 (${progressCount})`;
-      if (screenRefs.progressSignature !== progressSignature) {
-        screenRefs.progressSignature = progressSignature;
-        replaceChildren(
-          doc,
-          screenRefs.progressList,
-          state.sessionProgress.map((text, index) =>
-            el(doc, "li", {
-              class: state.sessionProgressErrors[index] ? "progress-error" : "",
-              text,
-            }),
-          ),
-        );
-      }
-    }
-    if (String(state.sessionReply || "").trim()) {
-      replaceChildren(doc, screenRefs.replyBody, [
-        renderMarkdown(doc, state.sessionReply, {
-          copyText: (text) => {
-            if (typeof globalThis.navigator?.clipboard?.writeText === "function") {
-              return globalThis.navigator.clipboard.writeText(text);
-            }
-            return Promise.resolve();
-          },
-        }),
-      ]);
-    } else {
-      replaceChildren(doc, screenRefs.replyBody, [
-        el(doc, "p", { class: "empty-hint", text: "暂无回复" }),
-      ]);
-    }
-    screenRefs.composerInput.disabled = locked;
-    screenRefs.composerInput.placeholder = locked ? "等待桌面端处理，输入已锁定" : "输入消息…";
-    screenRefs.sendButton.disabled = locked || state.composerBusy;
-    const sendLabel = state.composerBusy
-      ? "发送中"
-      : state.sessionKind === "codex" && String(session.state || "").toLowerCase() === "running"
-        ? "Steer"
-        : "发送";
-    screenRefs.sendButton.setAttribute("aria-label", sendLabel);
+    updateChatFeed();
+    updateLiveTurnUI();
+    updateComposerControls();
+    updateScrollBottomButton();
   }
 
   function createInteractionCard(interaction) {
@@ -2390,7 +2990,7 @@ export function createMobileApp(options = {}) {
     const controller = new AbortController();
     sessionControllers.add(controller);
     try {
-      await client.request(
+      const res = await client.request(
         `/mobile/v1/sessions/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/messages`,
         { method: "POST", body: { text, clientMessageId }, signal: controller.signal },
       );
@@ -2404,7 +3004,70 @@ export function createMobileApp(options = {}) {
         textarea.value = "";
         autoGrowTextarea(textarea);
       }
+      const isSteer =
+        state.sessionKind === "codex" &&
+        state.sessionLiveTurn &&
+        state.sessionLiveTurn.active;
+      const existingMessages = Array.isArray(state.sessionMessages) ? state.sessionMessages : [];
+      let lastAssistant = null;
+      for (let index = existingMessages.length - 1; index >= 0; index -= 1) {
+        const message = existingMessages[index];
+        if (message && message.role === "assistant") {
+          lastAssistant = message;
+          break;
+        }
+      }
+      const responseTurnId = String((res && res.turnId) || "");
+      const anchorAssistantText = lastAssistant ? String(lastAssistant.text || "") : "";
+      const anchorAssistantKey = lastAssistant ? String(lastAssistant.key || "") : "";
+      const anchorAssistantId = lastAssistant ? String(lastAssistant.id || "") : "";
+      const anchorCount = existingMessages.length;
+      const sendSeq = ++localSendSeq;
+      const userMessage = {
+        key: `local-${clientMessageId}`,
+        role: "user",
+        text,
+        local: true,
+        turnId: responseTurnId || (isSteer ? String(state.sessionLiveTurn.turnId || "") : ""),
+        anchorAssistantText,
+        anchorAssistantKey,
+        anchorAssistantId,
+        anchorCount,
+        sendSeq,
+        linked: false,
+      };
+      if (isSteer) {
+        state.sessionMessages = [...state.sessionMessages, userMessage];
+        const live = state.sessionLiveTurn;
+        const hint = "已发送补充指令";
+        live.progress = [...(Array.isArray(live.progress) ? live.progress : []), hint];
+        live.progressErrors = [
+          ...(Array.isArray(live.progressErrors) ? live.progressErrors : []),
+          false,
+        ];
+        state.sessionProgress = [...live.progress];
+        state.sessionProgressErrors = [...live.progressErrors];
+      } else {
+        state.sessionMessages = [...state.sessionMessages, userMessage];
+        state.sessionLiveTurn = createLiveTurn({
+          turnId: responseTurnId,
+          phase: "accepted",
+          userKey: userMessage.key,
+          userText: text,
+          anchorAssistantText,
+          anchorAssistantKey,
+          anchorAssistantId,
+          anchorCount,
+          sendSeq,
+        });
+        state.sessionProgress = [];
+        state.sessionProgressErrors = [];
+        state.sessionReply = "";
+      }
+      autoScrollSticky = true;
       updateSessionUI();
+      scrollChatToBottom("smooth");
+      updateScrollBottomButton();
     } catch (error) {
       if (controller.signal.aborted || gen !== sessionGeneration || state.sessionKey !== key) {
         return;
@@ -2539,6 +3202,8 @@ export function createMobileApp(options = {}) {
     state.sessionProgress = [];
     state.sessionProgressErrors = [];
     state.sessionReply = "";
+    state.sessionMessages = [];
+    state.sessionLiveTurn = null;
     state.sessionInteractions = [];
     state.sessionError = "";
     state.sessionNotice = "";
@@ -2561,6 +3226,9 @@ export function createMobileApp(options = {}) {
       detailError: "",
     };
     state.confirmInterrupt = { open: false, busy: false, error: "" };
+    autoScrollSticky = true;
+    sessionFirstSnapshot = true;
+    localSendSeq = 0;
   }
 
   function applySessionSnapshot(snapshot) {
@@ -2571,9 +3239,162 @@ export function createMobileApp(options = {}) {
       capabilities: normalizeCapabilities(data.capabilities),
       awaitDesktop: Boolean(data.awaitDesktop || data.attention === "await_desktop"),
     };
+    const snapshotMessages = Array.isArray(data.messages) ? data.messages : [];
+    let nextMessages = [];
+    if (snapshotMessages.length > 0) {
+      nextMessages = snapshotMessages
+        .map((message, index) => normalizeSessionMessage(message, index))
+        .filter(Boolean);
+    } else if (typeof data.latestReply === "string" && data.latestReply.trim()) {
+      nextMessages = [
+        {
+          key: "snapshot-latest-reply",
+          role: "assistant",
+          text: data.latestReply,
+          turnId: "",
+          progress: [],
+          progressErrors: [],
+        },
+      ];
+    }
+    const previousMessages = Array.isArray(state.sessionMessages) ? state.sessionMessages : [];
+    const pendingLocalUsers = previousMessages.filter(
+      (message) => message && message.local && message.role === "user",
+    );
+    if (pendingLocalUsers.length > 0) {
+      const counts = new Map();
+      for (const message of nextMessages) {
+        if (message.role !== "user") {
+          continue;
+        }
+        const key = String(message.text || "");
+        counts.set(key, (counts.get(key) || 0) + 1);
+      }
+      const unmatched = [];
+      for (const message of pendingLocalUsers) {
+        const key = String(message.text || "");
+        const count = counts.get(key) || 0;
+        if (count > 0) {
+          counts.set(key, count - 1);
+          continue;
+        }
+        unmatched.push(message);
+      }
+      unmatched.sort(
+        (left, right) => Number(left.sendSeq || 0) - Number(right.sendSeq || 0),
+      );
+      for (const local of unmatched) {
+        const sameTurnIndex = findAssistantIndexByTurnId(nextMessages, local.turnId);
+        let insertIndex = sameTurnIndex;
+        let confirmed = sameTurnIndex >= 0;
+        if (insertIndex < 0) {
+          insertIndex = findNewAssistantIndexForLocal(
+            nextMessages,
+            local,
+            snapshotMessages.length > 0,
+            data.latestReply,
+          );
+          if (insertIndex >= 0) {
+            confirmed = true;
+          }
+        }
+        const candidate = confirmed ? { ...local, linked: true } : local;
+        if (insertIndex >= 0) {
+          nextMessages = [
+            ...nextMessages.slice(0, insertIndex),
+            candidate,
+            ...nextMessages.slice(insertIndex),
+          ];
+        } else {
+          nextMessages = [...nextMessages, candidate];
+        }
+      }
+    }
+    state.sessionMessages = nextMessages;
     state.sessionProgress = Array.isArray(data.progress) ? data.progress.map(String) : [];
     state.sessionProgressErrors = state.sessionProgress.map(() => false);
-    state.sessionReply = typeof data.latestReply === "string" ? data.latestReply : "";
+    if (typeof data.latestReply === "string") {
+      state.sessionReply = data.latestReply;
+    } else {
+      const lastAssistant = [...nextMessages]
+        .reverse()
+        .find((message) => message.role === "assistant" && String(message.text || "").trim());
+      state.sessionReply = lastAssistant ? lastAssistant.text : "";
+    }
+    const snapshotState = String(state.session.state || "").toLowerCase();
+    const activeSnapshot = snapshotState === "running" || snapshotState === "cancelling";
+    const previousLive = state.sessionLiveTurn;
+    if (activeSnapshot) {
+      const phase = snapshotState === "cancelling" ? "cancelling" : "running";
+      if (previousLive && previousLive.active) {
+        previousLive.phase = phase;
+        if (data.activeTurnId) {
+          previousLive.turnId = String(data.activeTurnId);
+          if (previousLive.userKey) {
+            updateLocalUserMessage(previousLive.userKey, {
+              turnId: String(data.activeTurnId),
+            });
+          }
+        }
+        if (state.sessionProgress.length > 0 || !Array.isArray(previousLive.progress)) {
+          previousLive.progress = [...state.sessionProgress];
+          previousLive.progressErrors = state.sessionProgress.map(() => false);
+        }
+        previousLive.active = true;
+        state.sessionLiveTurn = previousLive;
+      } else {
+        state.sessionLiveTurn = createLiveTurn({
+          turnId: data.activeTurnId || "",
+          phase,
+          progress: state.sessionProgress,
+        });
+      }
+    } else {
+      const hasActiveLive = Boolean(previousLive && previousLive.active);
+      const staleAcceptedIdle =
+        hasActiveLive &&
+        previousLive.phase === "accepted" &&
+        snapshotState === "idle" &&
+        !snapshotConfirmsAcceptedTurn(
+          previousLive,
+          nextMessages,
+          snapshotMessages.length > 0,
+          data.latestReply,
+        );
+      if (staleAcceptedIdle) {
+        state.sessionLiveTurn = previousLive;
+      } else {
+        const clearingLive = hasActiveLive ? previousLive : null;
+        state.sessionLiveTurn = null;
+        if (clearingLive) {
+          markLiveLocalUserLinked(clearingLive, clearingLive.turnId || "");
+          const replyText = String(clearingLive.reply || "").trim();
+          const hasMatchingAssistant =
+            replyText &&
+            nextMessages.some(
+              (message) =>
+                message.role === "assistant" && String(message.text || "").trim() === replyText,
+            );
+          if (replyText && !hasMatchingAssistant) {
+            state.sessionMessages = [
+              ...state.sessionMessages,
+              {
+                key: `settled-${clearingLive.key}`,
+                role: "assistant",
+                text: clearingLive.reply,
+                turnId: clearingLive.turnId || "",
+                progress: Array.isArray(clearingLive.progress)
+                  ? [...clearingLive.progress]
+                  : [],
+                progressErrors: Array.isArray(clearingLive.progressErrors)
+                  ? [...clearingLive.progressErrors]
+                  : [],
+              },
+            ];
+          }
+        }
+      }
+    }
     state.sessionInteractions = interactions;
     pruneInteractionState(interactions);
     state.session.attention = recomputeSessionAttention(state.session);
@@ -2584,6 +3405,14 @@ export function createMobileApp(options = {}) {
     state.interruptBusy = false;
     updateSessionUI();
     updateInteractionsUI();
+    if (sessionFirstSnapshot) {
+      sessionFirstSnapshot = false;
+      autoScrollSticky = true;
+      scrollChatToBottom("auto");
+    } else if (autoScrollSticky) {
+      scrollChatToBottom("auto");
+    }
+    updateScrollBottomButton();
   }
 
   function isCurrentSession(gen, key) {
@@ -2609,6 +3438,80 @@ export function createMobileApp(options = {}) {
         if (!state.session) {
           state.session = {};
         }
+        const startedText =
+          data && typeof data.text === "string" ? data.text.trim() : "";
+        const startedTurnId = data && data.turnId ? String(data.turnId).trim() : "";
+        const startedOffset =
+          data &&
+          data.offset !== undefined &&
+          data.offset !== null &&
+          Number.isFinite(Number(data.offset))
+            ? Number(data.offset)
+            : -1;
+        const startedMessageId =
+          state.sessionKind === "antigravity" && startedOffset > 0
+            ? `ag-${startedOffset}`
+            : "";
+        if (startedText) {
+          const messages = state.sessionMessages;
+          const existingIndex = messages.findIndex(
+            (message) =>
+              message &&
+              ((startedMessageId && String(message.id || "") === startedMessageId) ||
+                (startedTurnId &&
+                  message.role === "user" &&
+                  String(message.turnId || "") === startedTurnId)),
+          );
+          if (existingIndex >= 0) {
+            const existing = messages[existingIndex];
+            if (existing.local) {
+              const patch = {};
+              if (startedMessageId) {
+                patch.id = startedMessageId;
+              }
+              if (startedTurnId) {
+                patch.turnId = startedTurnId;
+              }
+              if (Object.keys(patch).length > 0) {
+                updateLocalUserMessage(existing.key, patch);
+              }
+            }
+            const hasAssistantAfter = state.sessionMessages
+              .slice(existingIndex + 1)
+              .some((message) => message && message.role === "assistant");
+            if (hasAssistantAfter) {
+              return;
+            }
+          } else {
+            const last = messages[messages.length - 1];
+            const sameLastText =
+              last && last.role === "user" && String(last.text || "").trim() === startedText;
+            if (sameLastText) {
+              const patch = {};
+              if (startedMessageId) {
+                patch.id = startedMessageId;
+              }
+              if (startedTurnId) {
+                patch.turnId = startedTurnId;
+              }
+              if (Object.keys(patch).length > 0) {
+                updateLocalUserMessage(last.key, patch);
+              }
+            } else {
+              liveTurnCounter += 1;
+              state.sessionMessages = [
+                ...messages,
+                {
+                  key: `turn-user-${liveTurnCounter}`,
+                  id: startedMessageId,
+                  role: "user",
+                  text: startedText,
+                  turnId: startedTurnId,
+                },
+              ];
+            }
+          }
+        }
         state.session.state = "running";
         if (data && data.turnId) {
           state.session.activeTurnId = String(data.turnId);
@@ -2617,23 +3520,124 @@ export function createMobileApp(options = {}) {
         state.sessionProgressErrors = [];
         state.sessionError = "";
         state.session.awaitDesktop = false;
+        if (state.sessionLiveTurn && state.sessionLiveTurn.active) {
+          state.sessionLiveTurn.phase = "running";
+          if (data && data.turnId) {
+            state.sessionLiveTurn.turnId = String(data.turnId);
+          }
+          state.sessionLiveTurn.progress = [];
+          state.sessionLiveTurn.progressErrors = [];
+          state.sessionLiveTurn.userToggledProgress = null;
+        } else {
+          state.sessionLiveTurn = createLiveTurn({
+            turnId: startedTurnId,
+            phase: "running",
+          });
+        }
+        const live = state.sessionLiveTurn;
+        if (live && live.active) {
+          if (startedTurnId) {
+            live.turnId = startedTurnId;
+          }
+          if (!live.userKey && startedText) {
+            const localUser = [...state.sessionMessages]
+              .reverse()
+              .find(
+                (message) =>
+                  message &&
+                  message.local &&
+                  message.role === "user" &&
+                  String(message.text || "").trim() === startedText,
+              );
+            if (localUser) {
+              live.userKey = localUser.key;
+            }
+          }
+          if (!live.userText && startedText) {
+            live.userText = startedText;
+          }
+          if (live.userKey && live.turnId) {
+            updateLocalUserMessage(live.userKey, { turnId: live.turnId });
+          }
+        }
         state.session.attention = recomputeSessionAttention(state.session);
         updateSessionUI();
+        if (autoScrollSticky) {
+          scrollChatToBottom("auto");
+        } else {
+          updateScrollBottomButton();
+        }
       },
-      "turn.input_accepted"() {
-        // 202 响应已处理输入状态，事件仅用于其他前端同步。
+      "turn.input_accepted"(data) {
+        if (!isCurrentSession(gen, key)) {
+          return;
+        }
+        if (!state.session) {
+          state.session = {};
+        }
+        if (!state.sessionLiveTurn || !state.sessionLiveTurn.active) {
+          state.sessionLiveTurn = createLiveTurn({
+            turnId: data && data.turnId ? String(data.turnId) : "",
+            phase: "accepted",
+          });
+          state.sessionProgress = [];
+          state.sessionProgressErrors = [];
+          state.sessionReply = "";
+        }
+        if (data && data.turnId) {
+          state.session.activeTurnId = String(data.turnId);
+          state.sessionLiveTurn.turnId = String(data.turnId);
+          if (state.sessionLiveTurn.userKey) {
+            updateLocalUserMessage(state.sessionLiveTurn.userKey, {
+              turnId: String(data.turnId),
+            });
+          }
+        }
+        if (String(state.session.state || "").toLowerCase() !== "cancelling") {
+          state.session.state = "running";
+        }
+        state.sessionError = "";
+        updateSessionUI();
+        if (autoScrollSticky) {
+          scrollChatToBottom("auto");
+        } else {
+          updateScrollBottomButton();
+        }
       },
       "turn.progress"(data) {
         if (!isCurrentSession(gen, key)) {
           return;
         }
-        if (data && Array.isArray(data.progress)) {
-          state.sessionProgress = data.progress.map(String);
-          state.sessionProgressErrors = state.sessionProgress.map(() => false);
-        } else if (data && data.text) {
-          state.sessionProgress.push(String(data.text));
-          state.sessionProgressErrors.push(Boolean(data.error));
+        if (!state.session) {
+          state.session = {};
         }
+        if (!state.sessionLiveTurn || !state.sessionLiveTurn.active) {
+          state.sessionLiveTurn = createLiveTurn({
+            turnId: data && data.turnId ? String(data.turnId) : "",
+            phase: "running",
+            progress: data && Array.isArray(data.progress) ? data.progress.map(String) : [],
+          });
+        } else if (state.sessionLiveTurn.phase === "accepted") {
+          state.sessionLiveTurn.phase = "running";
+        }
+        const live = state.sessionLiveTurn;
+        if (data && Array.isArray(data.progress)) {
+          live.progress = data.progress.map(String);
+          live.progressErrors = live.progress.map(() => false);
+        } else if (data && data.text) {
+          const progress = Array.isArray(live.progress) ? [...live.progress] : [];
+          const progressErrors = Array.isArray(live.progressErrors)
+            ? [...live.progressErrors]
+            : [];
+          progress.push(String(data.text));
+          progressErrors.push(Boolean(data.error));
+          live.progress = progress;
+          live.progressErrors = progressErrors;
+        }
+        state.sessionProgress = Array.isArray(live.progress) ? [...live.progress] : [];
+        state.sessionProgressErrors = Array.isArray(live.progressErrors)
+          ? [...live.progressErrors]
+          : [];
         if (data && data.awaitDesktop && state.session) {
           state.session.awaitDesktop = true;
           state.session.attention = "await_desktop";
@@ -2642,15 +3646,40 @@ export function createMobileApp(options = {}) {
           state.session.attention = recomputeSessionAttention(state.session);
         }
         updateSessionUI();
+        if (autoScrollSticky) {
+          scrollChatToBottom("auto");
+        } else {
+          updateScrollBottomButton();
+        }
       },
       "turn.reply"(data) {
         if (!isCurrentSession(gen, key)) {
           return;
         }
-        if (data && typeof data.text === "string") {
-          state.sessionReply = data.text;
+        const text = data && typeof data.text === "string" ? data.text : "";
+        if (text) {
+          state.sessionReply = text;
           if (state.session) {
-            state.session.latestReply = data.text;
+            state.session.latestReply = text;
+          }
+          if (state.sessionLiveTurn && state.sessionLiveTurn.active) {
+            state.sessionLiveTurn.reply = text;
+          } else {
+            const messages = state.sessionMessages;
+            const last = messages[messages.length - 1];
+            if (!(last && last.role === "assistant" && String(last.text || "") === text)) {
+              state.sessionMessages = [
+                ...messages,
+                {
+                  key: `reply-${(data && data.turnId) || messages.length}`,
+                  role: "assistant",
+                  text,
+                  turnId: data && data.turnId ? String(data.turnId) : "",
+                  progress: [],
+                  progressErrors: [],
+                },
+              ];
+            }
           }
         }
         if (state.session) {
@@ -2658,23 +3687,94 @@ export function createMobileApp(options = {}) {
           state.session.attention = recomputeSessionAttention(state.session);
         }
         updateSessionUI();
+        if (autoScrollSticky) {
+          scrollChatToBottom("auto");
+        } else {
+          updateScrollBottomButton();
+        }
       },
       "turn.terminal"(data) {
         if (!isCurrentSession(gen, key)) {
           return;
         }
         const terminalState = String((data && data.state) || "");
-        if (state.session) {
-          if (terminalState === "cancelling") {
+        if (terminalState === "cancelling") {
+          if (state.session) {
             state.session.state = "cancelling";
-          } else {
-            state.session.state = terminalState || "idle";
-            state.session.activeTurnId = "";
           }
-          if (data && typeof data.reply === "string" && data.reply) {
-            state.sessionReply = data.reply;
+          if (state.sessionLiveTurn && state.sessionLiveTurn.active) {
+            state.sessionLiveTurn.phase = "cancelling";
+          }
+          updateSessionUI();
+          return;
+        }
+        if (state.session) {
+          state.session.state = terminalState || "idle";
+          state.session.activeTurnId = "";
+        }
+        const live =
+          state.sessionLiveTurn && state.sessionLiveTurn.active ? state.sessionLiveTurn : null;
+        const finalReply =
+          data && typeof data.reply === "string" && data.reply
+            ? data.reply
+            : live
+              ? String(live.reply || "")
+              : "";
+        if (finalReply.trim()) {
+          state.sessionReply = finalReply;
+          if (state.session) {
+            state.session.latestReply = finalReply;
           }
         }
+        if (live) {
+          const finalTurnId =
+            live.turnId || (data && data.turnId ? String(data.turnId) : "");
+          markLiveLocalUserLinked(live, finalTurnId);
+          const progress = Array.isArray(live.progress) ? live.progress.map(String) : [];
+          const progressErrors = Array.isArray(live.progressErrors)
+            ? [...live.progressErrors]
+            : progress.map(() => false);
+          if (finalReply.trim() || progress.length > 0) {
+            const settledKey = `settled-${live.key}`;
+            const settled = {
+              key: settledKey,
+              role: "assistant",
+              text: finalReply,
+              turnId: finalTurnId,
+              progress,
+              progressErrors,
+            };
+            const existingIndex = state.sessionMessages.findIndex(
+              (message) => message && message.key === settledKey,
+            );
+            if (existingIndex >= 0) {
+              state.sessionMessages = state.sessionMessages.map((message, index) =>
+                index === existingIndex ? settled : message,
+              );
+            } else {
+              state.sessionMessages = [...state.sessionMessages, settled];
+            }
+          }
+        } else if (finalReply.trim()) {
+          const messages = state.sessionMessages;
+          const last = messages[messages.length - 1];
+          if (!(last && last.role === "assistant" && String(last.text || "") === finalReply)) {
+            state.sessionMessages = [
+              ...messages,
+              {
+                key: `settled-terminal-${(data && data.turnId) || messages.length}`,
+                role: "assistant",
+                text: finalReply,
+                turnId: data && data.turnId ? String(data.turnId) : "",
+                progress: [],
+                progressErrors: [],
+              },
+            ];
+          }
+        }
+        state.sessionLiveTurn = null;
+        state.sessionProgress = [];
+        state.sessionProgressErrors = [];
         if (terminalState !== "cancelling") {
           state.interruptBusy = false;
         }
@@ -2692,6 +3792,11 @@ export function createMobileApp(options = {}) {
           state.session.attention = recomputeSessionAttention(state.session);
         }
         updateSessionUI();
+        if (autoScrollSticky) {
+          scrollChatToBottom("auto");
+        } else {
+          updateScrollBottomButton();
+        }
       },
       "interaction.pending"(data) {
         if (!isCurrentSession(gen, key)) {
@@ -3591,6 +4696,7 @@ export function createMobileApp(options = {}) {
 
   function leaveScreen() {
     closeActiveStream();
+    detachSessionScrollListener();
     resetSessionControllers();
     stopRunsPolling();
     abortDiff();
@@ -3762,6 +4868,7 @@ export function createMobileApp(options = {}) {
 
   function dispose() {
     disposed = true;
+    detachSessionScrollListener();
     detachSidebarMediaListener();
     abortSidebarInbox();
     closeActiveStream();

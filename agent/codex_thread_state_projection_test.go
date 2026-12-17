@@ -134,3 +134,85 @@ func TestCodexAppServerActiveTurnReplayHasNoFixedEventLimit(t *testing.T) {
 		t.Fatalf("replayed=%d last=%#v, want all %d messages", len(events), events[len(events)-1], len(items))
 	}
 }
+
+func TestCodexThreadStateExtractsRecentMessagesSkippingCommentary(t *testing.T) {
+	state := codexThreadStateFromSnapshot(codexThreadSnapshot{
+		ID: "thread-1",
+		Turns: []codexTurnSnapshot{
+			{ID: "turn-1", Status: "completed", Items: []codexThreadItem{
+				{ID: "u1", Type: "userMessage", Text: "第一问"},
+				{ID: "commentary", Type: "agentMessage", Phase: "commentary", Text: "中间注释"},
+				{ID: "a1", Type: "agentMessage", Phase: "final_answer", Text: "第一答"},
+			}},
+			{ID: "turn-2", Status: "completed", Items: []codexThreadItem{
+				{ID: "u2", Type: "userMessage", Content: json.RawMessage(`[{"type":"text","text":"第二问"}]`)},
+				{ID: "a2", Type: "agentMessage", Text: "第二答"},
+			}},
+		},
+	})
+	if len(state.RecentMessages) != 4 {
+		t.Fatalf("recent messages=%+v, want 4", state.RecentMessages)
+	}
+	want := []struct {
+		id, role, text, turnID string
+	}{
+		{"u1", "user", "第一问", "turn-1"},
+		{"a1", "assistant", "第一答", "turn-1"},
+		{"u2", "user", "第二问", "turn-2"},
+		{"a2", "assistant", "第二答", "turn-2"},
+	}
+	for index, entry := range want {
+		got := state.RecentMessages[index]
+		if got.ID != entry.id || got.Role != entry.role || got.Text != entry.text || got.TurnID != entry.turnID {
+			t.Fatalf("recent message %d=%+v, want %+v", index, got, entry)
+		}
+	}
+}
+
+func TestCodexThreadStateCapsRecentMessagesAndBytes(t *testing.T) {
+	var turns []codexTurnSnapshot
+	for index := 1; index <= 15; index++ {
+		turns = append(turns, codexTurnSnapshot{
+			ID: fmt.Sprintf("turn-%d", index),
+			Items: []codexThreadItem{
+				{ID: fmt.Sprintf("u-%d", index), Type: "userMessage", Text: fmt.Sprintf("问-%d", index)},
+				{ID: fmt.Sprintf("a-%d", index), Type: "agentMessage", Phase: "final_answer", Text: fmt.Sprintf("答-%d", index)},
+			},
+		})
+	}
+	state := codexThreadStateFromSnapshot(codexThreadSnapshot{ID: "thread-1", Turns: turns})
+	if len(state.RecentMessages) != maxCodexRecentMessages {
+		t.Fatalf("recent messages=%d, want %d", len(state.RecentMessages), maxCodexRecentMessages)
+	}
+	first := state.RecentMessages[0]
+	last := state.RecentMessages[len(state.RecentMessages)-1]
+	if first.Text != "问-6" || last.Text != "答-15" {
+		t.Fatalf("recent window=%q .. %q, want 问-6 .. 答-15", first.Text, last.Text)
+	}
+
+	chunk := strings.Repeat("b", 100<<10)
+	var largeTurns []codexTurnSnapshot
+	for index := 1; index <= 3; index++ {
+		largeTurns = append(largeTurns, codexTurnSnapshot{
+			ID: fmt.Sprintf("turn-large-%d", index),
+			Items: []codexThreadItem{
+				{ID: fmt.Sprintf("ul-%d", index), Type: "userMessage", Text: fmt.Sprintf("问-%d", index) + chunk},
+				{ID: fmt.Sprintf("al-%d", index), Type: "agentMessage", Phase: "final_answer", Text: fmt.Sprintf("答-%d", index) + chunk},
+			},
+		})
+	}
+	large := codexThreadStateFromSnapshot(codexThreadSnapshot{ID: "thread-large", Turns: largeTurns})
+	if len(large.RecentMessages) == 0 {
+		t.Fatal("byte budget must keep at least the latest message")
+	}
+	total := 0
+	for _, message := range large.RecentMessages {
+		total += len(message.Text)
+	}
+	if total > maxCodexRecentBytes {
+		t.Fatalf("recent bytes=%d, want <= %d", total, maxCodexRecentBytes)
+	}
+	if last := large.RecentMessages[len(large.RecentMessages)-1]; !strings.HasPrefix(last.Text, "答-3") {
+		t.Fatalf("latest message was not kept: %+v", last)
+	}
+}

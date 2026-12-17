@@ -7,6 +7,12 @@ import (
 	"strings"
 )
 
+// 最近历史消息只保留尾部窗口，避免长篇 thread 历史撑大状态快照。
+const (
+	maxCodexRecentMessages = 20
+	maxCodexRecentBytes    = 256 << 10
+)
+
 type codexThreadReadResponse struct {
 	Thread codexThreadSnapshot `json:"thread"`
 }
@@ -297,7 +303,60 @@ func codexThreadStateFromSnapshot(thread codexThreadSnapshot) CodexThreadState {
 	state.LastTurnID, state.LastTurnStatus, state.LastTurnError = latestCodexTurnState(thread.Turns)
 	state.Preview = latestCodexUserPreview(thread.Turns)
 	state.LastAgentMessageText = latestCodexAgentText(thread.Turns)
+	state.RecentMessages = recentCodexMessages(thread.Turns)
 	return state
+}
+
+// recentCodexMessages 按时间顺序提取用户可见的对话消息，跳过 commentary 等中间注释。
+func recentCodexMessages(turns []codexTurnSnapshot) []CodexThreadMessage {
+	var messages []CodexThreadMessage
+	for _, turn := range turns {
+		turnID := strings.TrimSpace(turn.ID)
+		for _, item := range turn.Items {
+			switch strings.ToLower(strings.TrimSpace(item.Type)) {
+			case "usermessage":
+				text := strings.TrimSpace(codexItemText(item))
+				if text == "" {
+					continue
+				}
+				messages = appendCodexRecentMessage(messages, CodexThreadMessage{
+					ID: strings.TrimSpace(item.ID), Role: "user", Text: text, TurnID: turnID,
+				})
+			case "agentmessage":
+				phase := strings.ToLower(strings.TrimSpace(item.Phase))
+				if phase != "" && phase != "final_answer" {
+					continue
+				}
+				text := strings.TrimSpace(codexItemText(item))
+				if text == "" {
+					continue
+				}
+				messages = appendCodexRecentMessage(messages, CodexThreadMessage{
+					ID: strings.TrimSpace(item.ID), Role: "assistant", Text: text, TurnID: turnID,
+				})
+			}
+		}
+	}
+	return messages
+}
+
+func appendCodexRecentMessage(messages []CodexThreadMessage, message CodexThreadMessage) []CodexThreadMessage {
+	if strings.TrimSpace(message.Role) == "" || strings.TrimSpace(message.Text) == "" {
+		return messages
+	}
+	messages = append(messages, message)
+	if len(messages) > maxCodexRecentMessages {
+		messages = messages[len(messages)-maxCodexRecentMessages:]
+	}
+	totalBytes := 0
+	for _, entry := range messages {
+		totalBytes += len(entry.Text)
+	}
+	for len(messages) > 1 && totalBytes > maxCodexRecentBytes {
+		totalBytes -= len(messages[0].Text)
+		messages = messages[1:]
+	}
+	return messages
 }
 
 // projectCodexAppServerActiveTurnEvents 从 thread/read 快照恢复用户可见的

@@ -205,6 +205,14 @@ type CodexThreadActivityEventSource interface {
 	SetCodexThreadActivityHandler(handler func(threadID string))
 }
 
+// CodexThreadMessage 表示 Codex thread 历史中的单条用户或助手可见消息。
+type CodexThreadMessage struct {
+	ID     string
+	Role   string
+	Text   string
+	TurnID string
+}
+
 // CodexThreadState 描述 app-server 或 Desktop 持有的 Codex thread 当前运行态。
 type CodexThreadState struct {
 	ThreadID             string
@@ -220,6 +228,7 @@ type CodexThreadState struct {
 	WaitingOnUserInput   bool
 	Preview              string
 	LastAgentMessageText string
+	RecentMessages       []CodexThreadMessage
 	// LastTurnBodyLoaded 区分已完整读取的空正文和只读取元数据的状态。
 	LastTurnBodyLoaded bool
 }
@@ -242,6 +251,11 @@ type CodexThreadValidationAgent interface {
 // 消息前端可用它初始化首张任务卡，再由 watcher 继续消费同一 turn 的增量事件。
 type CodexThreadProgressSnapshotAgent interface {
 	ReadCodexThreadProgressSnapshot(ctx context.Context, conversationID string, threadID string) (CodexThreadState, []ProgressEvent, error)
+}
+
+// CodexThreadHistoryAgent 按受控上限读取 Codex thread 最近多轮用户/助手可见消息。
+type CodexThreadHistoryAgent interface {
+	ReadCodexThreadRecentMessages(ctx context.Context, conversationID string, threadID string, maxTurns int) ([]CodexThreadMessage, error)
 }
 
 // CodexStructuredThreadRuntimeAgent 为已运行的 Codex turn 提供结构化观察事件。

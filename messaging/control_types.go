@@ -95,23 +95,32 @@ type Interaction struct {
 	TurnID    string                `json:"turnId,omitempty"`
 }
 
+// SessionMessage 是会话快照中的单条历史或最新对话消息。
+type SessionMessage struct {
+	ID     string `json:"id,omitempty"`
+	Role   string `json:"role"`
+	Text   string `json:"text"`
+	TurnID string `json:"turnId,omitempty"`
+}
+
 // SessionSnapshot 是单个会话的权威快照。
 type SessionSnapshot struct {
-	Kind         string        `json:"kind"`
-	ID           string        `json:"id"`
-	Title        string        `json:"title,omitempty"`
-	Workspace    string        `json:"workspace,omitempty"`
-	State        string        `json:"state"`
-	Attention    string        `json:"attention"`
-	RunState     string        `json:"runState,omitempty"`
-	UpdatedAt    string        `json:"updatedAt,omitempty"`
-	LatestReply  string        `json:"latestReply,omitempty"`
-	Progress     []string      `json:"progress,omitempty"`
-	ActiveTurnID string        `json:"activeTurnId,omitempty"`
-	Interactions []Interaction `json:"interactions,omitempty"`
-	Capabilities Capabilities  `json:"capabilities"`
-	AwaitDesktop bool          `json:"awaitDesktop,omitempty"`
-	Respondable  bool          `json:"respondable"`
+	Kind         string           `json:"kind"`
+	ID           string           `json:"id"`
+	Title        string           `json:"title,omitempty"`
+	Workspace    string           `json:"workspace,omitempty"`
+	State        string           `json:"state"`
+	Attention    string           `json:"attention"`
+	RunState     string           `json:"runState,omitempty"`
+	UpdatedAt    string           `json:"updatedAt,omitempty"`
+	LatestReply  string           `json:"latestReply,omitempty"`
+	Messages     []SessionMessage `json:"messages,omitempty"`
+	Progress     []string         `json:"progress,omitempty"`
+	ActiveTurnID string           `json:"activeTurnId,omitempty"`
+	Interactions []Interaction    `json:"interactions,omitempty"`
+	Capabilities Capabilities     `json:"capabilities"`
+	AwaitDesktop bool             `json:"awaitDesktop,omitempty"`
+	Respondable  bool             `json:"respondable"`
 }
 
 // SessionEvent 是 ControlFacade 推送给手机 SSE 的增量事件。

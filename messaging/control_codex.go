@@ -398,6 +398,91 @@ func progressFromCodexEvents(events []agent.ProgressEvent) []string {
 	return progress
 }
 
+func codexSessionMessages(messages []agent.CodexThreadMessage) []SessionMessage {
+	if len(messages) == 0 {
+		return nil
+	}
+	result := make([]SessionMessage, 0, len(messages))
+	for _, message := range messages {
+		result = appendSessionMessage(result, SessionMessage{
+			ID: message.ID, Role: message.Role, Text: message.Text, TurnID: message.TurnID,
+		})
+	}
+	return result
+}
+
+// mergeCodexSessionMessages 按稳定 ID 合并多轮历史；ID 为空时回退到 (TurnID, Role)。
+func mergeCodexSessionMessages(existing []SessionMessage, incoming []SessionMessage) []SessionMessage {
+	result := copySessionMessages(existing)
+	for _, raw := range incoming {
+		message := SessionMessage{
+			ID:     strings.TrimSpace(raw.ID),
+			Role:   strings.TrimSpace(raw.Role),
+			Text:   strings.TrimSpace(raw.Text),
+			TurnID: strings.TrimSpace(raw.TurnID),
+		}
+		if message.Role == "" || message.Text == "" {
+			continue
+		}
+		match := -1
+		if message.ID != "" {
+			for index := range result {
+				if strings.TrimSpace(result[index].ID) == message.ID {
+					match = index
+					break
+				}
+			}
+		}
+		if match < 0 && message.TurnID != "" {
+			for index := range result {
+				if strings.TrimSpace(result[index].TurnID) == message.TurnID &&
+					strings.EqualFold(strings.TrimSpace(result[index].Role), message.Role) {
+					match = index
+					break
+				}
+			}
+		}
+		if match >= 0 {
+			result[match].Text = message.Text
+			if message.ID != "" {
+				result[match].ID = message.ID
+			}
+			if message.TurnID != "" {
+				result[match].TurnID = message.TurnID
+			}
+			if message.Role != "" {
+				result[match].Role = message.Role
+			}
+			continue
+		}
+		result = append(result, message)
+	}
+	return trimSessionMessages(result)
+}
+
+func upsertAssistantSessionMessage(messages []SessionMessage, turnID string, text string) []SessionMessage {
+	turnID = strings.TrimSpace(turnID)
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return messages
+	}
+	result := copySessionMessages(messages)
+	if turnID != "" {
+		for index := range result {
+			if result[index].Role == "assistant" && strings.TrimSpace(result[index].TurnID) == turnID {
+				result[index].Text = text
+				return result
+			}
+		}
+	} else if len(result) > 0 {
+		last := result[len(result)-1]
+		if last.Role == "assistant" && strings.TrimSpace(last.Text) == text {
+			return result
+		}
+	}
+	return appendSessionMessage(result, SessionMessage{Role: "assistant", Text: text, TurnID: turnID})
+}
+
 func appendControlProgress(progress []string, text string) []string {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -425,6 +510,27 @@ func (c *ControlFacade) refreshCodexSnapshot(ctx context.Context, session *contr
 	caps := codexControlCapabilities(target.Agent)
 	session.mu.Lock()
 	previous := session.snapshot
+	previousMessages := copySessionMessages(previous.Messages)
+	session.mu.Unlock()
+
+	var historyMessages []SessionMessage
+	if len(previousMessages) == 0 {
+		if historyAgent, ok := target.Agent.(agent.CodexThreadHistoryAgent); ok {
+			historyCtx, cancelHistory := context.WithTimeout(ctx, controlCodexStateReadTimeout)
+			messages, historyErr := historyAgent.ReadCodexThreadRecentMessages(
+				historyCtx, target.ConversationID, target.ThreadID, 10,
+			)
+			cancelHistory()
+			if historyErr == nil {
+				historyMessages = codexSessionMessages(messages)
+			}
+		}
+	}
+
+	session.mu.Lock()
+	previous = session.snapshot
+	previousMessages = copySessionMessages(previous.Messages)
+	baseMessages := mergeCodexSessionMessages(previousMessages, historyMessages)
 	snapshot := SessionSnapshot{
 		Kind: ControlKindCodex, ID: target.ThreadID, Title: target.ThreadID,
 		Workspace: target.WorkspaceRoot, State: codexStateValue(state),
@@ -432,6 +538,15 @@ func (c *ControlFacade) refreshCodexSnapshot(ctx context.Context, session *contr
 		UpdatedAt: previous.UpdatedAt, LatestReply: firstNonBlank(state.LastAgentMessageText, previous.LatestReply),
 		Progress: progressFromCodexEvents(progressEvents), ActiveTurnID: state.ActiveTurnID,
 		Capabilities: caps, Respondable: caps.Respond,
+	}
+	if len(state.RecentMessages) > 0 {
+		snapshot.Messages = mergeCodexSessionMessages(
+			baseMessages, codexSessionMessages(state.RecentMessages),
+		)
+	} else if len(baseMessages) > 0 {
+		if len(historyMessages) > 0 || !state.LastTurnBodyLoaded {
+			snapshot.Messages = copySessionMessages(baseMessages)
+		}
 	}
 	if snapshot.Progress == nil && len(previous.Progress) > 0 && state.Active {
 		snapshot.Progress = append([]string(nil), previous.Progress...)
@@ -714,6 +829,7 @@ func (c *ControlFacade) finishCodexWatch(session *controlSession, turnID string,
 	if outcome.err == nil {
 		if strings.TrimSpace(outcome.text) != "" {
 			snapshot.LatestReply = outcome.text
+			snapshot.Messages = upsertAssistantSessionMessage(snapshot.Messages, turnID, outcome.text)
 			session.broadcastLocked("turn.reply", map[string]any{"turnId": turnID, "text": outcome.text})
 		}
 		snapshot.State = ControlStateIdle

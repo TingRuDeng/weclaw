@@ -8,9 +8,11 @@ import (
 )
 
 const (
-	controlSubscriberBuffer = 64
-	controlResolvedLimit    = 128
-	controlDedupeLimit      = 256
+	controlSubscriberBuffer  = 64
+	controlResolvedLimit     = 128
+	controlDedupeLimit       = 256
+	controlRecentMessageMax  = 20
+	controlRecentMessageByte = 256 << 10
 )
 
 type controlSessionKey struct {
@@ -164,6 +166,7 @@ type controlSession struct {
 	agProgress       []string
 	agLatestReply    string
 	agTurnStarted    bool
+	agMessages       []SessionMessage
 	codexWatcherBusy bool
 	mobileTask       *controlMobileTask
 }
@@ -251,6 +254,49 @@ func (s *controlSession) setSnapshotLocked(snapshot SessionSnapshot) {
 	}
 	snapshot.Interactions = s.interactionSnapshotsLocked()
 	s.snapshot = snapshot
+}
+
+// appendSessionMessage 追加单条会话消息并保留尾部窗口，同 ID 视为同一条消息更新。
+func appendSessionMessage(messages []SessionMessage, message SessionMessage) []SessionMessage {
+	message.Role = strings.TrimSpace(message.Role)
+	message.Text = strings.TrimSpace(message.Text)
+	message.ID = strings.TrimSpace(message.ID)
+	message.TurnID = strings.TrimSpace(message.TurnID)
+	if message.Role == "" || message.Text == "" {
+		return messages
+	}
+	if message.ID != "" {
+		for index := range messages {
+			if messages[index].ID == message.ID {
+				messages[index] = message
+				return messages
+			}
+		}
+	}
+	messages = append(messages, message)
+	return trimSessionMessages(messages)
+}
+
+func trimSessionMessages(messages []SessionMessage) []SessionMessage {
+	if len(messages) > controlRecentMessageMax {
+		messages = messages[len(messages)-controlRecentMessageMax:]
+	}
+	totalBytes := 0
+	for _, entry := range messages {
+		totalBytes += len(entry.Text)
+	}
+	for len(messages) > 1 && totalBytes > controlRecentMessageByte {
+		totalBytes -= len(messages[0].Text)
+		messages = messages[1:]
+	}
+	return messages
+}
+
+func copySessionMessages(messages []SessionMessage) []SessionMessage {
+	if len(messages) == 0 {
+		return nil
+	}
+	return append([]SessionMessage(nil), messages...)
 }
 
 func (s *controlSession) interactionSnapshotsLocked() []Interaction {
