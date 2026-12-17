@@ -2,14 +2,22 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createMobileApp } from "./app.js";
 import { createBridge, createSSEParser, extractPairFromLocation } from "./bridge.js";
-import { renderDiff, renderMarkdown, svgIcon } from "./render.js";
+import {
+  MAX_DIFF_RENDER_LINES,
+  copyTextFallback,
+  renderDiff,
+  renderMarkdown,
+  svgIcon,
+} from "./render.js";
 import {
   extractInboxProjects,
   extractRunsPayload,
   filterInboxItems,
   formatRelativeTime,
   formatUpdatedAt,
+  groupInboxByProject,
   inboxSections,
+  pendingCountByKind,
   pickInitialSession,
   shortProjectName,
   validatePairCode,
@@ -163,6 +171,18 @@ class FakeElement extends FakeNode {
     this.checked = false;
     this.open = false;
     this.rows = 1;
+    this.style = {
+      properties: new Map(),
+      setProperty(name, value) {
+        this.properties.set(String(name), String(value));
+      },
+      removeProperty(name) {
+        this.properties.delete(String(name));
+      },
+      getPropertyValue(name) {
+        return this.properties.get(String(name)) || "";
+      },
+    };
   }
 
   get className() {
@@ -577,6 +597,13 @@ function findAction(root, action) {
   return find(root, (node) => node.getAttribute && node.getAttribute("data-action") === action);
 }
 
+function findFilterButton(root, key) {
+  return find(
+    root,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-kind-filter") === key,
+  );
+}
+
 function fire(node, type, extra = {}) {
   assert.ok(node, `missing node for event ${type}`);
   const event = new FakeEvent(type, { target: node, ...extra });
@@ -774,9 +801,9 @@ test("web 配对、收件箱分组、会话往返与 Antigravity 关联协作抽
   });
   await flush();
   assert.match(env.root.textContent, /Antigravity 桌面 来源不可用/);
-  assert.match(env.root.textContent, /待处理 \(1\)/);
-  assert.match(env.root.textContent, /运行中 \(1\)/);
-  assert.match(env.root.textContent, /最近活跃 \(1\)/);
+  assert.equal(env.app.getState().inboxFilter, "codex");
+  assert.match(env.root.textContent, /其他会话/);
+  assert.match(env.root.textContent, /待处理 1/);
   assert.equal(env.app.getState().screen, "session");
   assert.equal(env.app.getState().sessionKey, "codex/thread-1");
   const sidebarToggleDot = findByClass(env.root, "sidebar-pending-dot");
@@ -814,7 +841,7 @@ test("web 配对、收件箱分组、会话往返与 Antigravity 关联协作抽
   const sessionStopButton = findAction(env.root, "interrupt");
   assert.equal(sessionStopButton.hidden, false);
   assert.equal(sessionStopButton.disabled, false);
-  assert.equal(findByClass(env.root, "composer-send").getAttribute("aria-label"), "Steer");
+  assert.equal(findByClass(env.root, "composer-send").getAttribute("aria-label"), "停止");
   assert.match(env.root.textContent, /步骤一/);
   assert.equal(find(env.root, (node) => node.tagName === "STRONG").textContent, "回复");
 
@@ -825,6 +852,7 @@ test("web 配对、收件箱分组、会话往返与 Antigravity 关联协作抽
   );
   assert.ok(openSidebarButton);
   openSidebarButton.click();
+  findFilterButton(env.root, "antigravity").click();
   const agItem = find(
     env.root,
     (node) =>
@@ -835,6 +863,7 @@ test("web 配对、收件箱分组、会话往返与 Antigravity 关联协作抽
   assert.ok(agItem);
   agItem.click();
   await flush();
+  assert.equal(env.app.getState().inboxFilter, "antigravity");
   assert.equal(codexStream.closed, true);
   assert.equal(env.EventSource.active().length, 1);
   assert.equal(env.app.getState().screen, "session");
@@ -880,6 +909,7 @@ test("web 配对、收件箱分组、会话往返与 Antigravity 关联协作抽
   );
   assert.ok(openSidebarButton2);
   openSidebarButton2.click();
+  findFilterButton(env.root, "codex").click();
   const nextSession = find(
     env.root,
     (node) =>
@@ -890,6 +920,7 @@ test("web 配对、收件箱分组、会话往返与 Antigravity 关联协作抽
   assert.ok(nextSession);
   nextSession.click();
   await flush();
+  assert.equal(env.app.getState().inboxFilter, "codex");
   assert.equal(agStream.closed, true);
   assert.equal(env.EventSource.active().length, 1);
   assert.equal(env.EventSource.latest().url, "/mobile/v1/sessions/codex/thread-2/events");
@@ -1367,8 +1398,11 @@ test("会话接管：审批问答表单、发送去重、delivery_unknown、中�
   sessionStream.emit("turn.terminal", { turnId: "turn-9", state: "idle" });
   await flush();
   assert.equal(env.app.getState().interruptBusy, false);
-  assert.equal(findAction(env.root, "interrupt").hidden, true);
-  assert.equal(findAction(env.root, "interrupt").disabled, true);
+  assert.equal(findAction(env.root, "interrupt"), null);
+  assert.equal(findByClass(env.root, "composer-send").getAttribute("data-action"), "send");
+  assert.equal(findByClass(env.root, "composer-send").getAttribute("aria-label"), "发送");
+  assert.equal(findByClass(env.root, "composer-send").disabled, true);
+  env.app.getState().stopGuardUntil = 0;
 
   const textarea = find(env.root, (node) => node.tagName === "TEXTAREA");
   let sendButton = findByClass(env.root, "composer-send");
@@ -1968,6 +2002,7 @@ test("协作大盘轮询按可视性与 activeCount 节流，并中止在途请�
   assert.ok(sidebarToggle);
   sidebarToggle.click();
   await flush();
+  findFilterButton(env.root, "codex").click();
   const threadItem = find(
     env.root,
     (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === "thread-x",
@@ -1994,6 +2029,107 @@ test("桥接解析、状态纯函数与 XSS 安全渲染回归", () => {
   assert.deepEqual(sections.pending.map((item) => item.id), ["p"]);
   assert.deepEqual(sections.running.map((item) => item.id), ["r"]);
   assert.deepEqual(sections.recent.map((item) => item.id), ["i"]);
+  assert.deepEqual(
+    pendingCountByKind({
+      items: [
+        { kind: "antigravity", attention: "approval" },
+        { kind: "antigravity", attention: "none" },
+        { kind: "codex", attention: "await_desktop" },
+        { kind: "codex", attention: "none" },
+        { kind: "other", attention: "approval" },
+      ],
+    }),
+    { antigravity: 1, codex: 1 },
+  );
+  const groupedByProject = groupInboxByProject(
+    [
+      {
+        kind: "antigravity",
+        id: "a1",
+        title: "空闲",
+        state: "idle",
+        attention: "none",
+        workspace: "/p/weclaw",
+        updatedAt: 1000000,
+      },
+      {
+        kind: "antigravity",
+        id: "a2",
+        title: "运行",
+        state: "running",
+        attention: "none",
+        workspace: "/p/weclaw",
+        updatedAt: 2000000,
+      },
+      {
+        kind: "antigravity",
+        id: "a3",
+        title: "待处理",
+        state: "running",
+        attention: "approval",
+        workspace: "/p/weclaw",
+        updatedAt: 1500000,
+      },
+      {
+        kind: "antigravity",
+        id: "a4",
+        title: "无项目",
+        state: "idle",
+        attention: "none",
+        workspace: "",
+        updatedAt: 3000000,
+      },
+      {
+        kind: "antigravity",
+        id: "a5",
+        title: "其他旧",
+        state: "idle",
+        attention: "none",
+        workspace: "/p/other",
+        updatedAt: 2500000,
+      },
+      {
+        kind: "antigravity",
+        id: "a6",
+        title: "其他新",
+        state: "idle",
+        attention: "none",
+        workspace: "/p/other",
+        updatedAt: 4000000,
+      },
+      {
+        kind: "codex",
+        id: "c1",
+        title: "另一来源",
+        state: "idle",
+        attention: "approval",
+        workspace: "/p/weclaw",
+        updatedAt: 9000000,
+      },
+    ],
+    { kind: "antigravity", activeSessionKey: "antigravity/a2" },
+  );
+  assert.deepEqual(groupedByProject.map((project) => project.key), ["weclaw", "other", "__other__"]);
+  const weclawGroup = groupedByProject[0];
+  assert.deepEqual(weclawGroup.items.map((item) => item.id), ["a3", "a2", "a1"]);
+  assert.equal(weclawGroup.pendingCount, 1);
+  assert.equal(weclawGroup.runningCount, 1);
+  assert.equal(weclawGroup.latestUpdatedAt, 2000000 * 1000);
+  assert.equal(weclawGroup.containsActive, true);
+  assert.deepEqual(groupedByProject[1].items.map((item) => item.id), ["a6", "a5"]);
+  assert.equal(groupedByProject[2].isOther, true);
+  assert.equal(groupedByProject[2].label, "其他会话");
+  assert.deepEqual(groupedByProject[2].items.map((item) => item.id), ["a4"]);
+  assert.deepEqual(
+    groupInboxByProject(
+      [
+        { kind: "antigravity", id: "x1", title: "Alpha", workspace: "/p/weclaw" },
+        { kind: "antigravity", id: "x2", title: "Beta", workspace: "/p/other" },
+      ],
+      { kind: "antigravity", query: "other" },
+    ).map((project) => project.key),
+    ["other"],
+  );
 
   const extracted = extractRunsPayload({
     activeCount: 2,
@@ -2107,7 +2243,7 @@ test("桥接解析、状态纯函数与 XSS 安全渲染回归", () => {
   assert.equal(icon.getAttribute("stroke-width"), "1.8");
   assert.equal(icon.getAttribute("aria-hidden"), "true");
   assert.ok(icon.childNodes.length > 0);
-  for (const name of ["sidebar", "refresh", "close"]) {
+  for (const name of ["sidebar", "refresh", "close", "folder", "chevron-down"]) {
     const namedIcon = svgIcon(document, name);
     assert.equal(namedIcon.tagName, "SVG");
     assert.ok(namedIcon.childNodes.length > 0);
@@ -2142,7 +2278,7 @@ test("桥接解析、状态纯函数与 XSS 安全渲染回归", () => {
   assert.equal(picked.id, "pending-1");
 });
 
-test("收件箱：来源筛选、搜索过滤、短项目名与最近活跃 15 条折叠展开", async (t) => {
+test("收件箱：双源切换、行内去噪、搜索过滤与项目内 5 条折叠展开", async (t) => {
   const now = Date.now();
   const fetchHandler = async (request) => {
     if (request.url === "/mobile/v1/session" && request.method === "GET") {
@@ -2197,8 +2333,16 @@ test("收件箱：来源筛选、搜索过滤、短项目名与最近活跃 15 �
   const banner = findByClass(env.root, "sources-banner");
   assert.equal(banner.hidden, true);
   assert.doesNotMatch(env.root.textContent, /来源连接正常|\/Users\/alice/);
+  assert.equal(env.app.getState().screen, "session");
+  assert.equal(env.app.getState().sessionKey, "codex/pending-1");
+  assert.equal(env.app.getState().inboxFilter, "codex");
   assert.match(env.root.textContent, /weclaw/);
-  assert.match(env.root.textContent, /other-app/);
+  assert.doesNotMatch(env.root.textContent, /other-app/);
+  assert.equal(
+    find(env.root, (node) => node.tagName === "SELECT" && node.getAttribute("data-filter") === "inbox-project"),
+    null,
+  );
+  assert.equal(findButton(env.root, "全部"), null);
   const statusDot = findByClass(env.root, "status-dot");
   assert.ok(statusDot);
   assert.doesNotMatch(statusDot.className, /warn/);
@@ -2208,77 +2352,91 @@ test("收件箱：来源筛选、搜索过滤、短项目名与最近活跃 15 �
   const pendingButton = findItem("pending-1");
   assert.ok(pendingButton);
   assert.match(pendingButton.textContent, /待审批/);
+  assert.doesNotMatch(pendingButton.textContent, /weclaw|Codex/);
   assert.ok(find(pendingButton, (node) => hasClass(node, "inbox-anchor") && hasClass(node, "pending")));
+  const findProjectGroup = (key) =>
+    find(
+      env.root,
+      (node) => hasClass(node, "project-group") && node.getAttribute("data-project-key") === key,
+    );
+  const projectHeader = find(
+    findProjectGroup("weclaw"),
+    (node) => node.getAttribute("data-action") === "toggle-project",
+  );
+  assert.ok(projectHeader);
+  assert.equal(projectHeader.getAttribute("aria-expanded"), "true");
+  const countItemsIn = (node) =>
+    findAll(node, (child) => child.tagName === "BUTTON" && hasClass(child, "inbox-item")).length;
+  const weclawGroup = findProjectGroup("weclaw");
+  assert.equal(countItemsIn(weclawGroup), 5);
+  const expandButton = findButton(weclawGroup, "展开其余 14 条");
+  assert.ok(expandButton);
+  assert.equal(expandButton.getAttribute("data-action"), "expand-project");
+  expandButton.click();
+  assert.equal(countItemsIn(findProjectGroup("weclaw")), 19);
+  assert.equal(findButton(findProjectGroup("weclaw"), "展开其余 14 条"), null);
+
+  findFilterButton(env.root, "antigravity").click();
+  assert.equal(env.app.getState().inboxFilter, "antigravity");
+  const codexFilter = findFilterButton(env.root, "codex");
+  const codexBadge = find(codexFilter, (node) => hasClass(node, "filter-pending-badge"));
+  assert.ok(codexBadge);
+  assert.equal(codexBadge.hidden, false);
+  assert.equal(codexBadge.textContent, "1");
   const agButton = findItem("ag-1");
   assert.ok(agButton);
-  assert.match(agButton.textContent, /AG 桌面/);
+  assert.doesNotMatch(agButton.textContent, /other-app|AG 桌面/);
   assert.match(agButton.textContent, /1 小时前/);
   assert.ok(find(agButton, (node) => hasClass(node, "inbox-anchor") && hasClass(node, "running")));
   assert.ok(find(agButton, (node) => hasClass(node, "pulse-dot")));
+  const antigravityFilter = findFilterButton(env.root, "antigravity");
+  const agBadge = find(antigravityFilter, (node) => hasClass(node, "filter-pending-badge"));
+  assert.ok(agBadge);
+  assert.equal(agBadge.hidden, true);
+
+  findFilterButton(env.root, "codex").click();
+  assert.equal(countItemsIn(findProjectGroup("weclaw")), 19);
   const idleButton = findItem("recent-0");
   assert.ok(idleButton);
   assert.equal(find(idleButton, (node) => hasClass(node, "badge")), null);
-  assert.match(idleButton.textContent, /CX/);
-  assert.match(idleButton.textContent, /Codex/);
-  assert.match(idleButton.textContent, /weclaw/);
+  assert.ok(find(idleButton, (node) => hasClass(node, "idle-dot")));
+  assert.doesNotMatch(idleButton.textContent, /weclaw|Codex|CX|AG/);
+  assert.match(idleButton.textContent, /最近任务 1/);
   assert.match(idleButton.textContent, /刚刚/);
-  assert.ok(find(idleButton, (node) => hasClass(node, "item-chevron")));
 
-  const findRecentGroup = () =>
-    find(env.root, (node) => node.getAttribute("data-group") === "recent");
-  const countItems = (root) =>
-    findAll(root, (node) => node.tagName === "BUTTON" && hasClass(node, "inbox-item")).length;
-  assert.equal(countItems(findRecentGroup()), 15);
-  const expandButton = findButton(findRecentGroup(), "展开其余 3 条");
-  assert.ok(expandButton);
-  expandButton.click();
-  assert.equal(countItems(findRecentGroup()), 18);
-  assert.equal(findButton(findRecentGroup(), "展开其余 3 条"), null);
-
-  findButton(env.root, "AG").click();
-  let visible = findAll(env.root, (node) => node.tagName === "BUTTON" && hasClass(node, "inbox-item"));
-  assert.equal(visible.length, 1);
-  assert.equal(visible[0].getAttribute("data-id"), "ag-1");
-
-  findButton(env.root, "Codex").click();
-  visible = findAll(env.root, (node) => node.tagName === "BUTTON" && hasClass(node, "inbox-item"));
-  assert.equal(visible.length, 16);
-  assert.ok(findButton(findRecentGroup(), "展开其余 3 条"));
-
-  findButton(env.root, "全部").click();
-  visible = findAll(env.root, (node) => node.tagName === "BUTTON" && hasClass(node, "inbox-item"));
-  assert.equal(visible.length, 17);
   const searchInput = find(
     env.root,
     (node) => node.tagName === "INPUT" && node.getAttribute("aria-label") === "搜索会话或项目",
   );
   assert.ok(searchInput);
-  searchInput.value = "ag";
+  searchInput.value = "修复登录";
   fire(searchInput, "input");
-  visible = findAll(env.root, (node) => node.tagName === "BUTTON" && hasClass(node, "inbox-item"));
+  let visible = findAll(env.root, (node) => node.tagName === "BUTTON" && hasClass(node, "inbox-item"));
   assert.equal(visible.length, 1);
-  assert.equal(visible[0].getAttribute("data-id"), "ag-1");
-  assert.equal(findButton(env.root, "展开其余 3 条"), null);
+  assert.equal(visible[0].getAttribute("data-id"), "pending-1");
+  assert.equal(findButton(env.root, "展开其余 14 条"), null);
 
-  searchInput.value = "OTHER-APP";
+  searchInput.value = "no-such-session";
   fire(searchInput, "input");
   visible = findAll(env.root, (node) => node.tagName === "BUTTON" && hasClass(node, "inbox-item"));
-  assert.equal(visible.length, 1);
-  assert.equal(visible[0].getAttribute("data-id"), "ag-1");
-
-  searchInput.value = "最近任务";
-  fire(searchInput, "input");
-  visible = findAll(env.root, (node) => node.tagName === "BUTTON" && hasClass(node, "inbox-item"));
-  assert.equal(visible.length, 18);
-  assert.equal(findButton(env.root, "展开其余 3 条"), null);
+  assert.equal(visible.length, 0);
+  assert.equal(findByClass(env.root, "sidebar-empty").textContent, "没有匹配的会话");
   const clearButton = findByClass(env.root, "search-clear");
   assert.equal(clearButton.hidden, false);
   clearButton.click();
   assert.equal(searchInput.value, "");
   assert.equal(env.app.getState().inboxQuery, "");
   assert.equal(clearButton.hidden, true);
+  assert.equal(countItemsIn(findProjectGroup("weclaw")), 19);
+
+  findFilterButton(env.root, "antigravity").click();
+  searchInput.value = "OTHER-APP";
+  fire(searchInput, "input");
   visible = findAll(env.root, (node) => node.tagName === "BUTTON" && hasClass(node, "inbox-item"));
-  assert.equal(visible.length, 17);
+  assert.equal(visible.length, 1);
+  assert.equal(visible[0].getAttribute("data-id"), "ag-1");
+  clearButton.click();
+  assert.equal(env.app.getState().inboxFilter, "antigravity");
 });
 
 test("会话页：隐藏外层顶栏、空进度隐藏、Antigravity 隐藏停止且不泄露路径/UUID", async (t) => {
@@ -2341,7 +2499,8 @@ test("会话页：隐藏外层顶栏、空进度隐藏、Antigravity 隐藏停�
   assert.match(sessionMeta.textContent, /AG 桌面/);
   assert.match(sessionMeta.textContent, /weclaw/);
   assert.doesNotMatch(env.root.textContent, /\/Users\/alice|ag-uuid-secret-1234/);
-  assert.equal(findAction(env.root, "interrupt").hidden, true);
+  assert.equal(findAction(env.root, "interrupt"), null);
+  assert.equal(findByClass(env.root, "composer-send").getAttribute("data-action"), "send");
   const topBadge = find(sessionTop, (node) => node.tagName === "SPAN" && hasClass(node, "badge"));
   assert.equal(topBadge.hidden, true);
   const progressDetails = findByClass(env.root, "progress-details");
@@ -2363,6 +2522,7 @@ test("会话页：隐藏外层顶栏、空进度隐藏、Antigravity 隐藏停�
   );
   assert.ok(sidebarToggle);
   sidebarToggle.click();
+  findFilterButton(env.root, "codex").click();
   const codexItem = find(
     env.root,
     (node) =>
@@ -2386,7 +2546,8 @@ test("会话页：隐藏外层顶栏、空进度隐藏、Antigravity 隐藏停�
   });
   await flush();
   assert.equal(findByClass(env.root, "app-header").hidden, true);
-  assert.equal(findAction(env.root, "interrupt").hidden, true);
+  assert.equal(findAction(env.root, "interrupt"), null);
+  assert.equal(findByClass(env.root, "composer-send").getAttribute("data-action"), "send");
   assert.equal(findByClass(env.root, "progress-details").hidden, true);
   assert.doesNotMatch(env.root.textContent, /\/Users\/alice|codex-thread-uuid-9999/);
 });
@@ -2964,7 +3125,7 @@ test("状态纯函数：短路径、相对时间与真实 AI Runs 字段映射",
   assert.equal(extracted.runs.find((run) => run.key === "run-y").project, "other");
 });
 
-test("收件箱按项目筛选、组合过滤、项目消失自动回退与登出重进清空", async (t) => {
+test("收件箱双源筛选、搜索过滤、项目消失与登出重进清空", async (t) => {
   const fetchHandler = async (request) => {
     if (request.url === "/mobile/v1/session" && request.method === "GET") {
       return jsonResponse(200, {
@@ -3038,71 +3199,71 @@ test("收件箱按项目筛选、组合过滤、项目消失自动回退与登�
   });
   await flush();
 
-  const projectSelect = find(
-    env.root,
-    (node) => node.tagName === "SELECT" && node.getAttribute("data-filter") === "inbox-project",
+  assert.equal(
+    find(env.root, (node) => node.tagName === "SELECT" && node.getAttribute("data-filter") === "inbox-project"),
+    null,
   );
-  assert.ok(projectSelect);
-  assert.equal(projectSelect.hidden, false);
-  assert.deepEqual(
-    findAll(projectSelect, (node) => node.tagName === "OPTION").map((node) => node.textContent),
-    ["全部项目", "weclaw", "other-app"],
-  );
+  assert.equal(findButton(env.root, "全部"), null);
+  assert.equal(env.app.getState().inboxFilter, "antigravity");
   const visibleIds = () =>
     findAll(env.root, (node) => node.tagName === "BUTTON" && hasClass(node, "inbox-item")).map((node) =>
       node.getAttribute("data-id"),
     );
-  projectSelect.value = "weclaw";
-  fire(projectSelect, "change");
-  assert.equal(env.app.getState().inboxProject, "weclaw");
-  assert.match(projectSelect.className, /active/);
-  assert.deepEqual(visibleIds().sort(), ["a1", "c1"]);
-
-  findButton(env.root, "AG").click();
   assert.deepEqual(visibleIds(), ["a1"]);
-  findButton(env.root, "Codex").click();
-  assert.deepEqual(visibleIds(), ["c1"]);
+  const antigravityFilter = findFilterButton(env.root, "antigravity");
+  assert.match(antigravityFilter.className, /\bactive\b/);
+  const codexFilter = findFilterButton(env.root, "codex");
+  const codexBadge = find(codexFilter, (node) => hasClass(node, "filter-pending-badge"));
+  assert.ok(codexBadge);
+  assert.equal(codexBadge.hidden, true);
+  const agBadge = find(
+    antigravityFilter,
+    (node) => hasClass(node, "filter-pending-badge"),
+  );
+  assert.ok(agBadge);
+  assert.equal(agBadge.hidden, true);
+
+  codexFilter.click();
+  assert.equal(env.app.getState().inboxFilter, "codex");
+  assert.deepEqual(visibleIds().sort(), ["c1", "c2", "c3"]);
   const searchInput = find(
     env.root,
     (node) => node.tagName === "INPUT" && node.getAttribute("aria-label") === "搜索会话或项目",
   );
   searchInput.value = "登录";
   fire(searchInput, "input");
-  assert.deepEqual(visibleIds(), ["c1"]);
-
-  projectSelect.value = "";
-  fire(projectSelect, "change");
   assert.deepEqual(visibleIds().sort(), ["c1", "c3"]);
   findByClass(env.root, "search-clear").click();
   assert.deepEqual(visibleIds().sort(), ["c1", "c2", "c3"]);
-  findButton(env.root, "全部").click();
-  assert.deepEqual(visibleIds().sort(), ["a1", "c1", "c2", "c3"]);
-
-  projectSelect.value = "other-app";
-  fire(projectSelect, "change");
   searchInput.value = "文档";
   fire(searchInput, "input");
   assert.deepEqual(visibleIds(), ["c2"]);
   findByClass(env.root, "search-clear").click();
-  assert.deepEqual(visibleIds().sort(), ["c2", "c3"]);
+  assert.deepEqual(visibleIds().sort(), ["c1", "c2", "c3"]);
 
   env.EventSource.latest().emit("snapshot", {
     sources: {},
     items: [codexLogin, agCheck],
   });
   await flush();
-  assert.equal(env.app.getState().inboxProject, "");
-  assert.equal(projectSelect.value, "");
-  assert.doesNotMatch(projectSelect.className, /active/);
-  assert.deepEqual(
-    findAll(projectSelect, (node) => node.tagName === "OPTION").map((node) => node.textContent),
-    ["全部项目", "weclaw"],
+  assert.equal(
+    find(
+      env.root,
+      (node) => hasClass(node, "project-group") && node.getAttribute("data-project-key") === "other-app",
+    ),
+    null,
   );
-  assert.deepEqual(visibleIds().sort(), ["a1", "c1"]);
+  assert.deepEqual(visibleIds().sort(), ["c1"]);
 
-  projectSelect.value = "weclaw";
-  fire(projectSelect, "change");
-  assert.equal(env.app.getState().inboxProject, "weclaw");
+  const weclawHeader = find(
+    env.root,
+    (node) =>
+      node.getAttribute("data-action") === "toggle-project" &&
+      node.getAttribute("data-project-key") === "weclaw",
+  );
+  assert.ok(weclawHeader);
+  weclawHeader.click();
+  assert.equal(env.app.getState().sidebarProjectExpanded["codex:weclaw"], false);
   findAction(env.root, "open-menu").click();
   const menuDialog = find(
     env.root,
@@ -3113,7 +3274,10 @@ test("收件箱按项目筛选、组合过滤、项目消失自动回退与登�
   assert.equal(menuDialog.open, false);
   await flush();
   assert.equal(env.app.getState().screen, "unpaired");
-  assert.equal(env.app.getState().inboxProject, "");
+  assert.equal(env.app.getState().inboxFilter, "antigravity");
+  assert.equal(env.app.getState().inboxQuery, "");
+  assert.deepEqual(env.app.getState().sidebarProjectExpanded, {});
+  assert.deepEqual(env.app.getState().sidebarProjectShowAll, {});
   const logoutCall = env.fetch.calls.find(
     (call) => call.url === "/mobile/v1/session" && call.method === "DELETE",
   );
@@ -3123,7 +3287,406 @@ test("收件箱按项目筛选、组合过滤、项目消失自动回退与登�
   fire(find(env.root, (node) => node.tagName === "FORM"), "submit");
   await flush();
   assert.equal(env.app.getState().screen, "inbox");
-  assert.equal(env.app.getState().inboxProject, "");
+  assert.equal(env.app.getState().inboxFilter, "antigravity");
+  assert.deepEqual(env.app.getState().sidebarProjectExpanded, {});
+  assert.deepEqual(env.app.getState().sidebarProjectShowAll, {});
+});
+
+test("侧边栏双源隔离：同名项目不混排，跨 Tab 保留待处理角标", async (t) => {
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: false },
+      });
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  const inboxStream = env.EventSource.latest();
+  inboxStream.emit("snapshot", { sources: {}, items: [] });
+  await flush();
+  assert.equal(env.app.getState().screen, "inbox");
+  assert.equal(env.app.getState().autoOpenSession, false);
+  assert.equal(env.app.getState().inboxFilter, "antigravity");
+
+  const now = Date.now();
+  const agWeclaw = {
+    kind: "antigravity",
+    id: "ag-weclaw",
+    title: "AG 项目会话",
+    state: "idle",
+    attention: "none",
+    workspace: "/Users/a/work/weclaw",
+    updatedAt: new Date(now - 10 * 60 * 1000).toISOString(),
+  };
+  const codexWeclaw = {
+    kind: "codex",
+    id: "codex-weclaw",
+    title: "Codex 项目会话",
+    state: "running",
+    attention: "approval",
+    workspace: "/Users/a/work/weclaw",
+    updatedAt: new Date(now - 5 * 60 * 1000).toISOString(),
+  };
+  const agOther = {
+    kind: "antigravity",
+    id: "ag-other",
+    title: "AG 其他项目",
+    state: "idle",
+    attention: "none",
+    workspace: "/Users/a/work/other-app",
+    updatedAt: new Date(now - 20 * 60 * 1000).toISOString(),
+  };
+  inboxStream.emit("inbox.updated", {
+    sources: {},
+    items: [agWeclaw, codexWeclaw, agOther],
+  });
+  await flush();
+
+  const visibleIds = () =>
+    findAll(env.root, (node) => node.tagName === "BUTTON" && hasClass(node, "inbox-item")).map(
+      (node) => node.getAttribute("data-id"),
+    );
+  const filterButtons = findAll(
+    env.root,
+    (node) => node.tagName === "BUTTON" && node.hasAttribute("data-kind-filter"),
+  );
+  assert.deepEqual(
+    filterButtons.map((node) => node.getAttribute("data-kind-filter")),
+    ["antigravity", "codex"],
+  );
+  assert.equal(findButton(env.root, "全部"), null);
+  assert.equal(
+    find(env.root, (node) => node.tagName === "SELECT" && node.getAttribute("data-filter") === "inbox-project"),
+    null,
+  );
+  assert.deepEqual(visibleIds().sort(), ["ag-other", "ag-weclaw"]);
+  assert.equal(visibleIds().includes("codex-weclaw"), false);
+  const weclawGroup = () =>
+    find(
+      env.root,
+      (node) => hasClass(node, "project-group") && node.getAttribute("data-project-key") === "weclaw",
+    );
+  assert.match(weclawGroup().textContent, /AG 项目会话/);
+  assert.doesNotMatch(weclawGroup().textContent, /Codex 项目会话/);
+  const antigravityFilter = findFilterButton(env.root, "antigravity");
+  const codexFilter = findFilterButton(env.root, "codex");
+  const agBadge = find(antigravityFilter, (node) => hasClass(node, "filter-pending-badge"));
+  const codexBadge = find(codexFilter, (node) => hasClass(node, "filter-pending-badge"));
+  assert.ok(agBadge);
+  assert.ok(codexBadge);
+  assert.equal(agBadge.hidden, true);
+  assert.equal(codexBadge.hidden, false);
+  assert.equal(codexBadge.textContent, "1");
+
+  findFilterButton(env.root, "codex").click();
+  assert.equal(env.app.getState().inboxFilter, "codex");
+  assert.deepEqual(visibleIds(), ["codex-weclaw"]);
+  assert.match(weclawGroup().textContent, /Codex 项目会话/);
+  assert.doesNotMatch(weclawGroup().textContent, /AG 项目会话/);
+  const codexHeader = find(
+    weclawGroup(),
+    (node) => node.getAttribute("data-action") === "toggle-project",
+  );
+  assert.ok(codexHeader);
+  assert.equal(codexHeader.getAttribute("aria-expanded"), "true");
+  assert.match(codexHeader.textContent, /待处理 1/);
+  assert.ok(find(weclawGroup(), (node) => hasClass(node, "inbox-anchor") && hasClass(node, "pending")));
+  assert.equal(
+    find(antigravityFilter, (node) => hasClass(node, "filter-pending-badge")).hidden,
+    true,
+  );
+  assert.equal(
+    find(codexFilter, (node) => hasClass(node, "filter-pending-badge")).hidden,
+    false,
+  );
+});
+
+test("侧边栏项目排序与默认展开：待处理置顶、当前项目常显、前 2 展开、其他会话垫底", async (t) => {
+  let inboxPayload = { sources: {}, items: [] };
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: false },
+      });
+    }
+    if (request.url === "/mobile/v1/inbox" && request.method === "GET") {
+      return jsonResponse(200, inboxPayload);
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  const inboxStream = env.EventSource.latest();
+  inboxStream.emit("snapshot", { sources: {}, items: [] });
+  await flush();
+  const now = Date.now();
+  const makeItem = (id, title, workspace, offsetMs) => ({
+    kind: "antigravity",
+    id,
+    title,
+    state: "idle",
+    attention: "none",
+    workspace,
+    updatedAt: new Date(now - offsetMs).toISOString(),
+  });
+  const phaseA = [
+    makeItem("act-1", "当前活跃会话", "/r/active-app", 60 * 1000),
+    makeItem("p1-1", "项目一会话", "/r/proj-1", 2 * 60 * 1000),
+    makeItem("p2-1", "项目二会话", "/r/proj-2", 3 * 60 * 1000),
+    makeItem("p3-1", "项目三会话", "/r/proj-3", 4 * 60 * 1000),
+    makeItem("other-1", "无工作区会话", "", 5 * 60 * 1000),
+  ];
+  inboxStream.emit("inbox.updated", { sources: {}, items: phaseA });
+  await flush();
+  const projectHeaders = () =>
+    findAll(
+      env.root,
+      (node) => node.getAttribute && node.getAttribute("data-action") === "toggle-project",
+    );
+  const headerByKey = (key) =>
+    find(
+      env.root,
+      (node) =>
+        node.getAttribute &&
+        node.getAttribute("data-action") === "toggle-project" &&
+        node.getAttribute("data-project-key") === key,
+    );
+  assert.deepEqual(
+    projectHeaders().map((node) => node.getAttribute("data-project-key")),
+    ["active-app", "proj-1", "proj-2", "proj-3", "__other__"],
+  );
+  assert.equal(headerByKey("active-app").getAttribute("aria-expanded"), "true");
+  assert.equal(headerByKey("proj-1").getAttribute("aria-expanded"), "true");
+  assert.equal(headerByKey("proj-2").getAttribute("aria-expanded"), "false");
+  assert.equal(headerByKey("proj-3").getAttribute("aria-expanded"), "false");
+  assert.equal(headerByKey("__other__").getAttribute("aria-expanded"), "false");
+  assert.match(headerByKey("__other__").textContent, /其他会话/);
+
+  find(env.root, (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === "act-1").click();
+  await flush();
+  assert.equal(env.app.getState().screen, "session");
+  assert.equal(env.app.getState().sessionKey, "antigravity/act-1");
+  assert.equal(env.app.getState().inboxFilter, "antigravity");
+
+  const pendingItem = {
+    kind: "antigravity",
+    id: "pending-1",
+    title: "待处理会话",
+    state: "running",
+    attention: "approval",
+    workspace: "/r/pending-app",
+    updatedAt: new Date(now - 30 * 60 * 1000).toISOString(),
+  };
+  inboxPayload = {
+    sources: {},
+    items: [
+      pendingItem,
+      makeItem("new-1", "新项目一", "/r/new-1", 30 * 1000),
+      makeItem("new-2", "新项目二", "/r/new-2", 2 * 60 * 1000),
+      makeItem("act-1", "当前活跃会话", "/r/active-app", 10 * 60 * 1000),
+      makeItem("other-1", "无工作区会话", "", 15 * 60 * 1000),
+    ],
+  };
+  const sessionTop = findByClass(env.root, "session-top");
+  const openSidebarButton = find(
+    sessionTop,
+    (node) => node.getAttribute("data-action") === "open-sidebar",
+  );
+  assert.ok(openSidebarButton);
+  openSidebarButton.click();
+  await flush();
+  assert.deepEqual(
+    projectHeaders().map((node) => node.getAttribute("data-project-key")),
+    ["pending-app", "new-1", "new-2", "active-app", "__other__"],
+  );
+  assert.equal(headerByKey("pending-app").getAttribute("aria-expanded"), "true");
+  assert.match(headerByKey("pending-app").textContent, /待处理 1/);
+  assert.equal(headerByKey("new-1").getAttribute("aria-expanded"), "true");
+  assert.equal(headerByKey("new-2").getAttribute("aria-expanded"), "false");
+  assert.equal(headerByKey("active-app").getAttribute("aria-expanded"), "true");
+  assert.equal(headerByKey("__other__").getAttribute("aria-expanded"), "false");
+  assert.match(headerByKey("__other__").textContent, /其他会话/);
+  const activeItem = find(
+    env.root,
+    (node) =>
+      node.tagName === "BUTTON" &&
+      node.getAttribute("data-id") === "act-1" &&
+      hasClass(node, "inbox-item"),
+  );
+  assert.ok(activeItem);
+  assert.ok(hasClass(activeItem, "active"));
+  assert.equal(activeItem.getAttribute("aria-current"), "page");
+});
+
+test("项目折叠记忆、单项目超 5 条展开、搜索自动展开、活跃第 6 条全显与登出重置", async (t) => {
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: false },
+      });
+    }
+    if (request.url === "/mobile/v1/session" && request.method === "DELETE") {
+      return jsonResponse(204, {});
+    }
+    if (request.url === "/mobile/v1/pair" && request.method === "POST") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: false },
+      });
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  const inboxStream = env.EventSource.latest();
+  inboxStream.emit("snapshot", { sources: {}, items: [] });
+  await flush();
+  const now = Date.now();
+  const makeProjectItems = (prefix, titlePrefix, baseOffset) =>
+    Array.from({ length: 7 }, (_, index) => ({
+      kind: "antigravity",
+      id: `${prefix}-${index + 1}`,
+      title: `${titlePrefix} ${index + 1}`,
+      state: "idle",
+      attention: "none",
+      workspace: `/r/${prefix}`,
+      updatedAt: new Date(now - baseOffset - index * 60 * 1000).toISOString(),
+    }));
+  const items = [
+    ...makeProjectItems("big", "大项目会话", 60 * 1000),
+    ...makeProjectItems("second", "二号项目会话", 30 * 60 * 1000),
+  ];
+  inboxStream.emit("inbox.updated", { sources: {}, items });
+  await flush();
+
+  const groupByKey = (key) =>
+    find(
+      env.root,
+      (node) => hasClass(node, "project-group") && node.getAttribute("data-project-key") === key,
+    );
+  const headerByKey = (key) =>
+    find(
+      groupByKey(key),
+      (node) => node.getAttribute("data-action") === "toggle-project",
+    );
+  const countItems = (node) =>
+    findAll(node, (child) => child.tagName === "BUTTON" && hasClass(child, "inbox-item")).length;
+  const searchInput = find(
+    env.root,
+    (node) => node.tagName === "INPUT" && node.getAttribute("aria-label") === "搜索会话或项目",
+  );
+  assert.ok(searchInput);
+  assert.equal(countItems(groupByKey("big")), 5);
+  assert.ok(findButton(groupByKey("big"), "展开其余 2 条"));
+  assert.equal(countItems(groupByKey("second")), 5);
+
+  headerByKey("big").click();
+  assert.equal(env.app.getState().sidebarProjectExpanded["antigravity:big"], false);
+  assert.equal(headerByKey("big").getAttribute("aria-expanded"), "false");
+  assert.equal(find(groupByKey("big"), (node) => hasClass(node, "project-items")), null);
+  inboxStream.emit("inbox.updated", { sources: {}, items });
+  await flush();
+  assert.equal(headerByKey("big").getAttribute("aria-expanded"), "false");
+  assert.equal(env.app.getState().sidebarProjectExpanded["antigravity:big"], false);
+
+  searchInput.value = "大项目会话 7";
+  fire(searchInput, "input");
+  assert.equal(headerByKey("big").getAttribute("aria-expanded"), "true");
+  assert.deepEqual(
+    findAll(groupByKey("big"), (node) => node.tagName === "BUTTON" && hasClass(node, "inbox-item")).map(
+      (node) => node.getAttribute("data-id"),
+    ),
+    ["big-7"],
+  );
+  findByClass(env.root, "search-clear").click();
+  assert.equal(headerByKey("big").getAttribute("aria-expanded"), "false");
+
+  headerByKey("big").click();
+  assert.equal(headerByKey("big").getAttribute("aria-expanded"), "true");
+  findButton(groupByKey("big"), "展开其余 2 条").click();
+  assert.equal(countItems(groupByKey("big")), 7);
+  assert.equal(env.app.getState().sidebarProjectShowAll["antigravity:big"], true);
+  inboxStream.emit("inbox.updated", { sources: {}, items });
+  await flush();
+  assert.equal(countItems(groupByKey("big")), 7);
+  assert.equal(findButton(groupByKey("big"), "展开其余 2 条"), null);
+  headerByKey("big").click();
+  assert.equal(headerByKey("big").getAttribute("aria-expanded"), "false");
+
+  searchInput.value = "二号项目会话 6";
+  fire(searchInput, "input");
+  assert.equal(headerByKey("second").getAttribute("aria-expanded"), "true");
+  const secondSix = find(
+    groupByKey("second"),
+    (node) =>
+      node.tagName === "BUTTON" &&
+      hasClass(node, "inbox-item") &&
+      node.getAttribute("data-id") === "second-6",
+  );
+  assert.ok(secondSix);
+  secondSix.click();
+  await flush();
+  assert.equal(env.app.getState().screen, "session");
+  assert.equal(env.app.getState().sessionKey, "antigravity/second-6");
+  findByClass(env.root, "search-clear").click();
+  assert.equal(env.app.getState().inboxQuery, "");
+  assert.equal(headerByKey("second").getAttribute("aria-expanded"), "true");
+  assert.equal(countItems(groupByKey("second")), 7);
+  assert.equal(findButton(groupByKey("second"), "展开其余 2 条"), null);
+  const activeSix = find(
+    groupByKey("second"),
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === "second-6",
+  );
+  assert.ok(activeSix);
+  assert.ok(hasClass(activeSix, "active"));
+  assert.equal(activeSix.getAttribute("aria-current"), "page");
+
+  assert.equal(env.app.getState().sidebarProjectExpanded["antigravity:big"], false);
+  assert.equal(env.app.getState().sidebarProjectShowAll["antigravity:big"], true);
+  findAction(env.root, "open-menu").click();
+  const menuDialog = find(
+    env.root,
+    (node) => node.tagName === "DIALOG" && node.getAttribute("id") === "menu-dialog",
+  );
+  assert.equal(menuDialog.open, true);
+  findAction(menuDialog, "logout").click();
+  await flush();
+  assert.equal(env.app.getState().screen, "unpaired");
+  assert.equal(env.app.getState().inboxFilter, "antigravity");
+  assert.deepEqual(env.app.getState().sidebarProjectExpanded, {});
+  assert.deepEqual(env.app.getState().sidebarProjectShowAll, {});
+
+  const codeInput = find(
+    env.root,
+    (node) => node.tagName === "INPUT" && node.getAttribute("id") === "pair-code",
+  );
+  assert.ok(codeInput);
+  codeInput.value = "12345678";
+  fire(find(env.root, (node) => node.tagName === "FORM"), "submit");
+  await flush();
+  assert.equal(env.app.getState().screen, "inbox");
+  assert.equal(env.app.getState().inboxFilter, "antigravity");
+  assert.deepEqual(env.app.getState().sidebarProjectExpanded, {});
+  assert.deepEqual(env.app.getState().sidebarProjectShowAll, {});
 });
 
 test("顶栏 ··· 菜单抽屉：主题切换持久化、退出吊销会话并关闭菜单", async (t) => {
@@ -3430,6 +3993,7 @@ test("启动首个收件箱快照为空时停留在空态舞台并保持收件�
   assert.equal(env.app.getState().inboxLoaded, true);
   assert.equal(inboxStream.closed, false);
   assert.equal(env.EventSource.active().length, 1);
+  assert.match(findByClass(env.root, "sidebar-empty").textContent, /暂无 Antigravity 会话/);
   const stage = findByClass(env.root, "inbox-stage");
   assert.ok(stage);
   assert.match(stage.textContent, /暂无活跃会话/);
@@ -3445,6 +4009,7 @@ test("启动首个收件箱快照为空时停留在空态舞台并保持收件�
   assert.equal(env.app.getState().screen, "inbox");
   assert.equal(inboxStream.closed, false);
   assert.match(stage.textContent, /在侧边栏选择会话/);
+  findFilterButton(env.root, "codex").click();
   const newItem = find(
     env.root,
     (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === "thread-new",
@@ -3814,8 +4379,11 @@ test("窄屏关闭侧边栏不可聚焦，宽屏切换恢复交互且 dispose �
   assert.equal(sidebar.getAttribute("aria-hidden"), null);
 });
 
-async function openChatSession(t, { fetchHandler, kind = "codex", id = "thread-1", snapshot = null }) {
-  const env = mountApp({ fetchHandler });
+async function openChatSession(
+  t,
+  { fetchHandler, kind = "codex", id = "thread-1", snapshot = null, onMount = null },
+) {
+  const env = mountApp({ fetchHandler, onMount });
   t.after(() => env.app.dispose());
   await env.ready;
   await flush();
@@ -4055,16 +4623,18 @@ test("聊天流：空输入禁用发送，409 delivery_unknown 与失败不落�
   assert.ok(env.app.getState().sessionError);
 });
 
-test("聊天流：智能贴底跟随、上翻显示回底按钮、点击回底与 dispose 清理滚动监听", async (t) => {
+test("聊天流：内部滚动贴底跟随、手势释放 150ms 防抖回底与 dispose 清理滚动监听", async (t) => {
   const { env, stream } = await openChatSession(t, {
     fetchHandler: chatSessionFetch(async (request) =>
       jsonResponse(500, { error: { code: "unexpected", message: request.url } }),
     ),
   });
-  env.document.documentElement.scrollHeight = 1600;
-  env.window.innerHeight = 800;
-  env.window.scrollY = 0;
-  stream.emit("snapshot", {
+  const sessionStream = findByClass(env.root, "session-stream");
+  assert.ok(sessionStream);
+  sessionStream.scrollHeight = 1600;
+  sessionStream.clientHeight = 800;
+  sessionStream.scrollTop = 0;
+  const snapshotBase = {
     kind: "codex",
     id: "thread-1",
     title: "Chat Thread",
@@ -4072,35 +4642,58 @@ test("聊天流：智能贴底跟随、上翻显示回底按钮、点击回底�
     attention: "none",
     latestReply: "历史回复",
     capabilities: { send: true, interrupt: true, respond: true },
-  });
+  };
+  stream.emit("snapshot", snapshotBase);
   await flush();
-  assert.equal(env.window.scrollY, 800);
-  assert.equal((env.window.listeners.get("scroll") || []).length, 1);
+  assert.equal(sessionStream.scrollTop, 800);
+  assert.equal(env.window.scrollY, 0);
+  assert.equal((sessionStream.listeners.get("scroll") || []).length, 1);
+  assert.equal((sessionStream.listeners.get("touchmove") || []).length, 1);
+  assert.equal((sessionStream.listeners.get("wheel") || []).length, 1);
+  assert.equal((sessionStream.listeners.get("pointerdown") || []).length, 0);
+  assert.equal(env.scheduler.runNext(), true);
 
-  env.window.scrollY = 200;
-  env.window.dispatchEvent(new FakeEvent("scroll", { target: env.window }));
+  sessionStream.scrollHeight = 2000;
+  stream.emit("snapshot", { ...snapshotBase, latestReply: "历史回复\n继续输出" });
+  await flush();
+  assert.equal(sessionStream.scrollTop, 1200);
+  assert.equal(env.app.getState().scrollFollowMode, "following");
   const scrollButton = findByClass(env.root, "scroll-bottom-btn");
   assert.ok(scrollButton);
-  assert.equal(scrollButton.hidden, false);
+  assert.equal(scrollButton.hidden, true);
   assert.equal(scrollButton.getAttribute("data-action"), "scroll-bottom");
   assert.equal(scrollButton.getAttribute("aria-label"), "回到底部");
+  assert.equal(env.scheduler.runNext(), true);
 
-  stream.emit("turn.progress", { text: "正在读取文件" });
+  sessionStream.scrollTop = 900;
+  sessionStream.dispatchEvent(new FakeEvent("touchmove", { target: sessionStream }));
+  sessionStream.dispatchEvent(new FakeEvent("scroll", { target: sessionStream }));
+  assert.equal(env.app.getState().scrollFollowMode, "released");
+  assert.equal(scrollButton.hidden, true);
+  assert.deepEqual(
+    env.scheduler.pending().map((timer) => timer.delay),
+    [150],
+  );
+  assert.equal(env.scheduler.runNext(), true);
   await flush();
-  assert.equal(env.window.scrollY, 200);
+  assert.equal(scrollButton.hidden, false);
+
+  sessionStream.scrollHeight = 2200;
+  stream.emit("snapshot", { ...snapshotBase, latestReply: "历史回复\n后台继续增长" });
+  await flush();
+  assert.equal(sessionStream.scrollTop, 900);
   assert.equal(scrollButton.hidden, false);
 
   scrollButton.click();
-  assert.equal(env.window.scrollY, 800);
+  assert.equal(sessionStream.scrollTop, 1400);
   assert.equal(scrollButton.hidden, true);
-
-  env.document.documentElement.scrollHeight = 2200;
-  stream.emit("turn.progress", { text: "正在修改文件" });
-  await flush();
-  assert.equal(env.window.scrollY, 1400);
+  assert.equal(env.app.getState().scrollFollowMode, "following");
 
   env.app.dispose();
-  assert.equal((env.window.listeners.get("scroll") || []).length, 0);
+  assert.equal((sessionStream.listeners.get("scroll") || []).length, 0);
+  assert.equal((sessionStream.listeners.get("touchmove") || []).length, 0);
+  assert.equal((sessionStream.listeners.get("wheel") || []).length, 0);
+  assert.equal(env.scheduler.pending().length, 0);
 });
 
 test("聊天流：202 后陈旧 idle 快照不清除 accepted 活轮次，用户气泡保持在旧回复下方", async (t) => {
@@ -4347,4 +4940,564 @@ test("聊天流：Antigravity 新偏移同文案 turn.started 不误吞合法重
     findAll(env.root, (node) => hasClass(node, "user-bubble")).map((node) => node.textContent),
     ["继续", "继续"],
   );
+});
+
+test("单主槽位 Send/Steer/Stop、500ms 停止冷却与运行耳标", async (t) => {
+  let messageCalls = 0;
+  let interruptCalls = 0;
+  const { env, stream } = await openChatSession(t, {
+    fetchHandler: chatSessionFetch(async (request) => {
+      if (request.url.endsWith("/interrupt") && request.method === "POST") {
+        interruptCalls += 1;
+        return jsonResponse(202, { accepted: true, turnId: "turn-1" });
+      }
+      if (request.url.endsWith("/messages") && request.method === "POST") {
+        messageCalls += 1;
+        const body = JSON.parse(request.body || "{}");
+        return jsonResponse(202, {
+          accepted: true,
+          action: "steer",
+          turnId: "turn-1",
+          clientMessageId: body.clientMessageId,
+        });
+      }
+      return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+    }),
+    snapshot: {
+      kind: "codex",
+      id: "thread-1",
+      title: "Chat Thread",
+      state: "running",
+      attention: "none",
+      activeTurnId: "turn-1",
+      capabilities: { send: true, interrupt: true, respond: true },
+      progress: ["执行中步骤"],
+      interactions: [],
+    },
+  });
+  const mainButton = findByClass(env.root, "composer-send");
+  assert.equal(mainButton.getAttribute("data-action"), "interrupt");
+  assert.equal(mainButton.getAttribute("aria-label"), "停止");
+  assert.ok(hasClass(mainButton, "is-stop"));
+  assert.equal(mainButton.disabled, false);
+  assert.ok(find(mainButton, (node) => node.tagName === "RECT"));
+
+  const earBar = findByClass(env.root, "activity-earbar");
+  assert.ok(earBar);
+  assert.equal(earBar.hidden, false);
+  assert.match(earBar.textContent, /执行中步骤/);
+  const earStop = findAction(env.root, "interrupt-earbar");
+  assert.ok(earStop);
+  assert.equal(earStop.hidden, false);
+  assert.equal(earStop.disabled, false);
+  const earTimer = findByClass(earBar, "activity-earbar-timer");
+  assert.ok(earTimer);
+  assert.equal(earTimer.textContent, "0:00");
+  assert.ok(env.scheduler.pending().some((timer) => timer.delay === 1000));
+
+  mainButton.click();
+  const interruptDialog = find(
+    env.root,
+    (node) => node.tagName === "DIALOG" && node.getAttribute("id") === "interrupt-dialog",
+  );
+  assert.equal(interruptDialog.open, true);
+  fire(interruptDialog, "cancel");
+  assert.equal(interruptDialog.open, false);
+
+  const textarea = find(env.root, (node) => node.tagName === "TEXTAREA");
+  textarea.value = "补充指令";
+  fire(textarea, "input");
+  assert.equal(mainButton.getAttribute("data-action"), "send");
+  assert.equal(mainButton.getAttribute("aria-label"), "Steer");
+  assert.ok(hasClass(mainButton, "is-steer"));
+  assert.equal(mainButton.disabled, false);
+  assert.ok(
+    find(
+      mainButton,
+      (node) =>
+        node.tagName === "PATH" &&
+        String(node.getAttribute("d") || "").includes("M6 18c0-6.2"),
+    ),
+  );
+
+  textarea.value = "";
+  fire(textarea, "input");
+  assert.equal(mainButton.getAttribute("aria-label"), "停止");
+  earStop.click();
+  assert.equal(interruptDialog.open, true);
+  findButton(interruptDialog, "确认停止").click();
+  await flush();
+  assert.equal(interruptCalls, 1);
+  assert.equal(env.app.getState().interruptBusy, true);
+  assert.equal(mainButton.disabled, true);
+  assert.equal(mainButton.getAttribute("aria-label"), "正在停止");
+
+  stream.emit("turn.terminal", { turnId: "turn-1", state: "idle", reply: "完成" });
+  await flush();
+  const state = env.app.getState();
+  assert.equal(state.interruptBusy, false);
+  assert.ok(state.stopGuardUntil > Date.now());
+  assert.equal(mainButton.getAttribute("data-action"), "send");
+  assert.equal(mainButton.getAttribute("aria-label"), "发送");
+  assert.equal(mainButton.disabled, true);
+  textarea.value = "补充指令";
+  fire(textarea, "input");
+  assert.equal(mainButton.disabled, false);
+  mainButton.click();
+  await flush();
+  assert.equal(messageCalls, 0);
+
+  state.stopGuardUntil = 0;
+  mainButton.click();
+  await flush();
+  assert.equal(messageCalls, 1);
+
+  stream.emit("interaction.pending", {
+    id: "int-1",
+    kind: "approval",
+    prompt: "确认吗",
+    options: [{ id: "allow_once", label: "允许" }],
+  });
+  await flush();
+  assert.equal(earBar.hidden, true);
+});
+
+test("外接键盘 Enter 发送、软键盘换行与 Safari 30ms 中文 IME 保护", async (t) => {
+  let coarse = true;
+  const viewportListeners = { resize: new Set(), scroll: new Set() };
+  const visualViewport = {
+    width: 390,
+    height: 800,
+    offsetTop: 0,
+    addEventListener(type, handler) {
+      if (viewportListeners[type]) {
+        viewportListeners[type].add(handler);
+      }
+    },
+    removeEventListener(type, handler) {
+      if (viewportListeners[type]) {
+        viewportListeners[type].delete(handler);
+      }
+    },
+  };
+  const messageCalls = [];
+  const { env } = await openChatSession(t, {
+    fetchHandler: chatSessionFetch(async (request) => {
+      if (request.url.endsWith("/messages") && request.method === "POST") {
+        const body = JSON.parse(request.body || "{}");
+        messageCalls.push(body.text);
+        return jsonResponse(202, {
+          accepted: true,
+          action: "start",
+          turnId: "turn-k",
+          clientMessageId: body.clientMessageId,
+        });
+      }
+      return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+    }),
+    snapshot: {
+      kind: "codex",
+      id: "thread-1",
+      title: "Chat Thread",
+      state: "idle",
+      attention: "none",
+      capabilities: { send: true, interrupt: true, respond: true },
+    },
+    onMount: (value) => {
+      value.window.innerWidth = 390;
+      value.window.innerHeight = 800;
+      value.window.visualViewport = visualViewport;
+      value.window.matchMedia = (query) => ({
+        matches: String(query).includes("pointer: coarse") ? coarse : false,
+      });
+    },
+  });
+  const textarea = find(env.root, (node) => node.tagName === "TEXTAREA");
+  assert.equal(textarea.getAttribute("enterkeyhint"), "enter");
+  const pressEnter = (extra = {}) => {
+    const event = new FakeEvent("keydown", {
+      key: "Enter",
+      code: "Enter",
+      target: textarea,
+      ...extra,
+    });
+    textarea.dispatchEvent(event);
+    return event;
+  };
+
+  textarea.value = "外接键盘";
+  fire(textarea, "input");
+  let enterEvent = pressEnter();
+  assert.equal(enterEvent.defaultPrevented, true);
+  await flush();
+  assert.deepEqual(messageCalls, ["外接键盘"]);
+
+  textarea.value = "换行草稿";
+  fire(textarea, "input");
+  enterEvent = pressEnter({ shiftKey: true });
+  assert.equal(enterEvent.defaultPrevented, false);
+  await flush();
+  assert.deepEqual(messageCalls, ["外接键盘"]);
+
+  enterEvent = pressEnter({ code: "" });
+  assert.equal(enterEvent.defaultPrevented, false);
+  await flush();
+  assert.deepEqual(messageCalls, ["外接键盘"]);
+
+  visualViewport.height = 600;
+  enterEvent = pressEnter();
+  assert.equal(enterEvent.defaultPrevented, false);
+  await flush();
+  assert.deepEqual(messageCalls, ["外接键盘"]);
+
+  visualViewport.height = 800;
+  textarea.value = "小键盘回车";
+  fire(textarea, "input");
+  enterEvent = pressEnter({ code: "NumpadEnter" });
+  assert.equal(enterEvent.defaultPrevented, true);
+  await flush();
+  assert.deepEqual(messageCalls, ["外接键盘", "小键盘回车"]);
+
+  textarea.value = "组合输入";
+  fire(textarea, "input");
+  fire(textarea, "compositionend");
+  enterEvent = pressEnter();
+  assert.equal(enterEvent.defaultPrevented, false);
+  await flush();
+  assert.deepEqual(messageCalls, ["外接键盘", "小键盘回车"]);
+
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  enterEvent = pressEnter();
+  assert.equal(enterEvent.defaultPrevented, true);
+  await flush();
+  assert.deepEqual(messageCalls, ["外接键盘", "小键盘回车", "组合输入"]);
+
+  visualViewport.height = 500;
+  textarea.value = "命令发送";
+  fire(textarea, "input");
+  enterEvent = pressEnter({ ctrlKey: true });
+  assert.equal(enterEvent.defaultPrevented, true);
+  await flush();
+  assert.deepEqual(messageCalls, ["外接键盘", "小键盘回车", "组合输入", "命令发送"]);
+
+  textarea.value = "元发送";
+  fire(textarea, "input");
+  enterEvent = pressEnter({ metaKey: true });
+  assert.equal(enterEvent.defaultPrevented, true);
+  await flush();
+  assert.deepEqual(messageCalls, [
+    "外接键盘",
+    "小键盘回车",
+    "组合输入",
+    "命令发送",
+    "元发送",
+  ]);
+});
+
+test("点击聊天流内控件不误断跟底，真实上翻滚动才释放回底胶囊", async (t) => {
+  const { env, stream } = await openChatSession(t, {
+    fetchHandler: chatSessionFetch(async (request) =>
+      jsonResponse(500, { error: { code: "unexpected", message: request.url } }),
+    ),
+  });
+  const sessionStream = findByClass(env.root, "session-stream");
+  assert.ok(sessionStream);
+  sessionStream.scrollHeight = 1600;
+  sessionStream.clientHeight = 800;
+  sessionStream.scrollTop = 0;
+  const snapshotBase = {
+    kind: "codex",
+    id: "thread-1",
+    title: "Chat Thread",
+    state: "idle",
+    attention: "none",
+    capabilities: { send: true, interrupt: true, respond: true },
+    latestReply: ["说明", "", "```js", "const copied = 1;", "```"].join("\n"),
+  };
+  stream.emit("snapshot", snapshotBase);
+  await flush();
+  assert.equal(sessionStream.scrollTop, 800);
+  assert.equal(env.scheduler.runNext(), true);
+
+  sessionStream.scrollHeight = 2000;
+  stream.emit("snapshot", { ...snapshotBase, latestReply: `${snapshotBase.latestReply}\n继续` });
+  await flush();
+  assert.equal(sessionStream.scrollTop, 1200);
+  assert.equal(env.app.getState().scrollFollowMode, "following");
+  assert.equal(env.scheduler.runNext(), true);
+  const scrollButton = findByClass(env.root, "scroll-bottom-btn");
+  assert.ok(scrollButton);
+  assert.equal(scrollButton.hidden, true);
+
+  sessionStream.scrollHeight = 2100;
+  sessionStream.scrollTop = 1200;
+  assert.ok(sessionStream.scrollHeight - sessionStream.clientHeight - sessionStream.scrollTop > 40);
+  sessionStream.dispatchEvent(new FakeEvent("pointerdown", { target: sessionStream }));
+  const copyButton = findButton(sessionStream, "复制");
+  assert.ok(copyButton);
+  copyButton.click();
+  await flush();
+  assert.equal(env.app.getState().scrollFollowMode, "following");
+  assert.equal(scrollButton.hidden, true);
+
+  sessionStream.dispatchEvent(
+    new FakeEvent("wheel", { target: sessionStream, deltaY: 60 }),
+  );
+  sessionStream.dispatchEvent(new FakeEvent("scroll", { target: sessionStream }));
+  assert.equal(env.app.getState().scrollFollowMode, "following");
+  assert.equal(scrollButton.hidden, true);
+
+  sessionStream.scrollTop = 900;
+  sessionStream.dispatchEvent(new FakeEvent("touchmove", { target: sessionStream }));
+  assert.equal(env.app.getState().scrollFollowMode, "following");
+  sessionStream.dispatchEvent(new FakeEvent("scroll", { target: sessionStream }));
+  assert.equal(env.app.getState().scrollFollowMode, "released");
+  assert.equal(scrollButton.hidden, true);
+  assert.deepEqual(
+    env.scheduler.pending().map((timer) => timer.delay),
+    [150],
+  );
+  assert.equal(env.scheduler.runNext(), true);
+  await flush();
+  assert.equal(scrollButton.hidden, false);
+});
+
+test("审批按钮分级、长消息折叠、HTTP 复制降级与代码/Diff 换行截断", async (t) => {
+  const longText = Array.from({ length: 12 }, (_, index) => `第 ${index + 1} 行超长消息`).join(
+    "\n",
+  );
+  const snapshot = {
+    kind: "codex",
+    id: "thread-1",
+    title: "Chat Thread",
+    state: "idle",
+    attention: "none",
+    capabilities: { send: true, interrupt: true, respond: true },
+    messages: [
+      { id: "u-long", role: "user", text: longText },
+      { id: "a-1", role: "assistant", text: "收到" },
+    ],
+    interactions: [
+      {
+        id: "int-1",
+        kind: "approval",
+        prompt: "请选择",
+        options: [
+          { id: "reject", label: "拒绝" },
+          { id: "always", kind: "always", label: "始终允许" },
+          { id: "allow_once", label: "允许一次" },
+          { id: "deny", label: "取消" },
+        ],
+      },
+    ],
+  };
+  const { env, stream } = await openChatSession(t, {
+    fetchHandler: chatSessionFetch(async (request) =>
+      jsonResponse(500, { error: { code: "unexpected", message: request.url } }),
+    ),
+    snapshot,
+  });
+
+  const card = find(
+    env.root,
+    (node) => node.getAttribute && node.getAttribute("data-interaction-id") === "int-1",
+  );
+  assert.ok(card);
+  const approvalButtons = findAll(
+    card,
+    (node) => node.tagName === "BUTTON" && hasClass(node, "approval-option"),
+  );
+  assert.deepEqual(
+    approvalButtons.map((node) => node.textContent),
+    ["允许一次", "始终允许", "拒绝", "取消"],
+  );
+  assert.ok(hasClass(approvalButtons[0], "primary"));
+  assert.ok(hasClass(approvalButtons[1], "secondary"));
+  assert.ok(hasClass(approvalButtons[2], "danger"));
+  assert.ok(hasClass(approvalButtons[3], "danger"));
+
+  let bubble = find(env.root, (node) => hasClass(node, "user-bubble"));
+  assert.ok(bubble);
+  assert.ok(hasClass(bubble, "collapsed"));
+  let toggle = find(
+    env.root,
+    (node) => node.getAttribute && node.getAttribute("data-action") === "toggle-user-message",
+  );
+  assert.ok(toggle);
+  assert.equal(toggle.hidden, false);
+  assert.equal(toggle.textContent, "展开全文");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  toggle.click();
+  assert.equal(hasClass(bubble, "collapsed"), false);
+  assert.equal(toggle.textContent, "收起");
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+
+  stream.emit("snapshot", snapshot);
+  await flush();
+  bubble = find(env.root, (node) => hasClass(node, "user-bubble"));
+  toggle = find(
+    env.root,
+    (node) => node.getAttribute && node.getAttribute("data-action") === "toggle-user-message",
+  );
+  assert.equal(hasClass(bubble, "collapsed"), false);
+  assert.equal(toggle.textContent, "收起");
+  toggle.click();
+  assert.equal(hasClass(bubble, "collapsed"), true);
+  assert.equal(toggle.textContent, "展开全文");
+
+  const document = new FakeDocument();
+  document.defaultView = { navigator: {} };
+  const baseCreate = document.createElement.bind(document);
+  let tempTextarea = null;
+  document.createElement = (tagName) => {
+    const node = baseCreate(tagName);
+    if (String(tagName).toLowerCase() === "textarea") {
+      tempTextarea = node;
+    }
+    return node;
+  };
+  let copied = "";
+  document.execCommand = (command) => {
+    if (command !== "copy") {
+      return false;
+    }
+    copied = tempTextarea ? tempTextarea.value : "";
+    return true;
+  };
+  assert.equal(await copyTextFallback(document, "内网文本"), true);
+  assert.equal(copied, "内网文本");
+  assert.equal(tempTextarea.parentNode, null);
+  assert.equal(tempTextarea.getAttribute("readonly"), "");
+
+  copied = "";
+  tempTextarea = null;
+  const markdownView = renderMarkdown(document, ["```js", "const value = 1;", "```"].join("\n"));
+  const copyButton = findButton(markdownView, "复制");
+  assert.ok(copyButton);
+  copyButton.click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(copied, "const value = 1;");
+  assert.equal(copyButton.textContent, "已复制");
+
+  const codeBlock = find(markdownView, (node) => hasClass(node, "code-block"));
+  const codeWrapToggle = find(
+    markdownView,
+    (node) => node.getAttribute && node.getAttribute("data-action") === "toggle-code-wrap",
+  );
+  assert.ok(codeBlock);
+  assert.ok(codeWrapToggle);
+  assert.equal(codeWrapToggle.textContent, "换行");
+  codeWrapToggle.click();
+  assert.ok(hasClass(codeBlock, "wrapped"));
+  assert.equal(codeWrapToggle.textContent, "横滑");
+  codeWrapToggle.click();
+  assert.equal(hasClass(codeBlock, "wrapped"), false);
+  assert.equal(codeWrapToggle.textContent, "换行");
+
+  let injected = "";
+  const injectedMarkdown = renderMarkdown(document, "```\ninjected\n```", {
+    copyText: async (text) => {
+      injected = text;
+      return true;
+    },
+  });
+  findButton(injectedMarkdown, "复制").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(injected, "injected");
+
+  const longPatch = Array.from(
+    { length: MAX_DIFF_RENDER_LINES + 50 },
+    (_, index) => `+line ${index}`,
+  ).join("\n");
+  const diffView = renderDiff(document, {
+    files: [{ path: "big.js", patch: longPatch }],
+  });
+  assert.equal(
+    findAll(diffView, (node) => hasClass(node, "diff-line")).length,
+    MAX_DIFF_RENDER_LINES,
+  );
+  const diffHint = find(diffView, (node) => hasClass(node, "diff-render-hint"));
+  assert.ok(diffHint);
+  assert.equal(diffHint.textContent, "内容较长，仅展示前段差异");
+  const diffWrapToggle = find(
+    diffView,
+    (node) => node.getAttribute && node.getAttribute("data-action") === "toggle-diff-wrap",
+  );
+  assert.ok(diffWrapToggle);
+  assert.equal(diffWrapToggle.textContent, "换行");
+  diffWrapToggle.click();
+  assert.ok(hasClass(diffView, "wrapped"));
+  assert.equal(diffWrapToggle.textContent, "横滑");
+  diffWrapToggle.click();
+  assert.equal(hasClass(diffView, "wrapped"), false);
+  assert.equal(diffWrapToggle.textContent, "换行");
+
+  const hugeLineDiff = renderDiff(document, {
+    files: [{ path: "huge.txt", patch: "x".repeat(200001) }],
+  });
+  assert.equal(findAll(hugeLineDiff, (node) => hasClass(node, "diff-line")).length, 0);
+  assert.ok(find(hugeLineDiff, (node) => hasClass(node, "diff-render-hint")));
+});
+
+test("visualViewport 变量同步与 dispose 清理监听及定时器", async (t) => {
+  const viewportListeners = { resize: new Set(), scroll: new Set() };
+  const visualViewport = {
+    height: 700,
+    offsetTop: 0,
+    addEventListener(type, handler) {
+      if (viewportListeners[type]) {
+        viewportListeners[type].add(handler);
+      }
+    },
+    removeEventListener(type, handler) {
+      if (viewportListeners[type]) {
+        viewportListeners[type].delete(handler);
+      }
+    },
+  };
+  const { env } = await openChatSession(t, {
+    fetchHandler: chatSessionFetch(async (request) =>
+      jsonResponse(500, { error: { code: "unexpected", message: request.url } }),
+    ),
+    snapshot: {
+      kind: "codex",
+      id: "thread-1",
+      title: "Chat Thread",
+      state: "running",
+      attention: "none",
+      activeTurnId: "turn-1",
+      capabilities: { send: true, interrupt: true, respond: true },
+      progress: ["运行中"],
+      interactions: [],
+    },
+    onMount: (value) => {
+      value.window.visualViewport = visualViewport;
+    },
+  });
+  assert.equal(env.root.style.getPropertyValue("--vvh"), "700px");
+  assert.equal(env.root.style.getPropertyValue("--vv-top"), "0px");
+  assert.equal(viewportListeners.resize.size, 1);
+  assert.equal(viewportListeners.scroll.size, 1);
+
+  visualViewport.height = 540;
+  visualViewport.offsetTop = 12;
+  for (const handler of [...viewportListeners.resize]) {
+    handler();
+  }
+  assert.equal(env.root.style.getPropertyValue("--vvh"), "540px");
+  assert.equal(env.root.style.getPropertyValue("--vv-top"), "12px");
+
+  visualViewport.height = 530;
+  visualViewport.offsetTop = 7;
+  for (const handler of [...viewportListeners.scroll]) {
+    handler();
+  }
+  assert.equal(env.root.style.getPropertyValue("--vvh"), "530px");
+  assert.equal(env.root.style.getPropertyValue("--vv-top"), "7px");
+  assert.ok(env.scheduler.pending().some((timer) => timer.delay === 1000));
+
+  env.app.dispose();
+  assert.equal(viewportListeners.resize.size, 0);
+  assert.equal(viewportListeners.scroll.size, 0);
+  assert.equal(env.scheduler.pending().length, 0);
 });

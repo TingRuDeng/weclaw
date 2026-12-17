@@ -219,6 +219,128 @@ export function pendingCount(inbox) {
   return inboxSections(inbox).pending.length;
 }
 
+export function pendingCountByKind(inbox) {
+  const counts = { antigravity: 0, codex: 0 };
+  const items = Array.isArray(inbox && inbox.items) ? inbox.items : [];
+  for (const item of items) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const kind = String(item.kind || "").trim().toLowerCase();
+    if (kind !== "antigravity" && kind !== "codex") {
+      continue;
+    }
+    const attention = String(item.attention || "").trim().toLowerCase();
+    if (attention && attention !== "none") {
+      counts[kind] += 1;
+    }
+  }
+  return counts;
+}
+
+export function groupInboxByProject(
+  items,
+  { kind = "antigravity", query = "", activeSessionKey = "" } = {},
+) {
+  const targetKind = String(kind || "").trim().toLowerCase() === "codex" ? "codex" : "antigravity";
+  const needle = String(query || "").trim().toLowerCase();
+  const list = Array.isArray(items) ? items : [];
+  const groups = new Map();
+  for (const item of list) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const itemKind = String(item.kind || "").trim().toLowerCase();
+    if (itemKind !== targetKind) {
+      continue;
+    }
+    const workspace = shortProjectName(item.workspace || item.project || item.repoRoot || "");
+    if (needle) {
+      const title = String(item.title || "").toLowerCase();
+      if (!title.includes(needle) && !workspace.toLowerCase().includes(needle)) {
+        continue;
+      }
+    }
+    const isOther = !workspace;
+    const key = isOther ? "__other__" : workspace;
+    const label = isOther ? "其他会话" : workspace;
+    let project = groups.get(key);
+    if (!project) {
+      project = {
+        key,
+        label,
+        isOther,
+        items: [],
+        pendingCount: 0,
+        runningCount: 0,
+        latestUpdatedAt: 0,
+        containsActive: false,
+      };
+      groups.set(key, project);
+    }
+    project.items.push(item);
+    const attention = String(item.attention || "").trim().toLowerCase();
+    const itemState = String(item.state || "").trim().toLowerCase();
+    if (attention && attention !== "none") {
+      project.pendingCount += 1;
+    } else if (itemState === "running" || itemState === "cancelling") {
+      project.runningCount += 1;
+    }
+    const stamp = timestampValue(item.updatedAt);
+    if (stamp > project.latestUpdatedAt) {
+      project.latestUpdatedAt = stamp;
+    }
+    const itemKey = `${String(item.kind || "").toLowerCase()}/${item.id}`;
+    if (
+      activeSessionKey &&
+      (itemKey === activeSessionKey || `${item.kind}/${item.id}` === activeSessionKey)
+    ) {
+      project.containsActive = true;
+    }
+  }
+  const itemPriority = (item) => {
+    const attention = String(item.attention || "").trim().toLowerCase();
+    if (attention && attention !== "none") {
+      return 0;
+    }
+    const itemState = String(item.state || "").trim().toLowerCase();
+    if (itemState === "running" || itemState === "cancelling") {
+      return 1;
+    }
+    return 2;
+  };
+  const projects = [...groups.values()];
+  for (const project of projects) {
+    project.items.sort((left, right) => {
+      const priorityDelta = itemPriority(left) - itemPriority(right);
+      if (priorityDelta !== 0) {
+        return priorityDelta;
+      }
+      const timeDelta = timestampValue(right.updatedAt) - timestampValue(left.updatedAt);
+      if (timeDelta !== 0) {
+        return timeDelta;
+      }
+      return String(left.id || "").localeCompare(String(right.id || ""));
+    });
+  }
+  projects.sort((left, right) => {
+    if (left.isOther !== right.isOther) {
+      return left.isOther ? 1 : -1;
+    }
+    const leftPending = left.pendingCount > 0 ? 1 : 0;
+    const rightPending = right.pendingCount > 0 ? 1 : 0;
+    if (leftPending !== rightPending) {
+      return rightPending - leftPending;
+    }
+    const timeDelta = right.latestUpdatedAt - left.latestUpdatedAt;
+    if (timeDelta !== 0) {
+      return timeDelta;
+    }
+    return left.label.localeCompare(right.label);
+  });
+  return projects;
+}
+
 export function pickInitialSession(inbox) {
   const sections = inboxSections(inbox);
   return sections.pending[0] || sections.running[0] || sections.recent[0] || null;

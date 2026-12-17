@@ -1,19 +1,18 @@
 import { createBridge, extractPairFromLocation } from "./bridge.js";
-import { el, replaceChildren, renderDiff, renderMarkdown, svgIcon } from "./render.js";
+import { copyTextFallback, el, replaceChildren, renderDiff, renderMarkdown, svgIcon } from "./render.js";
 import {
   RUNS_POLL_ACTIVE_MS,
   RUNS_POLL_IDLE_MS,
-  extractInboxProjects,
   extractRunsPayload,
-  filterInboxItems,
   filterRuns,
   formatRelativeTime,
   formatUpdatedAt,
-  inboxSections,
+  groupInboxByProject,
   interactionKindLabel,
   normalizeCapabilities,
   normalizeFeatures,
   pendingCount,
+  pendingCountByKind,
   pickInitialSession,
   relatedRunsSummary,
   sessionStateLabel,
@@ -196,10 +195,10 @@ export function createMobileApp(options = {}) {
     deviceName: "",
     inbox: { sources: {}, items: [] },
     inboxError: "",
-    inboxFilter: "all",
-    inboxProject: "",
+    inboxFilter: "antigravity",
     inboxQuery: "",
-    inboxRecentExpanded: false,
+    sidebarProjectExpanded: {},
+    sidebarProjectShowAll: {},
     sidebarOpen: false,
     inboxLoaded: false,
     sidebarRefreshing: false,
@@ -221,6 +220,8 @@ export function createMobileApp(options = {}) {
     composerText: "",
     sessionSentMessages: [],
     composerBusy: false,
+    stopGuardUntil: 0,
+    scrollFollowMode: "following",
     interactionBusyId: "",
     interactionSelections: {},
     interactionErrors: {},
@@ -282,13 +283,27 @@ export function createMobileApp(options = {}) {
   let sidebarMediaQuery = null;
   let sidebarMediaListener = null;
   let disposed = false;
-  let autoScrollSticky = true;
-  let programmaticSmoothScroll = false;
-  let lastScrollDistance = 0;
   let sessionScrollAttached = false;
+  let sessionScrollTarget = null;
+  let sessionScrollHandlers = null;
   let sessionFirstSnapshot = true;
   let liveTurnCounter = 0;
   let localSendSeq = 0;
+  let followMode = "following";
+  let programmaticScrollHold = false;
+  let programmaticScrollTimer = null;
+  let lastUserScrollIntentAt = 0;
+  let scrollBottomRevealTimer = null;
+  let activityTimer = null;
+  let activityTimerLiveKey = "";
+  let activityTimerStartedAt = 0;
+  let lastCompositionEndAt = 0;
+  let viewportBaselineHeight = 0;
+  let viewportOrientation = "";
+  let visualViewportTarget = null;
+  let visualViewportResizeHandler = null;
+  let visualViewportScrollHandler = null;
+  const expandedUserMessages = new Set();
 
   function currentTheme() {
     let saved = "";
@@ -660,13 +675,35 @@ export function createMobileApp(options = {}) {
     refs.sidebarBackdrop = el(doc, "div", {
       class: "sidebar-backdrop",
       props: { hidden: true },
-      on: { click: () => closeSidebar() },
+      on: {
+        click: () => closeSidebar(),
+        touchstart: (event) => {
+          if (event && typeof event.preventDefault === "function") {
+            event.preventDefault();
+          }
+          if (event && typeof event.stopPropagation === "function") {
+            event.stopPropagation();
+          }
+          closeSidebar();
+        },
+      },
     });
     refs.sidebar = el(doc, "aside", {
       class: "sidebar",
       attrs: { id: "app-sidebar", "aria-label": "会话侧边栏" },
       props: { hidden: !state.paired },
     });
+    if (typeof refs.sidebar.addEventListener === "function") {
+      refs.sidebar.addEventListener(
+        "touchstart",
+        (event) => {
+          if (event && typeof event.stopPropagation === "function") {
+            event.stopPropagation();
+          }
+        },
+        { passive: true },
+      );
+    }
 
     const head = el(doc, "div", { class: "sidebar-head" });
     const brandRow = el(doc, "div", { class: "sidebar-brand-row" });
@@ -714,7 +751,6 @@ export function createMobileApp(options = {}) {
     });
     refs.sidebarSearchInput.addEventListener("input", (event) => {
       state.inboxQuery = String((event && event.target && event.target.value) || "");
-      state.inboxRecentExpanded = false;
       updateSidebarUI();
     });
     refs.sidebarSearchClear = el(doc, "button", {
@@ -725,7 +761,6 @@ export function createMobileApp(options = {}) {
       on: {
         click: () => {
           state.inboxQuery = "";
-          state.inboxRecentExpanded = false;
           if (refs.sidebarSearchInput.value !== "") {
             refs.sidebarSearchInput.value = "";
           }
@@ -736,49 +771,39 @@ export function createMobileApp(options = {}) {
     searchField.appendChild(refs.sidebarSearchInput);
     searchField.appendChild(refs.sidebarSearchClear);
 
-    const filterRow = el(doc, "div", { class: "inbox-filter-row" });
     const segmented = el(doc, "div", {
       class: "filter-segmented",
       attrs: { role: "group", "aria-label": "按来源筛选" },
     });
     refs.sidebarFilterButtons = {};
+    refs.sidebarFilterBadges = {};
     for (const [key, label] of [
-      ["all", "全部"],
-      ["antigravity", "AG"],
+      ["antigravity", "Antigravity"],
       ["codex", "Codex"],
     ]) {
+      const badge = el(doc, "span", {
+        class: "filter-pending-badge",
+        attrs: { "aria-label": `${label} 待处理数量` },
+        props: { hidden: true },
+      });
       const button = el(doc, "button", {
         class: "filter-pill",
-        text: label,
         attrs: { type: "button", "data-kind-filter": key },
         on: {
           click: () => {
             state.inboxFilter = key;
-            state.inboxRecentExpanded = false;
             updateSidebarUI();
           },
         },
-      });
+      }, [label, badge]);
       refs.sidebarFilterButtons[key] = button;
+      refs.sidebarFilterBadges[key] = badge;
       segmented.appendChild(button);
     }
-    refs.sidebarProjectSelect = el(doc, "select", {
-      class: "project-select",
-      attrs: { "data-filter": "inbox-project", "aria-label": "按项目筛选会话" },
-      on: {
-        change: (event) => {
-          state.inboxProject = String((event && event.target && event.target.value) || "");
-          state.inboxRecentExpanded = false;
-          updateSidebarUI();
-        },
-      },
-    });
-    filterRow.appendChild(segmented);
-    filterRow.appendChild(refs.sidebarProjectSelect);
     head.appendChild(refs.sourcesBanner);
     head.appendChild(refs.sidebarError);
     head.appendChild(searchField);
-    head.appendChild(filterRow);
+    head.appendChild(segmented);
     refs.sidebar.appendChild(head);
 
     const scroll = el(doc, "div", { class: "sidebar-scroll" });
@@ -977,6 +1002,69 @@ export function createMobileApp(options = {}) {
     }
   }
 
+  function updateVisualViewportVars() {
+    updateViewportBaseline();
+    const style = root && root.style;
+    if (!style || typeof style.setProperty !== "function") {
+      return;
+    }
+    const viewport = win && win.visualViewport;
+    if (!viewport) {
+      if (typeof style.removeProperty === "function") {
+        style.removeProperty("--vvh");
+        style.removeProperty("--vv-top");
+      }
+      return;
+    }
+    const height = Number(viewport.height);
+    const offsetTop = Number(viewport.offsetTop || 0);
+    if (Number.isFinite(height) && height > 0) {
+      style.setProperty("--vvh", `${Math.round(height)}px`);
+    }
+    if (Number.isFinite(offsetTop)) {
+      style.setProperty("--vv-top", `${Math.round(offsetTop)}px`);
+    }
+  }
+
+  function attachVisualViewportListener() {
+    const viewport = win && win.visualViewport;
+    if (!viewport || typeof viewport.addEventListener !== "function") {
+      updateVisualViewportVars();
+      return;
+    }
+    visualViewportTarget = viewport;
+    visualViewportResizeHandler = () => {
+      if (!disposed) {
+        updateVisualViewportVars();
+      }
+    };
+    visualViewportScrollHandler = () => {
+      if (!disposed) {
+        updateVisualViewportVars();
+      }
+    };
+    viewport.addEventListener("resize", visualViewportResizeHandler);
+    viewport.addEventListener("scroll", visualViewportScrollHandler);
+    updateVisualViewportVars();
+  }
+
+  function detachVisualViewportListener() {
+    if (
+      visualViewportTarget &&
+      typeof visualViewportTarget.removeEventListener === "function"
+    ) {
+      if (visualViewportResizeHandler) {
+        visualViewportTarget.removeEventListener("resize", visualViewportResizeHandler);
+      }
+      if (visualViewportScrollHandler) {
+        visualViewportTarget.removeEventListener("scroll", visualViewportScrollHandler);
+      }
+    }
+    visualViewportTarget = null;
+    visualViewportResizeHandler = null;
+    visualViewportScrollHandler = null;
+  }
+
   function updateSidebarUI() {
     if (!refs.sidebar) {
       return;
@@ -1022,78 +1110,182 @@ export function createMobileApp(options = {}) {
     if (refs.sidebarRefreshButton) {
       refs.sidebarRefreshButton.disabled = state.sidebarRefreshing;
     }
-    const activeFilter =
-      state.inboxFilter === "antigravity" || state.inboxFilter === "codex" ? state.inboxFilter : "all";
+    const activeFilter = state.inboxFilter === "codex" ? "codex" : "antigravity";
+    if (state.inboxFilter !== activeFilter) {
+      state.inboxFilter = activeFilter;
+    }
     for (const [key, button] of Object.entries(refs.sidebarFilterButtons)) {
       button.className = `filter-pill${key === activeFilter ? " active" : ""}`;
+      button.setAttribute("aria-pressed", key === activeFilter ? "true" : "false");
+    }
+    const pendingByKind = pendingCountByKind(state.inbox);
+    for (const [key, badge] of Object.entries(refs.sidebarFilterBadges || {})) {
+      const count = pendingByKind[key] || 0;
+      badge.textContent = count > 0 ? String(count) : "";
+      badge.hidden = count === 0;
     }
     if (refs.sidebarSearchInput.value !== state.inboxQuery) {
       refs.sidebarSearchInput.value = state.inboxQuery || "";
     }
     refs.sidebarSearchClear.hidden = !String(state.inboxQuery || "").trim();
-    const projects = extractInboxProjects(state.inbox.items);
-    if (state.inboxProject && !projects.includes(state.inboxProject)) {
-      state.inboxProject = "";
-      state.inboxRecentExpanded = false;
-    }
-    replaceChildren(doc, refs.sidebarProjectSelect, [
-      el(doc, "option", { text: "全部项目", attrs: { value: "" } }),
-      ...projects.map((project) => el(doc, "option", { text: project, attrs: { value: project } })),
-    ]);
-    refs.sidebarProjectSelect.value = state.inboxProject || "";
-    refs.sidebarProjectSelect.hidden = projects.length === 0;
-    refs.sidebarProjectSelect.className = `project-select${state.inboxProject ? " active" : ""}`;
     const hasQuery = String(state.inboxQuery || "").trim() !== "";
-    const filteredItems = filterInboxItems(state.inbox.items, {
+    const activeSessionKey = state.screen === "session" ? state.sessionKey : "";
+    const projects = groupInboxByProject(state.inbox.items, {
       kind: activeFilter,
-      project: state.inboxProject,
       query: state.inboxQuery,
+      activeSessionKey,
     });
-    const sections = inboxSections({ items: filteredItems });
-    const groups = [
-      ["pending", "待处理", sections.pending],
-      ["running", "运行中", sections.running],
-      ["recent", "最近活跃", sections.recent],
-    ];
     const nodes = [];
-    for (const [groupKey, label, items] of groups) {
-      if (items.length === 0) {
-        continue;
-      }
-      const group = el(doc, "div", { class: "inbox-group", attrs: { "data-group": groupKey } });
-      group.appendChild(el(doc, "h3", { class: "group-title", text: `${label} (${items.length})` }));
-      const list = el(doc, "div", { class: "grouped-list" });
-      let visible = items;
-      let hiddenCount = 0;
-      if (groupKey === "recent" && !hasQuery && !state.inboxRecentExpanded && items.length > 15) {
-        visible = items.slice(0, 15);
-        hiddenCount = items.length - visible.length;
-      }
-      for (const item of visible) {
-        list.appendChild(inboxItemButton(item));
-      }
-      group.appendChild(list);
-      if (hiddenCount > 0) {
-        group.appendChild(
-          el(doc, "button", {
-            class: "load-more-button",
-            text: `展开其余 ${hiddenCount} 条`,
-            attrs: { type: "button", "data-action": "expand-recent" },
-            on: {
-              click: () => {
-                state.inboxRecentExpanded = true;
-                updateSidebarUI();
-              },
-            },
+    for (const [index, project] of projects.entries()) {
+      const mapKey = `${activeFilter}:${project.key}`;
+      const hasManual = Object.prototype.hasOwnProperty.call(
+        state.sidebarProjectExpanded,
+        mapKey,
+      );
+      const expanded = hasQuery
+        ? true
+        : hasManual
+          ? Boolean(state.sidebarProjectExpanded[mapKey])
+          : project.containsActive || project.pendingCount > 0 || index < 2;
+      const group = el(doc, "div", {
+        class: `project-group${expanded ? "" : " collapsed"}`,
+        attrs: { "data-project-key": project.key, "data-project-kind": activeFilter },
+      });
+      const badges = el(doc, "span", { class: "project-badges" });
+      if (expanded) {
+        if (project.pendingCount > 0) {
+          badges.appendChild(
+            el(doc, "span", {
+              class: "project-pending-badge",
+              text: `待处理 ${project.pendingCount}`,
+            }),
+          );
+        }
+        if (project.runningCount > 0) {
+          badges.appendChild(
+            el(doc, "span", {
+              class: "pulse-dot",
+              attrs: { "aria-label": "运行中" },
+            }),
+          );
+        }
+        badges.appendChild(
+          el(doc, "span", {
+            class: "project-count",
+            text: String(project.items.length),
+            attrs: { "aria-label": `${project.items.length} 个会话` },
           }),
         );
+      } else {
+        const statusClass = (() => {
+          if (project.items.some((item) => {
+            const attention = String(item.attention || "").toLowerCase();
+            return attention && attention !== "none";
+          })) {
+            return "pending";
+          }
+          if (project.items.some((item) =>
+            ["failed", "unavailable"].includes(String(item.state || "").toLowerCase()),
+          )) {
+            return "failed";
+          }
+          if (project.items.some((item) =>
+            ["running", "cancelling"].includes(String(item.state || "").toLowerCase()),
+          )) {
+            return "running";
+          }
+          return "";
+        })();
+        if (statusClass) {
+          const statusLabel =
+            statusClass === "pending" ? "有待处理项" : statusClass === "failed" ? "有失败项" : "运行中";
+          badges.appendChild(
+            el(doc, "span", {
+              class: `project-status-dot ${statusClass}`,
+              attrs: { "aria-label": statusLabel },
+            }),
+          );
+        }
+        badges.appendChild(
+          el(doc, "span", {
+            class: "project-count project-collapsed-count",
+            text: String(project.items.length),
+            attrs: { "aria-label": `${project.items.length} 个会话已折叠` },
+          }),
+        );
+      }
+      const header = el(
+        doc,
+        "button",
+        {
+          class: "project-header",
+          attrs: {
+            type: "button",
+            "data-action": "toggle-project",
+            "data-project-key": project.key,
+            "aria-expanded": expanded ? "true" : "false",
+          },
+          on: {
+            click: () => {
+              state.sidebarProjectExpanded[mapKey] = !expanded;
+              updateSidebarUI();
+            },
+          },
+        },
+        [
+          svgIcon(doc, "chevron-down", { size: 14, class: "project-chevron" }),
+          svgIcon(doc, "folder", { size: 15, class: "project-folder-icon" }),
+          el(doc, "span", { class: "project-title", text: project.label }),
+          badges,
+        ],
+      );
+      group.appendChild(header);
+      if (expanded) {
+        const activeIndex = project.items.findIndex(
+          (item) =>
+            activeSessionKey &&
+            `${String(item.kind || "").toLowerCase()}/${item.id}` === activeSessionKey,
+        );
+        const showAll =
+          hasQuery ||
+          Boolean(state.sidebarProjectShowAll[mapKey]) ||
+          activeIndex >= 5 ||
+          project.items.length <= 5;
+        const visibleItems = showAll ? project.items : project.items.slice(0, 5);
+        const list = el(doc, "div", { class: "project-items" });
+        for (const item of visibleItems) {
+          list.appendChild(inboxItemButton(item));
+        }
+        group.appendChild(list);
+        if (!showAll) {
+          const hiddenCount = project.items.length - visibleItems.length;
+          list.appendChild(
+            el(doc, "button", {
+              class: "load-more-button",
+              text: `展开其余 ${hiddenCount} 条`,
+              attrs: {
+                type: "button",
+                "data-action": "expand-project",
+                "data-project-key": project.key,
+              },
+              on: {
+                click: () => {
+                  state.sidebarProjectShowAll[mapKey] = true;
+                  updateSidebarUI();
+                },
+              },
+            }),
+          );
+        }
       }
       nodes.push(group);
     }
     if (nodes.length === 0) {
-      let emptyText = state.inboxLoaded ? "暂无活跃会话" : "正在加载会话…";
-      if (hasQuery || activeFilter !== "all" || Boolean(state.inboxProject)) {
+      let emptyText = "正在加载会话…";
+      if (hasQuery) {
         emptyText = "没有匹配的会话";
+      } else if (state.inboxLoaded) {
+        emptyText = activeFilter === "codex" ? "暂无 Codex 会话" : "暂无 Antigravity 会话";
       }
       nodes.push(el(doc, "p", { class: "empty-hint sidebar-empty", text: emptyText }));
     }
@@ -1351,7 +1543,9 @@ export function createMobileApp(options = {}) {
   }
 
   function buildInboxScreen() {
-    const section = el(doc, "section", { class: "screen-panel inbox-stage" });
+    const section = el(doc, "section", {
+      class: "screen-panel inbox-stage inbox-screen",
+    });
     const card = el(doc, "div", { class: "inbox-stage-card" });
     const statusText = el(doc, "p", { class: "inbox-stage-text", text: "正在加载会话…" });
     const hint = el(doc, "p", { class: "muted inbox-stage-hint", props: { hidden: true } });
@@ -1407,8 +1601,12 @@ export function createMobileApp(options = {}) {
 
   function inboxItemButton(item) {
     const active = state.screen === "session" && state.sessionKey === `${item.kind}/${item.id}`;
+    const attention = String(item.attention || "").toLowerCase();
+    const sessionState = String(item.state || "").toLowerCase();
+    const pendingLike = Boolean(attention && attention !== "none");
+    const runningLike = sessionState === "running" || sessionState === "cancelling";
     const button = el(doc, "button", {
-      class: `inbox-item${active ? " active" : ""}`,
+      class: `inbox-item${active ? " active" : ""}${pendingLike ? " pending" : runningLike ? " running" : " idle"}`,
       attrs: {
         type: "button",
         "data-kind": item.kind || "",
@@ -1426,13 +1624,8 @@ export function createMobileApp(options = {}) {
         },
       },
     });
-    const attention = String(item.attention || "").toLowerCase();
-    const sessionState = String(item.state || "").toLowerCase();
-    const pendingLike = Boolean(attention && attention !== "none");
-    const runningLike = sessionState === "running" || sessionState === "cancelling";
     const badgeClass = inboxBadgeClass(item);
     const relative = formatRelativeTime(item.updatedAt);
-    const kind = String(item.kind || "").toLowerCase();
 
     const anchor = el(doc, "span", {
       class: `inbox-anchor ${pendingLike ? "pending" : runningLike ? "running" : "idle"}`,
@@ -1442,19 +1635,12 @@ export function createMobileApp(options = {}) {
     } else if (runningLike) {
       anchor.appendChild(el(doc, "span", { class: "pulse-dot" }));
     } else {
-      anchor.appendChild(el(doc, "span", { class: "anchor-code", text: kind === "antigravity" ? "AG" : "CX" }));
+      anchor.appendChild(el(doc, "span", { class: "idle-dot" }));
     }
     button.appendChild(anchor);
 
     const body = el(doc, "div", { class: "inbox-item-body" });
     body.appendChild(el(doc, "span", { class: "item-title", text: item.title || item.id || "未命名会话" }));
-    const workspaceShort = shortProjectName(item.workspace || item.project || item.repoRoot || "");
-    body.appendChild(
-      el(doc, "span", {
-        class: "item-meta",
-        text: [workspaceShort, inboxKindLabel(item.kind)].filter(Boolean).join(" · "),
-      }),
-    );
     button.appendChild(body);
 
     const side = el(doc, "div", { class: "inbox-item-side" });
@@ -1466,11 +1652,8 @@ export function createMobileApp(options = {}) {
           text: sessionStateLabel(item.state, item.attention, item.attention === "await_desktop"),
         }),
       );
-    } else {
-      if (relative) {
-        side.appendChild(el(doc, "span", { class: "item-time", text: relative }));
-      }
-      side.appendChild(el(doc, "span", { class: "item-chevron" }, [svgIcon(doc, "chevron", { size: 14 })]));
+    } else if (relative) {
+      side.appendChild(el(doc, "span", { class: "item-time", text: relative }));
     }
     button.appendChild(side);
     return button;
@@ -1596,6 +1779,8 @@ export function createMobileApp(options = {}) {
       state.autoOpenSession = false;
       const target = pickInitialSession(state.inbox);
       if (target && target.kind && target.id) {
+        state.inboxFilter =
+          String(target.kind).toLowerCase() === "codex" ? "codex" : "antigravity";
         openSession(target.kind, target.id);
       }
     }
@@ -1896,16 +2081,53 @@ export function createMobileApp(options = {}) {
       props: { hidden: true },
       on: {
         click: () => {
-          autoScrollSticky = true;
+          setFollowMode("following");
+          hideScrollBottomButton();
           scrollChatToBottom("smooth");
           updateScrollBottomButton();
         },
       },
     });
     scrollBottomButton.appendChild(svgIcon(doc, "arrow-down", { size: 18 }));
+    const scrollBottomLabel = el(doc, "span", {
+      class: "scroll-bottom-label",
+      text: "回到底部",
+    });
+    scrollBottomButton.appendChild(scrollBottomLabel);
+    preventPointerBlur(scrollBottomButton);
 
     const dock = el(doc, "div", { class: "session-dock" });
     const interactionsArea = el(doc, "div", { class: "interactions-area" });
+    const activityEarBar = el(doc, "div", {
+      class: "activity-earbar",
+      props: { hidden: true },
+    });
+    const activityEarMain = el(doc, "span", { class: "activity-earbar-main" });
+    activityEarMain.appendChild(el(doc, "span", { class: "activity-pulse pulse-dot" }));
+    const activityEarText = el(doc, "span", {
+      class: "activity-earbar-text",
+      text: "等待响应…",
+    });
+    activityEarMain.appendChild(activityEarText);
+    const activityEarTimer = el(doc, "span", {
+      class: "activity-earbar-timer",
+      text: "0:00",
+    });
+    const activityEarStop = el(doc, "button", {
+      class: "activity-stop-button",
+      text: "停止",
+      attrs: {
+        type: "button",
+        "data-action": "interrupt-earbar",
+        "aria-label": "停止当前任务",
+      },
+      props: { hidden: true },
+      on: { click: () => openInterruptDialog() },
+    });
+    preventPointerBlur(activityEarStop);
+    activityEarBar.appendChild(activityEarMain);
+    activityEarBar.appendChild(activityEarTimer);
+    activityEarBar.appendChild(activityEarStop);
     const composer = el(doc, "div", { class: "composer" });
     const composerInput = el(doc, "textarea", {
       props: {
@@ -1913,7 +2135,7 @@ export function createMobileApp(options = {}) {
         placeholder: "输入消息…",
         value: state.composerText || "",
       },
-      attrs: { "aria-label": "消息输入", enterkeyhint: "send" },
+      attrs: { "aria-label": "消息输入", enterkeyhint: "enter" },
     });
     composerInput.addEventListener("input", (event) => {
       const value = String((event && event.target && event.target.value) || "");
@@ -1921,31 +2143,29 @@ export function createMobileApp(options = {}) {
       autoGrowTextarea(event && event.target ? event.target : composerInput);
       updateComposerControls();
     });
-    const stopButton = el(doc, "button", {
-      class: "composer-stop",
-      attrs: { type: "button", "data-action": "interrupt", "aria-label": "停止" },
-      props: { disabled: true, hidden: true },
-      on: { click: () => openInterruptDialog() },
+    composerInput.addEventListener("compositionend", () => {
+      lastCompositionEndAt = Date.now();
     });
-    stopButton.appendChild(svgIcon(doc, "stop", { size: 14 }));
+    composerInput.addEventListener("keydown", handleComposerKeyDown);
     const sendButton = el(doc, "button", {
       class: "composer-send",
       attrs: { type: "button", "data-action": "send", "aria-label": "发送" },
-      on: { click: () => void sendMessage() },
+      on: { click: () => handleMainAction() },
     });
+    preventPointerBlur(sendButton);
     const sendIconWrap = el(doc, "span", { class: "send-icon" });
     sendIconWrap.appendChild(svgIcon(doc, "arrow-up", { size: 18 }));
     const sendSpinner = el(doc, "span", { class: "send-spinner", props: { hidden: true } });
     sendButton.appendChild(sendIconWrap);
     sendButton.appendChild(sendSpinner);
     composer.appendChild(composerInput);
-    composer.appendChild(stopButton);
     composer.appendChild(sendButton);
+    dock.appendChild(scrollBottomButton);
     dock.appendChild(interactionsArea);
+    dock.appendChild(activityEarBar);
     dock.appendChild(composer);
     section.appendChild(top);
     section.appendChild(stream);
-    section.appendChild(scrollBottomButton);
     section.appendChild(dock);
     refs.main.appendChild(section);
     screenRefs = {
@@ -1955,7 +2175,6 @@ export function createMobileApp(options = {}) {
       title,
       meta,
       stateBadge,
-      stopButton,
       related,
       topSide,
       awaitBanner,
@@ -1967,6 +2186,7 @@ export function createMobileApp(options = {}) {
       chatFeed,
       feedNodes: new Map(),
       liveTurn,
+      stream,
       liveProgressBlock,
       liveProgressSummary,
       liveProgressLabel,
@@ -1978,7 +2198,12 @@ export function createMobileApp(options = {}) {
       thinkingRow,
       thinkingText,
       scrollBottomButton,
+      scrollBottomLabel,
       interactionsArea,
+      activityEarBar,
+      activityEarText,
+      activityEarTimer,
+      activityEarStop,
       dock,
       composerInput,
       sendButton,
@@ -1989,6 +2214,124 @@ export function createMobileApp(options = {}) {
     updateComposerControls();
     attachSessionScrollListener();
     updateSidebarToggles();
+  }
+
+  function preventPointerBlur(node) {
+    if (!node || typeof node.addEventListener !== "function") {
+      return;
+    }
+    node.addEventListener("pointerdown", (event) => {
+      if (event && typeof event.preventDefault === "function") {
+        event.preventDefault();
+      }
+    });
+  }
+
+  function isCoarsePointer() {
+    try {
+      return Boolean(
+        win &&
+          typeof win.matchMedia === "function" &&
+          win.matchMedia("(pointer: coarse)").matches,
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function currentViewportHeight() {
+    const viewport = win && win.visualViewport;
+    const viewportHeight = Number(viewport && viewport.height);
+    if (Number.isFinite(viewportHeight) && viewportHeight > 0) {
+      return viewportHeight;
+    }
+    const innerHeight = Number(win && win.innerHeight);
+    return Number.isFinite(innerHeight) && innerHeight > 0 ? innerHeight : 0;
+  }
+
+  function updateViewportBaseline() {
+    const viewport = win && win.visualViewport;
+    const width = Number((win && win.innerWidth) || (viewport && viewport.width) || 0);
+    const height = Number((win && win.innerHeight) || (viewport && viewport.height) || 0);
+    const orientation = width > height ? "landscape" : "portrait";
+    const innerHeight = Number(win && win.innerHeight);
+    const candidate = Math.max(
+      currentViewportHeight(),
+      Number.isFinite(innerHeight) && innerHeight > 0 ? innerHeight : 0,
+    );
+    if (viewportOrientation !== orientation || viewportBaselineHeight <= 0) {
+      viewportOrientation = orientation;
+      viewportBaselineHeight = candidate;
+      return;
+    }
+    if (candidate > viewportBaselineHeight) {
+      viewportBaselineHeight = candidate;
+    }
+  }
+
+  function isSoftKeyboardVisible() {
+    const viewport = win && win.visualViewport;
+    if (viewport) {
+      const viewportHeight = Number(viewport.height);
+      const innerHeight = Number(win && win.innerHeight);
+      if (
+        Number.isFinite(viewportHeight) &&
+        viewportHeight > 0 &&
+        Number.isFinite(innerHeight) &&
+        innerHeight - viewportHeight > 100
+      ) {
+        return true;
+      }
+    }
+    if (isCoarsePointer()) {
+      const currentHeight = currentViewportHeight();
+      if (viewportBaselineHeight > 0 && viewportBaselineHeight - currentHeight > 120) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function handleMainAction() {
+    if (!screenRefs || screenRefs.screen !== "session") {
+      return;
+    }
+    const action = screenRefs.sendButton.getAttribute("data-action");
+    if (action === "interrupt") {
+      openInterruptDialog();
+      return;
+    }
+    void sendMessage();
+  }
+
+  function handleComposerKeyDown(event) {
+    if (!event || event.key !== "Enter") {
+      return;
+    }
+    if (event.isComposing || event.keyCode === 229 || event.repeat) {
+      return;
+    }
+    if (Date.now() - lastCompositionEndAt < 30) {
+      return;
+    }
+    if (event.metaKey || event.ctrlKey) {
+      if (typeof event.preventDefault === "function") {
+        event.preventDefault();
+      }
+      void sendMessage();
+      return;
+    }
+    const code = typeof event.code === "string" ? event.code : "";
+    if (
+      !event.shiftKey &&
+      !isSoftKeyboardVisible() &&
+      (code === "Enter" || code === "NumpadEnter")
+    ) {
+      if (typeof event.preventDefault === "function") {
+        event.preventDefault();
+      }
+      void sendMessage();
+    }
   }
 
   function sessionKindLabel(kind) {
@@ -2029,12 +2372,7 @@ export function createMobileApp(options = {}) {
 
   function markdownRenderOptions() {
     return {
-      copyText: (text) => {
-        if (typeof globalThis.navigator?.clipboard?.writeText === "function") {
-          return globalThis.navigator.clipboard.writeText(text);
-        }
-        return Promise.resolve();
-      },
+      copyText: (text) => copyTextFallback(doc, text),
     };
   }
 
@@ -2295,12 +2633,65 @@ export function createMobileApp(options = {}) {
     record.node.appendChild(details);
   }
 
+  function measureUserMessageLong(bubble, text) {
+    const value = String(text || "");
+    const lines = value.split(/\r?\n/);
+    if (lines.length > 10 || value.length > 480) {
+      return true;
+    }
+    try {
+      if (bubble && typeof bubble.getBoundingClientRect === "function") {
+        const height = Number(bubble.getBoundingClientRect().height) || 0;
+        if (height >= 352) {
+          return true;
+        }
+      }
+    } catch {
+      // 测量不可用时保持按字符/行数判断。
+    }
+    return false;
+  }
+
   function createFeedMessageRecord(message) {
     if (message.role === "user") {
       const node = el(doc, "div", { class: "chat-turn user-turn" });
       const bubble = el(doc, "div", { class: "user-bubble", text: "" });
+      const record = {
+        role: "user",
+        key: String(message.key || ""),
+        node,
+        bubble,
+        toggleButton: null,
+        lastMessage: null,
+        longText: "",
+        longFlag: false,
+      };
+      record.toggleButton = el(doc, "button", {
+        class: "user-bubble-toggle",
+        text: "展开全文",
+        attrs: {
+          type: "button",
+          "data-action": "toggle-user-message",
+          "aria-expanded": "false",
+        },
+        props: { hidden: true },
+        on: {
+          click: () => {
+            if (expandedUserMessages.has(record.key)) {
+              expandedUserMessages.delete(record.key);
+            } else {
+              expandedUserMessages.add(record.key);
+            }
+            updateFeedMessageRecord(
+              record,
+              record.lastMessage || { role: "user", text: record.bubble.textContent },
+            );
+          },
+        },
+      });
       node.appendChild(bubble);
-      return { role: "user", node, bubble };
+      node.appendChild(record.toggleButton);
+      return record;
     }
     const node = el(doc, "div", { class: "chat-turn assistant-turn" });
     const record = {
@@ -2326,8 +2717,29 @@ export function createMobileApp(options = {}) {
   function updateFeedMessageRecord(record, message) {
     if (message.role === "user") {
       const text = String(message.text || "");
+      record.lastMessage = message;
       if (record.bubble.textContent !== text) {
         record.bubble.textContent = text;
+        record.longText = "";
+      }
+      if (record.longText !== text) {
+        record.bubble.className = "user-bubble";
+        record.longText = text;
+        record.longFlag = measureUserMessageLong(record.bubble, text);
+      }
+      const expanded = expandedUserMessages.has(record.key);
+      const collapsed = record.longFlag && !expanded;
+      record.bubble.className = `user-bubble${record.longFlag ? " collapsible" : ""}${
+        collapsed ? " collapsed" : ""
+      }`;
+      if (record.toggleButton) {
+        record.toggleButton.hidden = !record.longFlag;
+        record.toggleButton.textContent = record.longFlag
+          ? expanded
+            ? "收起"
+            : "展开全文"
+          : "";
+        record.toggleButton.setAttribute("aria-expanded", expanded ? "true" : "false");
       }
       return;
     }
@@ -2515,6 +2927,77 @@ export function createMobileApp(options = {}) {
     }
   }
 
+  function clearActivityTimer() {
+    if (activityTimer !== null) {
+      scheduler.clearTimeout(activityTimer);
+      activityTimer = null;
+    }
+  }
+
+  function updateActivityTimerLabel() {
+    if (!screenRefs || !screenRefs.activityEarTimer) {
+      return;
+    }
+    const elapsedSeconds = activityTimerStartedAt
+      ? Math.max(0, Math.floor((Date.now() - activityTimerStartedAt) / 1000))
+      : 0;
+    const minutes = Math.floor(elapsedSeconds / 60);
+    const seconds = String(elapsedSeconds % 60).padStart(2, "0");
+    screenRefs.activityEarTimer.textContent = `${minutes}:${seconds}`;
+  }
+
+  function updateActivityEarBar() {
+    if (!screenRefs || screenRefs.screen !== "session" || !screenRefs.activityEarBar) {
+      return;
+    }
+    const live = state.sessionLiveTurn;
+    const visible = Boolean(
+      live && live.active && state.sessionInteractions.length === 0,
+    );
+    if (!visible) {
+      screenRefs.activityEarBar.hidden = true;
+      clearActivityTimer();
+      activityTimerLiveKey = "";
+      activityTimerStartedAt = 0;
+      return;
+    }
+    screenRefs.activityEarBar.hidden = false;
+    let text = live.phase === "accepted" ? "等待响应…" : "正在思考…";
+    if (live.phase === "cancelling") {
+      text = "正在停止…";
+    } else if (Array.isArray(live.progress)) {
+      const progress = live.progress.map((item) => String(item || "")).filter(Boolean);
+      if (progress.length > 0) {
+        text = progress[progress.length - 1];
+      }
+    }
+    if (screenRefs.activityEarText.textContent !== text) {
+      screenRefs.activityEarText.textContent = text;
+    }
+    if (activityTimerLiveKey !== live.key) {
+      activityTimerLiveKey = live.key;
+      activityTimerStartedAt = Date.now();
+      clearActivityTimer();
+    }
+    const canInterrupt = interactionCanInterrupt(state.session);
+    screenRefs.activityEarStop.hidden = !canInterrupt;
+    screenRefs.activityEarStop.disabled = !canInterrupt;
+    screenRefs.activityEarStop.setAttribute(
+      "aria-label",
+      state.interruptBusy ? "正在停止" : "停止",
+    );
+    updateActivityTimerLabel();
+    if (activityTimer === null) {
+      activityTimer = scheduler.setTimeout(() => {
+        activityTimer = null;
+        if (disposed || state.screen !== "session") {
+          return;
+        }
+        updateActivityEarBar();
+      }, 1000);
+    }
+  }
+
   function updateComposerControls() {
     if (!screenRefs || screenRefs.screen !== "session") {
       return;
@@ -2524,14 +3007,42 @@ export function createMobileApp(options = {}) {
     screenRefs.composerInput.disabled = locked;
     screenRefs.composerInput.placeholder = locked ? "等待桌面端处理，输入已锁定" : "输入消息…";
     const hasText = Boolean(String(state.composerText || "").trim());
-    screenRefs.sendButton.disabled = locked || state.composerBusy || !hasText;
-    const sendLabel = state.composerBusy
-      ? "发送中"
-      : state.sessionKind === "codex" && String(session.state || "").toLowerCase() === "running"
-        ? "Steer"
-        : "发送";
-    screenRefs.sendButton.setAttribute("aria-label", sendLabel);
-    screenRefs.sendButton.className = state.composerBusy ? "composer-send busy" : "composer-send";
+    const rawState = String(session.state || "").toLowerCase();
+    const caps = session.capabilities || state.capabilities || {};
+    const liveActive = Boolean(state.sessionLiveTurn && state.sessionLiveTurn.active);
+    const running = liveActive || rawState === "running" || rawState === "cancelling";
+    const isCodex = state.sessionKind === "codex";
+    const canStop = isCodex && Boolean(caps.interrupt) && Boolean(session.activeTurnId);
+    let mode = "send";
+    if (isCodex && running && hasText) {
+      mode = "steer";
+    } else if (isCodex && running && canStop) {
+      mode = "stop";
+    }
+    let action = "send";
+    let label = state.composerBusy ? "发送中" : "发送";
+    let icon = "arrow-up";
+    let className = state.composerBusy ? "composer-send busy" : "composer-send";
+    let disabled = locked || state.composerBusy || !hasText;
+    if (mode === "stop") {
+      action = "interrupt";
+      label = state.interruptBusy ? "正在停止" : "停止";
+      icon = "stop";
+      className = `composer-send is-stop${state.interruptBusy ? " is-busy" : ""}`;
+      disabled = !canStop || state.interruptBusy;
+    } else if (mode === "steer") {
+      label = state.composerBusy ? "发送中" : "Steer";
+      icon = "steer";
+      className = `composer-send is-steer${state.composerBusy ? " busy" : ""}`;
+    }
+    screenRefs.sendButton.disabled = disabled;
+    screenRefs.sendButton.setAttribute("data-action", action);
+    screenRefs.sendButton.setAttribute("aria-label", label);
+    screenRefs.sendButton.className = className;
+    if (screenRefs.sendIconName !== icon && screenRefs.sendIconWrap) {
+      screenRefs.sendIconName = icon;
+      replaceChildren(doc, screenRefs.sendIconWrap, [svgIcon(doc, icon, { size: 18 })]);
+    }
     if (screenRefs.sendIconWrap) {
       screenRefs.sendIconWrap.hidden = Boolean(state.composerBusy);
     }
@@ -2540,7 +3051,56 @@ export function createMobileApp(options = {}) {
     }
   }
 
+  function clearScrollRevealTimer() {
+    if (scrollBottomRevealTimer !== null) {
+      scheduler.clearTimeout(scrollBottomRevealTimer);
+      scrollBottomRevealTimer = null;
+    }
+  }
+
+  function clearProgrammaticScrollTimer() {
+    if (programmaticScrollTimer !== null) {
+      scheduler.clearTimeout(programmaticScrollTimer);
+      programmaticScrollTimer = null;
+    }
+  }
+
+  function clearScrollFollowTimers() {
+    clearScrollRevealTimer();
+    clearProgrammaticScrollTimer();
+  }
+
+  function hideScrollBottomButton() {
+    clearScrollRevealTimer();
+    if (screenRefs && screenRefs.scrollBottomButton) {
+      screenRefs.scrollBottomButton.hidden = true;
+    }
+  }
+
+  function setFollowMode(mode) {
+    followMode = mode === "released" ? "released" : "following";
+    state.scrollFollowMode = followMode;
+    if (followMode === "following") {
+      hideScrollBottomButton();
+    }
+  }
+
+  function resetScrollFollowState() {
+    clearScrollFollowTimers();
+    programmaticScrollHold = false;
+    lastUserScrollIntentAt = 0;
+    setFollowMode("following");
+  }
+
   function scrollViewportMetrics() {
+    const stream = screenRefs && screenRefs.stream;
+    if (stream) {
+      return {
+        scrollHeight: Number(stream.scrollHeight) || 0,
+        clientHeight: Number(stream.clientHeight) || 0,
+        scrollTop: Number(stream.scrollTop) || 0,
+      };
+    }
     const docEl = doc && doc.documentElement;
     const body = doc && doc.body;
     const scrollHeight = Math.max(
@@ -2563,12 +3123,36 @@ export function createMobileApp(options = {}) {
   }
 
   function scrollChatToBottom(behavior = "auto") {
+    const stream = screenRefs && screenRefs.stream;
+    if (stream) {
+      const top = Math.max(
+        0,
+        (Number(stream.scrollHeight) || 0) - (Number(stream.clientHeight) || 0),
+      );
+      programmaticScrollHold = true;
+      clearProgrammaticScrollTimer();
+      programmaticScrollTimer = scheduler.setTimeout(() => {
+        programmaticScrollTimer = null;
+        programmaticScrollHold = false;
+      }, 0);
+      if (behavior === "smooth" && typeof stream.scrollTo === "function") {
+        try {
+          stream.scrollTo({ top, behavior });
+          return;
+        } catch {
+          try {
+            stream.scrollTo(0, top);
+            return;
+          } catch {
+            // 回退到直接设置滚动位置。
+          }
+        }
+      }
+      stream.scrollTop = top;
+      return;
+    }
     const { scrollHeight, clientHeight } = scrollViewportMetrics();
     const top = Math.max(0, scrollHeight - clientHeight);
-    if (behavior === "smooth") {
-      programmaticSmoothScroll = true;
-      lastScrollDistance = distanceFromBottom();
-    }
     if (win && typeof win.scrollTo === "function") {
       try {
         win.scrollTo({ top, behavior });
@@ -2588,53 +3172,173 @@ export function createMobileApp(options = {}) {
     }
   }
 
+  function scrollBottomLabelText() {
+    const session = state.session || {};
+    const attention = String(session.attention || "").toLowerCase();
+    const running =
+      Boolean(state.sessionLiveTurn && state.sessionLiveTurn.active) ||
+      ["running", "cancelling"].includes(String(session.state || "").toLowerCase());
+    if (attention && attention !== "none") {
+      return "待确认";
+    }
+    if (running) {
+      return "回到底部 · 运行中";
+    }
+    return "回到底部";
+  }
+
+  function updateScrollBottomLabel() {
+    if (screenRefs && screenRefs.scrollBottomLabel) {
+      const label = scrollBottomLabelText();
+      if (screenRefs.scrollBottomLabel.textContent !== label) {
+        screenRefs.scrollBottomLabel.textContent = label;
+      }
+    }
+  }
+
+  function revealScrollBottomButton() {
+    if (
+      !screenRefs ||
+      screenRefs.screen !== "session" ||
+      !screenRefs.scrollBottomButton ||
+      followMode !== "released" ||
+      distanceFromBottom() <= 40
+    ) {
+      return;
+    }
+    updateScrollBottomLabel();
+    screenRefs.scrollBottomButton.hidden = false;
+  }
+
+  function scheduleScrollBottomReveal() {
+    if (!screenRefs || !screenRefs.scrollBottomButton) {
+      return;
+    }
+    if (!screenRefs.scrollBottomButton.hidden) {
+      updateScrollBottomLabel();
+      return;
+    }
+    if (scrollBottomRevealTimer !== null) {
+      return;
+    }
+    scrollBottomRevealTimer = scheduler.setTimeout(() => {
+      scrollBottomRevealTimer = null;
+      if (disposed || state.screen !== "session" || followMode !== "released") {
+        return;
+      }
+      if (distanceFromBottom() > 40) {
+        revealScrollBottomButton();
+      }
+    }, 150);
+  }
+
   function updateScrollBottomButton() {
     if (!screenRefs || !screenRefs.scrollBottomButton) {
       return;
     }
+    updateScrollBottomLabel();
     const distance = distanceFromBottom();
-    screenRefs.scrollBottomButton.hidden = autoScrollSticky || distance <= 96;
+    if (followMode === "following" || distance <= 40) {
+      hideScrollBottomButton();
+      return;
+    }
+    if (screenRefs.scrollBottomButton.hidden) {
+      scheduleScrollBottomReveal();
+    }
   }
 
-  function handleWindowScroll() {
+  function applyScrollFollowState() {
     if (disposed || state.screen !== "session") {
       return;
     }
     const distance = distanceFromBottom();
-    if (programmaticSmoothScroll) {
-      if (distance <= 96) {
-        programmaticSmoothScroll = false;
-        autoScrollSticky = true;
-      } else if (distance > lastScrollDistance + 96) {
-        // 平滑回底途中用户主动上翻时立即交还控制。
-        programmaticSmoothScroll = false;
-        autoScrollSticky = false;
-      }
-      lastScrollDistance = distance;
-      updateScrollBottomButton();
+    if (distance <= 40) {
+      setFollowMode("following");
+      hideScrollBottomButton();
       return;
     }
-    lastScrollDistance = distance;
-    autoScrollSticky = distance <= 96;
-    updateScrollBottomButton();
+    if (followMode === "following") {
+      if (Date.now() - lastUserScrollIntentAt < 800) {
+        setFollowMode("released");
+        scheduleScrollBottomReveal();
+      } else {
+        hideScrollBottomButton();
+      }
+      return;
+    }
+    scheduleScrollBottomReveal();
+  }
+
+  function handleStreamScroll() {
+    if (disposed || state.screen !== "session") {
+      return;
+    }
+    if (programmaticScrollHold) {
+      if (followMode === "following") {
+        hideScrollBottomButton();
+      }
+      return;
+    }
+    applyScrollFollowState();
+  }
+
+  function handleStreamUserIntent(event) {
+    if (disposed || state.screen !== "session") {
+      return;
+    }
+    if (programmaticScrollHold) {
+      clearProgrammaticScrollTimer();
+      programmaticScrollHold = false;
+    }
+    if (
+      event &&
+      event.type === "wheel" &&
+      typeof event.deltaY === "number" &&
+      event.deltaY >= 0
+    ) {
+      lastUserScrollIntentAt = 0;
+      return;
+    }
+    lastUserScrollIntentAt = Date.now();
   }
 
   function attachSessionScrollListener() {
-    if (sessionScrollAttached || disposed || !win || typeof win.addEventListener !== "function") {
+    const stream = screenRefs && screenRefs.stream;
+    if (
+      sessionScrollAttached ||
+      disposed ||
+      !stream ||
+      typeof stream.addEventListener !== "function"
+    ) {
       return;
     }
-    win.addEventListener("scroll", handleWindowScroll, { passive: true });
+    sessionScrollTarget = stream;
+    sessionScrollHandlers = {
+      touchmove: handleStreamUserIntent,
+      wheel: handleStreamUserIntent,
+      scroll: handleStreamScroll,
+    };
+    for (const [type, handler] of Object.entries(sessionScrollHandlers)) {
+      stream.addEventListener(type, handler, { passive: true });
+    }
     sessionScrollAttached = true;
   }
 
   function detachSessionScrollListener() {
-    if (!sessionScrollAttached) {
-      return;
-    }
-    if (win && typeof win.removeEventListener === "function") {
-      win.removeEventListener("scroll", handleWindowScroll);
+    if (sessionScrollAttached && sessionScrollTarget) {
+      const handlers = sessionScrollHandlers || {};
+      for (const [type, handler] of Object.entries(handlers)) {
+        if (typeof sessionScrollTarget.removeEventListener === "function") {
+          sessionScrollTarget.removeEventListener(type, handler);
+        }
+      }
     }
     sessionScrollAttached = false;
+    sessionScrollTarget = null;
+    sessionScrollHandlers = null;
+    clearScrollFollowTimers();
+    programmaticScrollHold = false;
+    lastUserScrollIntentAt = 0;
   }
 
   function updateSessionUI() {
@@ -2665,13 +3369,6 @@ export function createMobileApp(options = {}) {
       attention: session.awaitDesktop ? "await_desktop" : session.attention,
     })}`;
     screenRefs.stateBadge.hidden = !showStateBadge;
-    const caps = session.capabilities || state.capabilities || {};
-    const showStop =
-      state.sessionKind === "codex" && Boolean(caps.interrupt) && Boolean(session.activeTurnId);
-    screenRefs.stopButton.hidden = !showStop;
-    screenRefs.stopButton.disabled = !interactionCanInterrupt(state.session);
-    screenRefs.stopButton.setAttribute("aria-label", state.interruptBusy ? "正在停止" : "停止");
-
     if (state.sessionKind === "antigravity" && state.features.aiRuns) {
       let label = "协作";
       if (state.agRuns.loading) {
@@ -2713,8 +3410,26 @@ export function createMobileApp(options = {}) {
 
     updateChatFeed();
     updateLiveTurnUI();
+    updateActivityEarBar();
     updateComposerControls();
     updateScrollBottomButton();
+  }
+
+  function approvalOptionMeta(option) {
+    const raw = [option && option.kind, option && option.id, option && option.label]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    if (/(reject|decline|deny|cancel|拒绝|取消|不同意)/.test(raw)) {
+      return { tone: "danger", rank: 2 };
+    }
+    if (/(allow_session|always|remember|始终|总是|记住|会话内)/.test(raw)) {
+      return { tone: "secondary", rank: 1 };
+    }
+    if (/(allow_once|accept|approve|允许|同意|确认)/.test(raw)) {
+      return { tone: "primary", rank: 0 };
+    }
+    return { tone: "secondary", rank: 1 };
   }
 
   function createInteractionCard(interaction) {
@@ -2743,11 +3458,19 @@ export function createMobileApp(options = {}) {
     if (interaction.kind === "approval") {
       const optionsWrap = el(doc, "div", { class: "interaction-options" });
       const options = Array.isArray(interaction.options) ? interaction.options : [];
-      for (const option of options) {
+      const rankedOptions = options
+        .map((option, index) => ({
+          option,
+          index,
+          ...approvalOptionMeta(option),
+        }))
+        .sort((left, right) => left.rank - right.rank || left.index - right.index);
+      for (const entry of rankedOptions) {
+        const { option, tone } = entry;
         const optionId = String((option && option.id) || "");
         optionsWrap.appendChild(
           el(doc, "button", {
-            class: "approval-option",
+            class: `approval-option ${tone}`,
             text: (option && option.label) || optionId,
             attrs: { type: "button" },
             props: { disabled: busy },
@@ -2966,6 +3689,9 @@ export function createMobileApp(options = {}) {
     if (!state.session || state.composerBusy) {
       return;
     }
+    if (Date.now() < Number(state.stopGuardUntil || 0)) {
+      return;
+    }
     const session = state.session;
     const locked = Boolean(session.awaitDesktop || session.attention === "await_desktop");
     if (locked) {
@@ -3064,7 +3790,7 @@ export function createMobileApp(options = {}) {
         state.sessionProgressErrors = [];
         state.sessionReply = "";
       }
-      autoScrollSticky = true;
+      setFollowMode("following");
       updateSessionUI();
       scrollChatToBottom("smooth");
       updateScrollBottomButton();
@@ -3210,6 +3936,8 @@ export function createMobileApp(options = {}) {
     state.sessionSyncWarning = "";
     state.sessionStreamWarning = "";
     state.composerText = "";
+    state.stopGuardUntil = 0;
+    state.scrollFollowMode = "following";
     state.sessionSentMessages = [];
     state.composerBusy = false;
     state.interactionBusyId = "";
@@ -3226,7 +3954,12 @@ export function createMobileApp(options = {}) {
       detailError: "",
     };
     state.confirmInterrupt = { open: false, busy: false, error: "" };
-    autoScrollSticky = true;
+    expandedUserMessages.clear();
+    clearActivityTimer();
+    activityTimerLiveKey = "";
+    activityTimerStartedAt = 0;
+    lastCompositionEndAt = 0;
+    resetScrollFollowState();
     sessionFirstSnapshot = true;
     localSendSeq = 0;
   }
@@ -3234,6 +3967,11 @@ export function createMobileApp(options = {}) {
   function applySessionSnapshot(snapshot) {
     const data = snapshot && typeof snapshot === "object" ? snapshot : {};
     const interactions = Array.isArray(data.interactions) ? data.interactions : [];
+    const previousSessionState = String(
+      (state.session && state.session.state) || "",
+    ).toLowerCase();
+    const wasInterruptingSnapshot =
+      state.interruptBusy || previousSessionState === "cancelling";
     state.session = {
       ...data,
       capabilities: normalizeCapabilities(data.capabilities),
@@ -3323,6 +4061,9 @@ export function createMobileApp(options = {}) {
     }
     const snapshotState = String(state.session.state || "").toLowerCase();
     const activeSnapshot = snapshotState === "running" || snapshotState === "cancelling";
+    if (wasInterruptingSnapshot && !activeSnapshot) {
+      state.stopGuardUntil = Date.now() + 500;
+    }
     const previousLive = state.sessionLiveTurn;
     if (activeSnapshot) {
       const phase = snapshotState === "cancelling" ? "cancelling" : "running";
@@ -3407,9 +4148,9 @@ export function createMobileApp(options = {}) {
     updateInteractionsUI();
     if (sessionFirstSnapshot) {
       sessionFirstSnapshot = false;
-      autoScrollSticky = true;
+      setFollowMode("following");
       scrollChatToBottom("auto");
-    } else if (autoScrollSticky) {
+    } else if (followMode === "following") {
       scrollChatToBottom("auto");
     }
     updateScrollBottomButton();
@@ -3562,7 +4303,7 @@ export function createMobileApp(options = {}) {
         }
         state.session.attention = recomputeSessionAttention(state.session);
         updateSessionUI();
-        if (autoScrollSticky) {
+        if (followMode === "following") {
           scrollChatToBottom("auto");
         } else {
           updateScrollBottomButton();
@@ -3598,7 +4339,7 @@ export function createMobileApp(options = {}) {
         }
         state.sessionError = "";
         updateSessionUI();
-        if (autoScrollSticky) {
+        if (followMode === "following") {
           scrollChatToBottom("auto");
         } else {
           updateScrollBottomButton();
@@ -3646,7 +4387,7 @@ export function createMobileApp(options = {}) {
           state.session.attention = recomputeSessionAttention(state.session);
         }
         updateSessionUI();
-        if (autoScrollSticky) {
+        if (followMode === "following") {
           scrollChatToBottom("auto");
         } else {
           updateScrollBottomButton();
@@ -3687,7 +4428,7 @@ export function createMobileApp(options = {}) {
           state.session.attention = recomputeSessionAttention(state.session);
         }
         updateSessionUI();
-        if (autoScrollSticky) {
+        if (followMode === "following") {
           scrollChatToBottom("auto");
         } else {
           updateScrollBottomButton();
@@ -3707,6 +4448,12 @@ export function createMobileApp(options = {}) {
           }
           updateSessionUI();
           return;
+        }
+        const wasInterrupting =
+          state.interruptBusy ||
+          String((state.session && state.session.state) || "").toLowerCase() === "cancelling";
+        if (wasInterrupting) {
+          state.stopGuardUntil = Date.now() + 500;
         }
         if (state.session) {
           state.session.state = terminalState || "idle";
@@ -3792,7 +4539,7 @@ export function createMobileApp(options = {}) {
           state.session.attention = recomputeSessionAttention(state.session);
         }
         updateSessionUI();
-        if (autoScrollSticky) {
+        if (followMode === "following") {
           scrollChatToBottom("auto");
         } else {
           updateScrollBottomButton();
@@ -4697,6 +5444,7 @@ export function createMobileApp(options = {}) {
   function leaveScreen() {
     closeActiveStream();
     detachSessionScrollListener();
+    clearActivityTimer();
     resetSessionControllers();
     stopRunsPolling();
     abortDiff();
@@ -4743,6 +5491,7 @@ export function createMobileApp(options = {}) {
     state.sessionKind = normalizedKind;
     state.sessionId = normalizedId;
     state.sessionKey = `${normalizedKind}/${normalizedId}`;
+    state.inboxFilter = normalizedKind === "codex" ? "codex" : "antigravity";
     const gen = ++sessionGeneration;
     renderCurrentScreen({ force: true });
     openSessionStream(normalizedKind, normalizedId, gen);
@@ -4765,10 +5514,10 @@ export function createMobileApp(options = {}) {
     resetSessionState();
     state.inbox = { sources: {}, items: [] };
     state.inboxError = "";
-    state.inboxFilter = "all";
-    state.inboxProject = "";
+    state.inboxFilter = "antigravity";
     state.inboxQuery = "";
-    state.inboxRecentExpanded = false;
+    state.sidebarProjectExpanded = {};
+    state.sidebarProjectShowAll = {};
     state.inboxLoaded = false;
     state.autoOpenSession = false;
     state.sidebarRefreshing = false;
@@ -4826,6 +5575,7 @@ export function createMobileApp(options = {}) {
       return;
     }
     attachSidebarMediaListener();
+    attachVisualViewportListener();
     buildShell();
     client.onUnauthorized = (info) => handleUnauthorized(info);
     if (doc && typeof doc.addEventListener === "function") {
@@ -4869,6 +5619,8 @@ export function createMobileApp(options = {}) {
   function dispose() {
     disposed = true;
     detachSessionScrollListener();
+    clearActivityTimer();
+    detachVisualViewportListener();
     detachSidebarMediaListener();
     abortSidebarInbox();
     closeActiveStream();

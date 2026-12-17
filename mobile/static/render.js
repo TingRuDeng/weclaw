@@ -106,6 +106,10 @@ const ICONS = {
     ["path", { d: "M12 5v14" }],
     ["path", { d: "m6 13 6 6 6-6" }],
   ],
+  steer: [
+    ["path", { d: "M6 18c0-6.2 3.2-9.4 9.4-9.4H19" }],
+    ["path", { d: "m15.5 5 3.5 3.6-3.5 3.6" }],
+  ],
   stop: [["rect", { x: "6", y: "6", width: "12", height: "12", rx: "2.6", fill: "currentColor", stroke: "none" }]],
   shield: [
     ["path", { d: "M12 3.5 19 6v5.2c0 4.3-2.8 7.5-7 9.3-4.2-1.8-7-5-7-9.3V6l7-2.5Z" }],
@@ -121,6 +125,15 @@ const ICONS = {
     ["circle", { cx: "18", cy: "7", r: "1.6" }],
     ["path", { d: "M6 6.6v10.8M18 8.6c0 4.4-4.2 4.8-8.2 5.4" }],
   ],
+  folder: [
+    [
+      "path",
+      {
+        d: "M3.8 7.2A2.2 2.2 0 0 1 6 5h3.3c.6 0 1.2.25 1.65.7l1.05 1.05c.3.3.72.47 1.15.47H18a2.2 2.2 0 0 1 2.2 2.2v6.38A2.2 2.2 0 0 1 18 17.8H6a2.2 2.2 0 0 1-2.2-2.2V7.2Z",
+      },
+    ],
+  ],
+  "chevron-down": [["path", { d: "m6 9 6 6 6-6" }]],
 };
 
 export function svgIcon(doc, name, options = {}) {
@@ -167,6 +180,83 @@ export function isSafeHttpUrl(value) {
     return "";
   }
   return "";
+}
+
+function resolveNavigator(doc) {
+  try {
+    if (doc && doc.defaultView && doc.defaultView.navigator) {
+      return doc.defaultView.navigator;
+    }
+  } catch {
+    // 忽略受限 WebView 的 defaultView 访问异常。
+  }
+  try {
+    if (typeof globalThis !== "undefined" && globalThis.navigator) {
+      return globalThis.navigator;
+    }
+  } catch {
+    // 无 navigator 时回退 DOM 复制。
+  }
+  return null;
+}
+
+export async function copyTextFallback(doc, text) {
+  const value = String(text ?? "");
+  const nav = resolveNavigator(doc);
+  if (nav && nav.clipboard && typeof nav.clipboard.writeText === "function") {
+    try {
+      await nav.clipboard.writeText(value);
+      return true;
+    } catch {
+      // 非安全上下文或权限拒绝时走 textarea + execCommand 降级。
+    }
+  }
+  if (!doc || typeof doc.createElement !== "function") {
+    return false;
+  }
+  const area = doc.createElement("textarea");
+  area.value = value;
+  if (typeof area.setAttribute === "function") {
+    area.setAttribute("readonly", "");
+    area.setAttribute("aria-hidden", "true");
+  }
+  try {
+    if (area.style) {
+      area.style.position = "fixed";
+      area.style.top = "-9999px";
+      area.style.left = "-9999px";
+      area.style.opacity = "0";
+    }
+  } catch {
+    // 忽略样式设置异常，复制仍可继续尝试。
+  }
+  const host = doc.body || doc.documentElement || null;
+  if (host && typeof host.appendChild === "function") {
+    host.appendChild(area);
+  }
+  try {
+    if (typeof area.focus === "function") {
+      area.focus();
+    }
+    if (typeof area.select === "function") {
+      area.select();
+    }
+    if (typeof area.setSelectionRange === "function") {
+      area.setSelectionRange(0, value.length);
+    }
+    if (typeof doc.execCommand !== "function") {
+      return false;
+    }
+    return Boolean(doc.execCommand("copy"));
+  } catch {
+    return false;
+  } finally {
+    if (area.parentNode && typeof area.parentNode.removeChild === "function") {
+      area.parentNode.removeChild(area);
+    } else if (typeof area.remove === "function") {
+      area.remove();
+    }
+  }
 }
 
 function appendInline(doc, parent, text, { allowLinks = true } = {}) {
@@ -246,6 +336,23 @@ function appendCodeBlock(doc, container, language, codeText, options) {
   const wrapper = el(doc, "div", { class: "code-block" });
   const header = el(doc, "div", { class: "code-header" });
   header.appendChild(el(doc, "span", { class: "code-lang", text: language || "code" }));
+  const actions = el(doc, "span", { class: "code-actions" });
+  const wrapButton = el(doc, "button", {
+    class: "code-wrap-toggle",
+    text: "换行",
+    attrs: {
+      type: "button",
+      "data-action": "toggle-code-wrap",
+      "aria-label": "切换代码块换行",
+      "aria-pressed": "false",
+    },
+  });
+  wrapButton.addEventListener("click", () => {
+    const wrapped = wrapper.className.split(/\s+/).includes("wrapped");
+    wrapper.className = wrapped ? "code-block" : "code-block wrapped";
+    wrapButton.textContent = wrapped ? "换行" : "横滑";
+    wrapButton.setAttribute("aria-pressed", wrapped ? "false" : "true");
+  });
   const copyButton = el(doc, "button", {
     class: "code-copy",
     text: "复制",
@@ -253,17 +360,18 @@ function appendCodeBlock(doc, container, language, codeText, options) {
   });
   copyButton.addEventListener("click", async () => {
     try {
-      if (typeof options.copyText === "function") {
-        await options.copyText(codeText);
-      } else if (typeof globalThis.navigator?.clipboard?.writeText === "function") {
-        await globalThis.navigator.clipboard.writeText(codeText);
-      }
-      copyButton.textContent = "已复制";
+      const copied =
+        typeof options.copyText === "function"
+          ? await options.copyText(codeText)
+          : await copyTextFallback(doc, codeText);
+      copyButton.textContent = copied === false ? "复制失败" : "已复制";
     } catch {
       copyButton.textContent = "复制失败";
     }
   });
-  header.appendChild(copyButton);
+  actions.appendChild(wrapButton);
+  actions.appendChild(copyButton);
+  header.appendChild(actions);
   wrapper.appendChild(header);
   const scroller = el(doc, "pre", { class: "code-scroll" });
   scroller.appendChild(el(doc, "code", { text: codeText }));
@@ -435,7 +543,15 @@ function countPatchLines(patch) {
 function renderPatchLines(doc, patch) {
   const container = el(doc, "div", { class: "diff-patch" });
   const lines = String(patch || "").split("\n");
+  let rendered = 0;
+  let charCount = 0;
+  let truncated = false;
   for (const line of lines) {
+    const nextChars = charCount + line.length + 1;
+    if (rendered >= MAX_DIFF_RENDER_LINES || nextChars > MAX_DIFF_RENDER_CHARS) {
+      truncated = true;
+      break;
+    }
     let lineClass = "diff-line diff-line-context";
     if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("@@")) {
       lineClass = "diff-line diff-line-meta";
@@ -445,9 +561,22 @@ function renderPatchLines(doc, patch) {
       lineClass = "diff-line diff-line-del";
     }
     container.appendChild(el(doc, "div", { class: lineClass, text: line }));
+    rendered += 1;
+    charCount = nextChars;
+  }
+  if (truncated) {
+    container.appendChild(
+      el(doc, "div", {
+        class: "diff-render-hint",
+        text: "内容较长，仅展示前段差异",
+      }),
+    );
   }
   return container;
 }
+
+export const MAX_DIFF_RENDER_LINES = 1500;
+export const MAX_DIFF_RENDER_CHARS = 200000;
 
 export function renderDiff(doc, diff) {
   const payload = diff && typeof diff === "object" ? diff : {};
@@ -477,6 +606,23 @@ export function renderDiff(doc, diff) {
     header.appendChild(el(doc, "span", { class: "diff-summary", text: `${entries.length} 个文件` }));
     header.appendChild(el(doc, "span", { class: "diff-additions", text: `+${totalAdditions}` }));
     header.appendChild(el(doc, "span", { class: "diff-deletions", text: `-${totalDeletions}` }));
+    const wrapToggle = el(doc, "button", {
+      class: "diff-wrap-toggle",
+      text: "换行",
+      attrs: {
+        type: "button",
+        "data-action": "toggle-diff-wrap",
+        "aria-label": "切换 Diff 换行",
+        "aria-pressed": "false",
+      },
+    });
+    wrapToggle.addEventListener("click", () => {
+      const wrapped = container.className.split(/\s+/).includes("wrapped");
+      container.className = wrapped ? "diff-view" : "diff-view wrapped";
+      wrapToggle.textContent = wrapped ? "换行" : "横滑";
+      wrapToggle.setAttribute("aria-pressed", wrapped ? "false" : "true");
+    });
+    header.appendChild(wrapToggle);
   }
   container.appendChild(header);
   if (entries.length === 0) {
