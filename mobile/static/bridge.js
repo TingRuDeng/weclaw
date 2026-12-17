@@ -132,6 +132,18 @@ function schedulerFor(scheduler) {
   };
 }
 
+export function notifyNativeNetworkState(client, networkState) {
+  const native = client && client.native;
+  if (!native || typeof native.notifyNetworkState !== "function") {
+    return;
+  }
+  try {
+    native.notifyNetworkState(networkState, client.baseUrl());
+  } catch {
+    // 宿主上报失败不得影响网页请求与实时流。
+  }
+}
+
 export function openEventStream(client, path, handlers = {}) {
   const scheduler = schedulerFor(client.scheduler);
   let stopped = false;
@@ -141,12 +153,9 @@ export function openEventStream(client, path, handlers = {}) {
   let abortController = null;
   let activeReader = null;
   let probing = false;
+  let generation = 0;
 
-  const stop = () => {
-    if (stopped) {
-      return;
-    }
-    stopped = true;
+  const detachCurrent = () => {
     if (reconnectTimer !== null) {
       scheduler.clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -175,10 +184,20 @@ export function openEventStream(client, path, handlers = {}) {
       }
       abortController = null;
     }
+    probing = false;
   };
 
-  const scheduleReconnect = () => {
-    if (stopped || reconnectTimer !== null) {
+  const stop = () => {
+    if (stopped) {
+      return;
+    }
+    stopped = true;
+    generation += 1;
+    detachCurrent();
+  };
+
+  const scheduleReconnect = (expectedGeneration) => {
+    if (stopped || expectedGeneration !== generation || reconnectTimer !== null) {
       return;
     }
     const delay = Math.min(10000, 500 * 2 ** Math.min(attempt, 5));
@@ -187,6 +206,15 @@ export function openEventStream(client, path, handlers = {}) {
       reconnectTimer = null;
       connect();
     }, delay);
+  };
+
+  const notifyOpen = () => {
+    notifyNativeNetworkState(client, "online");
+    handlers.onOpen?.();
+  };
+
+  const notifyOffline = () => {
+    notifyNativeNetworkState(client, "offline");
   };
 
   const dispatchEvent = (eventName, payload, eventId = "") => {
@@ -216,8 +244,8 @@ export function openEventStream(client, path, handlers = {}) {
     }
   };
 
-  const connectEventSource = () => {
-    if (stopped) {
+  const connectEventSource = (expectedGeneration) => {
+    if (stopped || expectedGeneration !== generation) {
       return;
     }
     const EventSourceCtor = client.EventSource;
@@ -229,35 +257,36 @@ export function openEventStream(client, path, handlers = {}) {
       source = new EventSourceCtor(client.url(path));
     } catch (error) {
       handlers.onError?.(error);
-      scheduleReconnect();
+      scheduleReconnect(expectedGeneration);
       return;
     }
     const current = source;
     current.onopen = () => {
-      if (stopped || source !== current) {
+      if (stopped || expectedGeneration !== generation || source !== current) {
         return;
       }
       attempt = 0;
-      handlers.onOpen?.();
+      notifyOpen();
     };
     for (const type of SSE_EVENT_TYPES) {
       current.addEventListener(type, (event) => {
-        if (stopped || source !== current) {
+        if (stopped || expectedGeneration !== generation || source !== current) {
           return;
         }
         dispatchEvent(type, parseEventData(event && event.data), (event && event.lastEventId) || "");
       });
     }
     current.addEventListener("message", (event) => {
-      if (stopped || source !== current) {
+      if (stopped || expectedGeneration !== generation || source !== current) {
         return;
       }
       dispatchEvent("message", parseEventData(event && event.data), (event && event.lastEventId) || "");
     });
     current.onerror = async () => {
-      if (stopped || source !== current) {
+      if (stopped || expectedGeneration !== generation || source !== current) {
         return;
       }
+      notifyOffline();
       try {
         current.close();
       } catch {
@@ -273,7 +302,7 @@ export function openEventStream(client, path, handlers = {}) {
           await client.getSession({ notifyAuth: true });
         }
       } catch (error) {
-        if (stopped) {
+        if (stopped || expectedGeneration !== generation) {
           return;
         }
         if (
@@ -286,15 +315,15 @@ export function openEventStream(client, path, handlers = {}) {
       } finally {
         probing = false;
       }
-      if (!stopped) {
+      if (!stopped && expectedGeneration === generation) {
         handlers.onError?.(createHttpError(0, "stream_disconnected", "实时连接已断开"));
-        scheduleReconnect();
+        scheduleReconnect(expectedGeneration);
       }
     };
   };
 
-  const connectFetch = async () => {
-    if (stopped) {
+  const connectFetch = async (expectedGeneration) => {
+    if (stopped || expectedGeneration !== generation) {
       return;
     }
     const token = client.nativeToken();
@@ -318,14 +347,15 @@ export function openEventStream(client, path, handlers = {}) {
         signal: controller.signal,
       });
     } catch (error) {
-      if (stopped || controller.signal.aborted) {
+      if (stopped || expectedGeneration !== generation || controller.signal.aborted) {
         return;
       }
+      notifyOffline();
       handlers.onError?.(error);
-      scheduleReconnect();
+      scheduleReconnect(expectedGeneration);
       return;
     }
-    if (stopped) {
+    if (stopped || expectedGeneration !== generation) {
       return;
     }
     if (response.status === 401) {
@@ -354,17 +384,17 @@ export function openEventStream(client, path, handlers = {}) {
       if (response.status === 400 || response.status === 403 || response.status === 404) {
         stop();
       } else {
-        scheduleReconnect();
+        scheduleReconnect(expectedGeneration);
       }
       return;
     }
-    if (stopped) {
+    if (stopped || expectedGeneration !== generation) {
       return;
     }
     attempt = 0;
-    handlers.onOpen?.();
+    notifyOpen();
     const parser = createSSEParser(({ event, data, id }) => {
-      if (stopped) {
+      if (stopped || expectedGeneration !== generation) {
         return;
       }
       dispatchEvent(event, parseEventData(data), id);
@@ -372,15 +402,15 @@ export function openEventStream(client, path, handlers = {}) {
     const reader = response.body && typeof response.body.getReader === "function" ? response.body.getReader() : null;
     if (!reader) {
       handlers.onError?.(createHttpError(0, "stream_unavailable", "SSE 响应不可读"));
-      scheduleReconnect();
+      scheduleReconnect(expectedGeneration);
       return;
     }
     activeReader = reader;
     const decoder = new TextDecoder();
     try {
-      while (!stopped) {
+      while (!stopped && expectedGeneration === generation) {
         const { value, done } = await reader.read();
-        if (stopped) {
+        if (stopped || expectedGeneration !== generation) {
           break;
         }
         if (done) {
@@ -394,11 +424,12 @@ export function openEventStream(client, path, handlers = {}) {
           }
         }
       }
-      if (!stopped) {
+      if (!stopped && expectedGeneration === generation) {
         parser.flush();
       }
     } catch (error) {
-      if (!stopped && !controller.signal.aborted) {
+      if (!stopped && expectedGeneration === generation && !controller.signal.aborted) {
+        notifyOffline();
         handlers.onError?.(error);
       }
     } finally {
@@ -414,8 +445,8 @@ export function openEventStream(client, path, handlers = {}) {
         abortController = null;
       }
     }
-    if (!stopped) {
-      scheduleReconnect();
+    if (!stopped && expectedGeneration === generation) {
+      scheduleReconnect(expectedGeneration);
     }
   };
 
@@ -423,11 +454,23 @@ export function openEventStream(client, path, handlers = {}) {
     if (stopped) {
       return;
     }
+    generation += 1;
+    const expectedGeneration = generation;
     if (client.isNative()) {
-      void connectFetch();
+      void connectFetch(expectedGeneration);
     } else {
-      connectEventSource();
+      connectEventSource(expectedGeneration);
     }
+  };
+
+  const reconnect = () => {
+    if (stopped) {
+      return false;
+    }
+    detachCurrent();
+    attempt = 0;
+    connect();
+    return true;
   };
 
   connect();
@@ -435,6 +478,7 @@ export function openEventStream(client, path, handlers = {}) {
   return {
     close: stop,
     isStopped: () => stopped,
+    reconnect,
   };
 }
 
@@ -571,8 +615,10 @@ export function createBridge(options = {}) {
         if (error && (error.name === "AbortError" || (signal && signal.aborted))) {
           throw error;
         }
+        notifyNativeNetworkState(this, "offline");
         throw createHttpError(0, "network_error", "网络连接失败");
       }
+      notifyNativeNetworkState(this, "online");
       let payload = null;
       if (response.status !== 204) {
         if (typeof response.json === "function") {

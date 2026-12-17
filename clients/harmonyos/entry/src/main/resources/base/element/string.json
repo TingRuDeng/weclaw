@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "WeClaw HarmonyOS 原生轻壳"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "WeClaw 遥控台"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "WeClaw"
+    }
+  ]
+}

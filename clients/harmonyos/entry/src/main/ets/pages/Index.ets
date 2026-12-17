@@ -1,0 +1,822 @@
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
+import { webview } from '@kit.ArkWeb';
+import { scanBarcode, scanCore } from '@kit.ScanKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { HostEntry, HostStore, isPlaintextHttp, normalizeCanonicalOrigin, originOfUrl, parsePairPayload } from '../model/HostConfig';
+import { TokenVault } from '../security/TokenVault';
+import {
+  NATIVE_ASYNC_METHODS,
+  NATIVE_BRIDGE_NAME,
+  NATIVE_SYNC_METHODS,
+  NativeBridge,
+  NativeBridgeHost,
+} from '../bridge/NativeBridge';
+import { AppContextHolder, EntryAbilityHolder } from '../entryability/EntryAbility';
+
+const PAPER = '#FAF9F5';
+const INK = '#191816';
+const MUTED = '#6B665C';
+const LINE = '#DED8CC';
+const CARD = '#FFFDF8';
+const ACCENT = '#B4532A';
+const DARK_PAPER = '#191816';
+const DARK_INK = '#F1EDE4';
+const DARK_CARD = '#232120';
+const DARK_LINE = '#3A3631';
+const BACK_TIMEOUT_MS = 250;
+
+@Entry
+@Component
+struct Index {
+  @State private hosts: HostEntry[] = [];
+  @State private currentOrigin: string = '';
+  @State private panelVisible: boolean = true;
+  @State private offlineVisible: boolean = false;
+  @State private offlineOrigin: string = '';
+  @State private manualOrigin: string = '';
+  @State private manualName: string = '';
+  @State private notice: string = '';
+  @State private busy: boolean = false;
+  @State private darkMode: boolean = false;
+  @State private assetsReady: boolean = false;
+
+  private controller: webview.WebviewController = new webview.WebviewController();
+  private hostStore: HostStore | null = null;
+  private vault: TokenVault = new TokenVault();
+  private bridge: NativeBridge = new NativeBridge(new NativeBridgeHost(), this.vault);
+  private abilityContext: common.UIAbilityContext | null = null;
+  private registered: boolean = false;
+  private loadFailed: boolean = false;
+  private backInFlight: boolean = false;
+  private controllerAttached: boolean = false;
+  private pendingLoadUrl: string = '';
+
+  aboutToAppear(): void {
+    const hostContext = this.getUIContext().getHostContext();
+    const context = hostContext !== undefined ? hostContext as common.UIAbilityContext : AppContextHolder.get();
+    if (context === null) {
+      this.abilityContext = null;
+      this.hostStore = null;
+      this.assetsReady = true;
+      this.panelVisible = true;
+      this.notice = '应用上下文不可用，请重新启动轻壳';
+      return;
+    }
+    this.abilityContext = context;
+    AppContextHolder.set(context);
+    try {
+      this.hostStore = new HostStore(context);
+      this.hosts = this.hostStore.hosts();
+      this.currentOrigin = this.hostStore.currentOrigin();
+      if (this.hostStore.isCorrupt()) {
+        this.notice = '本地主机配置已损坏，已重置为空列表';
+      }
+      this.panelVisible = this.currentOrigin === '';
+    } catch {
+      this.hostStore = null;
+      this.hosts = [];
+      this.currentOrigin = '';
+      this.panelVisible = true;
+      this.notice = '本地主机配置不可用，请重新添加主机';
+    }
+    this.darkMode = context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    this.assetsReady = true;
+    this.wireBridge();
+    const ability = EntryAbilityHolder.get();
+    if (ability !== null) {
+      ability.updateStatusBarStyle(this.darkMode ? 'dark' : 'light');
+    }
+  }
+
+  aboutToDisappear(): void {
+    try {
+      this.controller.deleteJavaScriptRegister(NATIVE_BRIDGE_NAME);
+    } catch {
+      // 页面销毁时注册可能已经被回收。
+    }
+    this.registered = false;
+    this.controllerAttached = false;
+  }
+
+  onBackPress(): boolean {
+    if (this.panelVisible) {
+      this.panelVisible = false;
+      return true;
+    }
+    if (this.backInFlight) {
+      return true;
+    }
+    this.backInFlight = true;
+    void this.handleBack().finally(() => {
+      this.backInFlight = false;
+    });
+    return true;
+  }
+
+  private async handleBack(): Promise<void> {
+    const consumed = await this.consumePageBack();
+    if (consumed) {
+      return;
+    }
+    let canGoBack = false;
+    try {
+      canGoBack = this.controller.accessBackward();
+      if (canGoBack) {
+        this.controller.backward();
+      }
+    } catch {
+      canGoBack = false;
+    }
+    if (canGoBack) {
+      return;
+    }
+    const context = this.abilityContext;
+    if (context !== null) {
+      try {
+        await context.terminateSelf();
+      } catch {
+        // 退出请求失败时保留当前页面。
+      }
+    }
+  }
+
+  private async consumePageBack(): Promise<boolean> {
+    try {
+      const result = await this.withTimeout(
+        this.controller.runJavaScript(
+          'typeof window.__WeClawMobileBack === "function" ? window.__WeClawMobileBack() : false',
+        ),
+        BACK_TIMEOUT_MS,
+      );
+      return String(result || '').trim() === 'true';
+    } catch {
+      return false;
+    }
+  }
+
+  private withTimeout<T>(task: Promise<T>, timeoutMs: number): Promise<T | null> {
+    return new Promise<T | null>((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        resolve(null);
+      }, timeoutMs);
+      task.then((value: T) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      }).catch(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        resolve(null);
+      });
+    });
+  }
+
+  private wireBridge(): void {
+    const host = this.bridgeHostInstance;
+    host.contextProvider = () => this.abilityContext;
+    host.activeOriginProvider = () => this.currentOrigin;
+    host.currentWebOriginProvider = () => {
+      try {
+        return this.controller.getUrl();
+      } catch {
+        return '';
+      }
+    };
+    host.switchHostHandler = async (origin: string, secret: string): Promise<void> => {
+      const loaded = await this.loadHost(origin, secret, false);
+      if (!loaded) {
+        throw new Error('已取消切换主机');
+      }
+    };
+    host.hostSwitcherHandler = () => {
+      this.openHostPanel();
+    };
+    host.statusBarHandler = (style: string) => {
+      const ability = EntryAbilityHolder.get();
+      if (ability !== null) {
+        ability.updateStatusBarStyle(style);
+      }
+    };
+    host.networkStateHandler = (state: string, _baseUrl: string) => {
+      if (state === 'online') {
+        this.offlineVisible = false;
+      } else if (state === 'offline') {
+        this.showOffline(this.currentOrigin);
+      }
+    };
+    host.confirmHandler = (title: string, message: string) => this.confirm(title, message);
+    this.bridge = new NativeBridge(host, this.vault);
+    this.registered = false;
+  }
+
+  private bridgeHostInstance: NativeBridgeHost = new NativeBridgeHost();
+
+  private palette(): string {
+    return this.darkMode ? DARK_PAPER : PAPER;
+  }
+
+  private ink(): string {
+    return this.darkMode ? DARK_INK : INK;
+  }
+
+  private cardColor(): string {
+    return this.darkMode ? DARK_CARD : CARD;
+  }
+
+  private lineColor(): string {
+    return this.darkMode ? DARK_LINE : LINE;
+  }
+
+  private showOffline(origin: string): void {
+    this.offlineOrigin = origin;
+    this.offlineVisible = true;
+    this.panelVisible = false;
+  }
+
+  private openHostPanel(): void {
+    this.panelVisible = true;
+    this.notice = '';
+  }
+
+  private refreshHosts(): void {
+    if (this.hostStore === null) {
+      return;
+    }
+    this.hosts = this.hostStore.hosts();
+    this.currentOrigin = this.hostStore.currentOrigin();
+  }
+
+  private async confirm(title: string, message: string): Promise<boolean> {
+    try {
+      const result = await this.getUIContext().getPromptAction().showDialog({
+        title: title,
+        message: message,
+        buttons: [
+          { text: '取消', color: MUTED },
+          { text: '继续', color: ACCENT },
+        ],
+      });
+      return result.index === 1;
+    } catch {
+      return false;
+    }
+  }
+
+  private async confirmPlaintext(origin: string): Promise<boolean> {
+    if (!isPlaintextHttp(origin)) {
+      return true;
+    }
+    return this.confirm(
+      '使用明文 HTTP？',
+      `${origin} 使用明文 HTTP，链路内容可能被同网段设备读取。请仅在可信网络中使用。`,
+    );
+  }
+
+  private async loadHost(origin: string, secret: string, skipPlaintextConfirm: boolean = false): Promise<boolean> {
+    const normalized = normalizeCanonicalOrigin(origin);
+    if (normalized === '') {
+      this.notice = '主机地址无效';
+      this.panelVisible = true;
+      return false;
+    }
+    if (!skipPlaintextConfirm && !(await this.confirmPlaintext(normalized))) {
+      this.notice = '已取消明文 HTTP 主机加载';
+      this.panelVisible = true;
+      return false;
+    }
+    if (this.hostStore === null) {
+      this.notice = '本地主机配置不可用';
+      this.panelVisible = true;
+      return false;
+    }
+    if (this.controllerAttached) {
+      try {
+        this.controller.stop();
+        this.controller.loadUrl('about:blank');
+        webview.WebCookieManager.clearAllCookiesSync();
+      } catch {
+        this.notice = '清理旧会话失败，已中止切换主机';
+        this.panelVisible = true;
+        return false;
+      }
+    } else {
+      try {
+        webview.WebCookieManager.clearAllCookiesSync();
+      } catch {
+        this.notice = '清理旧会话失败，已中止切换主机';
+        this.panelVisible = true;
+        return false;
+      }
+    }
+    try {
+      if (this.hostStore.hasHost(normalized)) {
+        this.hostStore.setCurrent(normalized);
+      } else {
+        this.hostStore.addHost(normalized, '');
+      }
+      this.refreshHosts();
+    } catch {
+      this.notice = '主机保存失败';
+      this.panelVisible = true;
+      return false;
+    }
+    this.currentOrigin = normalized;
+    this.offlineVisible = false;
+    this.panelVisible = false;
+    this.loadFailed = false;
+    const target = secret === '' ? `${normalized}/` : `${normalized}/#pair=${encodeURIComponent(secret)}`;
+    if (!this.controllerAttached) {
+      this.pendingLoadUrl = target;
+      return true;
+    }
+    try {
+      this.controller.loadUrl(target);
+    } catch {
+      this.showOffline(normalized);
+    }
+    return true;
+  }
+
+  private switchToHost(host: HostEntry): void {
+    void this.loadHost(host.origin, '');
+  }
+
+  private removeHost(host: HostEntry): void {
+    if (this.hostStore === null) {
+      return;
+    }
+    const wasCurrent = host.origin === this.currentOrigin;
+    try {
+      this.hostStore.removeHost(host.origin);
+    } catch {
+      this.notice = '删除主机失败';
+      return;
+    }
+    try {
+      this.vault.clearToken(host.origin);
+    } catch {
+      this.notice = '主机已删除，但本地凭据清理失败';
+    }
+    this.refreshHosts();
+    if (!wasCurrent) {
+      return;
+    }
+    try {
+      this.controller.stop();
+      this.controller.loadUrl('about:blank');
+      webview.WebCookieManager.clearAllCookiesSync();
+    } catch {
+      // 控制器未绑定时无需清理页面。
+    }
+    this.offlineVisible = false;
+    this.loadFailed = false;
+    if (this.currentOrigin === '') {
+      this.panelVisible = true;
+      return;
+    }
+    this.panelVisible = false;
+    try {
+      this.controller.loadUrl(`${this.currentOrigin}/`);
+    } catch {
+      this.showOffline(this.currentOrigin);
+    }
+  }
+
+  private async addManualHost(): Promise<void> {
+    const origin = normalizeCanonicalOrigin(this.manualOrigin);
+    if (origin === '') {
+      this.notice = '请输入 http:// 或 https:// 开头的根地址';
+      return;
+    }
+    if (!(await this.confirmPlaintext(origin))) {
+      this.notice = '已取消添加明文 HTTP 主机';
+      return;
+    }
+    if (this.hostStore === null) {
+      this.notice = '本地主机配置不可用';
+      return;
+    }
+    try {
+      this.hostStore.addHost(origin, this.manualName);
+    } catch {
+      this.notice = '主机保存失败';
+      return;
+    }
+    this.manualOrigin = '';
+    this.manualName = '';
+    this.refreshHosts();
+    await this.loadHost(origin, '', true);
+  }
+
+  private async scanDirect(): Promise<void> {
+    const context = this.abilityContext;
+    if (context === null || this.busy) {
+      return;
+    }
+    this.busy = true;
+    this.notice = '';
+    let raw = '';
+    try {
+      const options: scanBarcode.ScanOptions = {
+        scanTypes: [scanCore.ScanType.QR_CODE],
+        enableMultiMode: false,
+        enableAlbum: true,
+      };
+      const result = await scanBarcode.startScanForResult(context, options);
+      raw = String(result.originalValue || '').trim();
+    } catch {
+      this.notice = '扫码未完成或已取消';
+      this.busy = false;
+      return;
+    }
+    this.busy = false;
+    const payload = parsePairPayload(raw);
+    if (payload === null) {
+      this.notice = '二维码内容无效';
+      return;
+    }
+    if (payload.origin === '') {
+      this.notice = '该二维码不含主机地址，请在网页中输入配对短码';
+      return;
+    }
+    if (!(await this.confirmPlaintext(payload.origin))) {
+      this.notice = '已取消明文 HTTP 主机加载';
+      return;
+    }
+    await this.loadHost(payload.origin, payload.secret, true);
+  }
+
+  private registerBridge(): void {
+    if (this.registered) {
+      return;
+    }
+    try {
+      this.controller.registerJavaScriptProxy(
+        this.bridge,
+        NATIVE_BRIDGE_NAME,
+        NATIVE_SYNC_METHODS,
+        NATIVE_ASYNC_METHODS,
+      );
+      this.registered = true;
+    } catch {
+      this.registered = false;
+    }
+  }
+
+  private attachWebView(): void {
+    this.controllerAttached = true;
+    let cookiesCleared = true;
+    try {
+      webview.WebCookieManager.clearAllCookiesSync();
+    } catch {
+      cookiesCleared = false;
+      this.notice = '清理旧会话失败，已中止加载当前主机';
+    }
+    this.registerBridge();
+    const pending = this.pendingLoadUrl;
+    this.pendingLoadUrl = '';
+    if (!cookiesCleared) {
+      this.panelVisible = true;
+      this.offlineVisible = false;
+      return;
+    }
+    const target = pending !== '' ? pending : (this.currentOrigin !== '' ? `${this.currentOrigin}/` : '');
+    if (target === '') {
+      return;
+    }
+    try {
+      this.controller.loadUrl(target);
+    } catch {
+      this.showOffline(this.currentOrigin);
+    }
+  }
+
+  private interceptLoad(url: string): boolean {
+    const text = String(url || '').trim();
+    if (text === 'about:blank') {
+      return false;
+    }
+    const lowered = text.toLowerCase();
+    if (lowered.startsWith('http://') || lowered.startsWith('https://')) {
+      const origin = originOfUrl(text);
+      if (origin !== '' && origin === this.currentOrigin) {
+        return false;
+      }
+      const context = this.abilityContext;
+      if (context !== null) {
+        context.openLink(text, { appLinkingOnly: false }).catch((_error: BusinessError) => {
+          this.notice = '无法在系统浏览器打开该链接';
+        });
+      }
+      return true;
+    }
+    return true;
+  }
+
+  private retryCurrentHost(): void {
+    if (this.currentOrigin === '') {
+      this.openHostPanel();
+      return;
+    }
+    this.offlineVisible = false;
+    this.loadFailed = false;
+    try {
+      this.controller.loadUrl(`${this.currentOrigin}/`);
+    } catch {
+      this.showOffline(this.currentOrigin);
+    }
+  }
+
+  private hostTokenLabel(host: HostEntry): string {
+    try {
+      return this.vault.hasToken(host.origin) ? '已配对' : '未配对';
+    } catch {
+      return '凭据不可读';
+    }
+  }
+
+  private hostTimeLabel(host: HostEntry): string {
+    if (!host.lastUsedAt || host.lastUsedAt <= 0) {
+      return '尚未使用';
+    }
+    const date = new Date(host.lastUsedAt);
+    const month = `${date.getMonth() + 1}`.padStart(2, '0');
+    const day = `${date.getDate()}`.padStart(2, '0');
+    const hour = `${date.getHours()}`.padStart(2, '0');
+    const minute = `${date.getMinutes()}`.padStart(2, '0');
+    return `${month}-${day} ${hour}:${minute}`;
+  }
+
+  private hostName(host: HostEntry): string {
+    return host.displayName !== '' ? host.displayName : host.origin;
+  }
+
+  @Builder
+  private chip(text: string, tone: 'quiet' | 'accent') {
+    Text(text)
+      .fontSize(12)
+      .fontColor(tone === 'accent' ? ACCENT : this.ink())
+      .backgroundColor(tone === 'accent' ? '#F4E4DA' : this.cardColor())
+      .borderRadius(8)
+      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+      .border({ width: 1, color: this.lineColor() })
+  }
+
+  @Builder
+  private primaryButton(label: string, action: () => void) {
+    Button(label)
+      .fontColor('#FFFDF8')
+      .backgroundColor(ACCENT)
+      .borderRadius(12)
+      .height(46)
+      .width('100%')
+      .enabled(!this.busy)
+      .onClick(action)
+  }
+
+  @Builder
+  private hostRow(host: HostEntry) {
+    Column({ space: 6 }) {
+      Row() {
+        Text(this.hostName(host))
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.ink())
+          .layoutWeight(1)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        this.chip(this.hostTokenLabel(host), host.origin === this.currentOrigin ? 'accent' : 'quiet')
+      }
+      .width('100%')
+
+      Text(host.origin)
+        .fontSize(12)
+        .fontColor(MUTED)
+        .width('100%')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+      Row() {
+        Text(`最近使用 ${this.hostTimeLabel(host)}`)
+          .fontSize(12)
+          .fontColor(MUTED)
+          .layoutWeight(1)
+        if (host.origin === this.currentOrigin) {
+          Text('当前主机')
+            .fontSize(12)
+            .fontColor(ACCENT)
+        } else {
+          Button('切换')
+            .fontSize(13)
+            .height(32)
+            .backgroundColor('#00000000')
+            .fontColor(ACCENT)
+            .onClick(() => this.switchToHost(host))
+        }
+        Button('删除')
+          .fontSize(13)
+          .height(32)
+          .backgroundColor('#00000000')
+          .fontColor(MUTED)
+          .onClick(() => this.removeHost(host))
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding(14)
+    .backgroundColor(this.cardColor())
+    .borderRadius(14)
+    .border({ width: 1, color: this.lineColor() })
+  }
+
+  @Builder
+  private hostPanel() {
+    Column() {
+      Scroll() {
+        Column({ space: 14 }) {
+          Text('WeClaw')
+            .fontSize(28)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.ink())
+          Text('连接一台运行 WeClaw 的主机，配对后由网页接管全部操作。')
+            .fontSize(13)
+            .fontColor(MUTED)
+            .width('100%')
+
+          this.primaryButton(this.busy ? '正在扫码…' : '扫码直接连接', () => {
+            void this.scanDirect();
+          })
+
+          Column({ space: 8 }) {
+            Text('手动添加主机')
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.ink())
+              .width('100%')
+            TextInput({ text: $$this.manualOrigin, placeholder: 'http://10.0.0.10:18012' })
+              .height(44)
+              .backgroundColor(this.cardColor())
+              .borderRadius(10)
+              .border({ width: 1, color: this.lineColor() })
+              .onChange((value: string) => {
+                this.manualOrigin = value;
+              })
+            TextInput({ text: $$this.manualName, placeholder: '备注名（可选）' })
+              .height(44)
+              .backgroundColor(this.cardColor())
+              .borderRadius(10)
+              .border({ width: 1, color: this.lineColor() })
+              .onChange((value: string) => {
+                this.manualName = value;
+              })
+            Button('保存并连接')
+              .height(42)
+              .width('100%')
+              .fontColor(this.ink())
+              .backgroundColor(this.cardColor())
+              .borderRadius(10)
+              .border({ width: 1, color: this.lineColor() })
+              .onClick(() => {
+                void this.addManualHost();
+              })
+          }
+          .width('100%')
+
+          if (this.notice !== '') {
+            Text(this.notice)
+              .fontSize(12)
+              .fontColor(ACCENT)
+              .width('100%')
+          }
+
+          if (this.hosts.length > 0) {
+            Text('已保存主机')
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.ink())
+              .width('100%')
+            ForEach(this.hosts, (host: HostEntry) => {
+              this.hostRow(host)
+            }, (host: HostEntry) => host.origin)
+          }
+
+          if (this.currentOrigin !== '') {
+            Button('返回当前网页')
+              .height(40)
+              .width('100%')
+              .fontColor(MUTED)
+              .backgroundColor('#00000000')
+              .onClick(() => {
+                this.panelVisible = false;
+              })
+          }
+        }
+        .width('100%')
+        .padding({ left: 20, right: 20, top: 28, bottom: 32 })
+      }
+      .width('100%')
+      .height('100%')
+      .scrollBar(BarState.Off)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(this.palette())
+  }
+
+  @Builder
+  private offlinePanel() {
+    Column({ space: 14 }) {
+      Text('无法连接目标主机')
+        .fontSize(22)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(this.ink())
+      Text('请检查手机网络，并确认 MeshArc / Tailscale 已连接。')
+        .fontSize(13)
+        .fontColor(MUTED)
+        .width('100%')
+      Text(this.offlineOrigin !== '' ? this.offlineOrigin : this.currentOrigin)
+        .fontSize(12)
+        .fontColor(ACCENT)
+        .width('100%')
+        .maxLines(2)
+      this.primaryButton('重试', () => this.retryCurrentHost())
+      Button('切换主机')
+        .height(42)
+        .width('100%')
+        .fontColor(this.ink())
+        .backgroundColor(this.cardColor())
+        .borderRadius(10)
+        .border({ width: 1, color: this.lineColor() })
+        .onClick(() => this.openHostPanel())
+    }
+    .width('86%')
+    .padding(20)
+    .backgroundColor(this.cardColor())
+    .borderRadius(18)
+    .border({ width: 1, color: this.lineColor() })
+  }
+
+  build() {
+    Stack() {
+      if (this.assetsReady) {
+        Web({ src: 'about:blank', controller: this.controller })
+          .javaScriptAccess(true)
+          .domStorageAccess(true)
+          .mixedMode(MixedMode.None)
+          .fileAccess(false)
+          .width('100%')
+          .height('100%')
+          .onControllerAttached(() => {
+            this.attachWebView();
+          })
+          .onLoadIntercept((event: OnLoadInterceptEvent) => {
+            return this.interceptLoad(event.data.getRequestUrl());
+          })
+          .onPermissionRequest((event: OnPermissionRequestEvent) => {
+            event.request.deny();
+          })
+          .onPageBegin((_event: OnPageBeginEvent) => {
+            this.loadFailed = false;
+          })
+          .onPageEnd((_event: OnPageEndEvent) => {
+            if (!this.loadFailed) {
+              this.offlineVisible = false;
+            }
+          })
+          .onErrorReceive((event: OnErrorReceiveEvent) => {
+            if (event.request.isMainFrame()) {
+              this.loadFailed = true;
+              this.showOffline(this.currentOrigin);
+            }
+          })
+      }
+
+      if (this.panelVisible) {
+        this.hostPanel()
+      } else if (this.offlineVisible) {
+        Column() {
+          this.offlinePanel()
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .backgroundColor(this.palette())
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(this.palette())
+  }
+}

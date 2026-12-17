@@ -1,0 +1,10 @@
+{
+  "modelVersion": "6.0.0",
+  "name": "weclaw-harmonyos",
+  "version": "0.1.0",
+  "description": "WeClaw HarmonyOS 原生轻壳",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {}
+}

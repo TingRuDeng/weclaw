@@ -34,3 +34,21 @@ Thumbs.db
 # Python
 __pycache__/
 *.pyc
+
+# HarmonyOS 轻壳构建与本地产物
+clients/harmonyos/.hvigor/
+clients/harmonyos/oh_modules/
+clients/harmonyos/**/oh_modules/
+clients/harmonyos/build/
+clients/harmonyos/**/build/
+clients/harmonyos/.deveco/
+clients/harmonyos/.tooling/
+clients/harmonyos/local.properties
+clients/harmonyos/build-profile.json5
+clients/harmonyos/signing/*.p12
+clients/harmonyos/signing/*.p7b
+clients/harmonyos/signing/*.cer
+clients/harmonyos/signing/*.pem
+clients/harmonyos/signing/*.csr
+clients/harmonyos/signing/*.jks
+*.local.json5

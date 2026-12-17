@@ -283,6 +283,8 @@ export function createMobileApp(options = {}) {
   let sidebarMediaQuery = null;
   let sidebarMediaListener = null;
   let disposed = false;
+  let resumeInFlight = false;
+  let mobileBackHandler = null;
   let sessionScrollAttached = false;
   let sessionScrollTarget = null;
   let sessionScrollHandlers = null;
@@ -340,6 +342,14 @@ export function createMobileApp(options = {}) {
       }
     }
     updateThemeButton();
+    const setStatusBarStyle = client.native && client.native.setStatusBarStyle;
+    if (typeof setStatusBarStyle === "function") {
+      try {
+        setStatusBarStyle.call(client.native, normalized);
+      } catch {
+        // 宿主状态栏同步失败不得阻断主题切换。
+      }
+    }
   }
 
   function updateThemeButton() {
@@ -5428,6 +5438,36 @@ export function createMobileApp(options = {}) {
     }
   }
 
+  async function resumeFromBackground() {
+    if (disposed || !state.paired || resumeInFlight) {
+      return;
+    }
+    resumeInFlight = true;
+    try {
+      let payload;
+      try {
+        payload = await client.getSession({ notifyAuth: true });
+      } catch (error) {
+        if (disposed) {
+          return;
+        }
+        if (error && (error.status === 401 || error.status === 403)) {
+          handleUnauthorized({ code: error.code });
+        }
+        return;
+      }
+      if (disposed || !payload) {
+        return;
+      }
+      activeStream?.reconnect?.();
+      if (state.screen === "runs" && state.features.aiRuns) {
+        await refreshRuns({ immediate: true, force: true });
+      }
+    } finally {
+      resumeInFlight = false;
+    }
+  }
+
   function handleVisibilityChange() {
     if (doc.hidden) {
       if (state.screen === "runs") {
@@ -5436,8 +5476,12 @@ export function createMobileApp(options = {}) {
       }
       return;
     }
-    if (state.screen === "runs" && state.paired && state.features.aiRuns) {
-      void refreshRuns({ immediate: true, force: true });
+    void resumeFromBackground();
+  }
+
+  function handlePageShow(event) {
+    if (event && event.persisted === true) {
+      void resumeFromBackground();
     }
   }
 
@@ -5578,9 +5622,26 @@ export function createMobileApp(options = {}) {
     attachVisualViewportListener();
     buildShell();
     client.onUnauthorized = (info) => handleUnauthorized(info);
+    if (win) {
+      mobileBackHandler = () => {
+        if (hasOpenDialog()) {
+          closeAllDialogs();
+          return true;
+        }
+        if (state.sidebarOpen) {
+          closeSidebar();
+          return true;
+        }
+        return false;
+      };
+      win.__WeClawMobileBack = mobileBackHandler;
+    }
     if (doc && typeof doc.addEventListener === "function") {
       doc.addEventListener("visibilitychange", handleVisibilityChange);
       doc.addEventListener("keydown", handleKeyDown);
+    }
+    if (win && typeof win.addEventListener === "function") {
+      win.addEventListener("pageshow", handlePageShow);
     }
     const fragment = extractPairFromLocation(location, history);
     if (fragment) {
@@ -5634,6 +5695,13 @@ export function createMobileApp(options = {}) {
       doc.removeEventListener("visibilitychange", handleVisibilityChange);
       doc.removeEventListener("keydown", handleKeyDown);
     }
+    if (win && typeof win.removeEventListener === "function") {
+      win.removeEventListener("pageshow", handlePageShow);
+    }
+    if (win && mobileBackHandler && win.__WeClawMobileBack === mobileBackHandler) {
+      delete win.__WeClawMobileBack;
+    }
+    mobileBackHandler = null;
   }
 
   return {

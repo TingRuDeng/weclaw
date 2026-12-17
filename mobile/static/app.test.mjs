@@ -5501,3 +5501,314 @@ test("visualViewport 变量同步与 dispose 清理监听及定时器", async (t
   assert.equal(viewportListeners.scroll.size, 0);
   assert.equal(env.scheduler.pending().length, 0);
 });
+
+function createBridgeTestClient({ native = null, fetchHandler, scheduler = new FakeScheduler() } = {}) {
+  const win = new FakeNode();
+  const fetchImpl = createFetch(fetchHandler);
+  const client = createBridge({
+    window: win,
+    native,
+    fetchImpl,
+    EventSource: FakeEventSource,
+    scheduler,
+    location: { pathname: "/", search: "", hash: "" },
+    history: { replaceState() {} },
+  });
+  return { client, fetchImpl, scheduler, win };
+}
+
+test("openEventStream().reconnect 重建单条 EventSource 流并在停止后拒绝", (t) => {
+  FakeEventSource.reset();
+  const scheduler = new FakeScheduler();
+  const { client } = createBridgeTestClient({
+    fetchHandler: async () => jsonResponse(500, {}),
+    scheduler,
+  });
+  const stream = client.openEventStream("/mobile/v1/inbox/events", {});
+  t.after(() => stream.close());
+  const first = FakeEventSource.latest();
+  assert.ok(first);
+  first.emit("open");
+  assert.equal(stream.reconnect(), true);
+  assert.equal(first.closed, true);
+  const second = FakeEventSource.latest();
+  assert.notEqual(second, first);
+  assert.equal(FakeEventSource.active().length, 1);
+  second.emit("open");
+  assert.equal(stream.reconnect(), true);
+  assert.equal(second.closed, true);
+  const third = FakeEventSource.latest();
+  assert.notEqual(third, second);
+  assert.equal(FakeEventSource.active().length, 1);
+  assert.equal(scheduler.pending().length, 0);
+
+  third.emit("session.revoked", { reason: "revoked" });
+  assert.equal(stream.isStopped(), true);
+  assert.equal(FakeEventSource.active().length, 0);
+  const countAfterStop = FakeEventSource.instances.length;
+  assert.equal(stream.reconnect(), false);
+  assert.equal(FakeEventSource.instances.length, countAfterStop);
+});
+
+test("原生 Fetch SSE reconnect 取消旧读取器后只建立一条新流", async (t) => {
+  const firstStream = new FakeStream();
+  const secondStream = new FakeStream();
+  const thirdStream = new FakeStream();
+  const streams = [firstStream, secondStream, thirdStream];
+  let callCount = 0;
+  const native = {
+    getBaseUrl: () => "https://mobile.example.com",
+    getToken: () => "tok-native",
+  };
+  const scheduler = new FakeScheduler();
+  const { client, fetchImpl } = createBridgeTestClient({
+    native,
+    scheduler,
+    fetchHandler: async (request) => {
+      if (request.url === "https://mobile.example.com/mobile/v1/inbox/events") {
+        const stream = streams[callCount];
+        callCount += 1;
+        return streamResponse(stream);
+      }
+      return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+    },
+  });
+  const stream = client.openEventStream("/mobile/v1/inbox/events", {});
+  t.after(() => stream.close());
+  await flush();
+  assert.equal(fetchImpl.calls.length, 1);
+  assert.equal(callCount, 1);
+  assert.equal(stream.reconnect(), true);
+  await flush();
+  assert.equal(firstStream.cancelled, true);
+  assert.equal(fetchImpl.calls.length, 2);
+  assert.equal(callCount, 2);
+  assert.equal(scheduler.pending().length, 0);
+  assert.equal(stream.reconnect(), true);
+  await flush();
+  assert.equal(secondStream.cancelled, true);
+  assert.equal(scheduler.pending().length, 0);
+});
+
+test("原生 notifyNetworkState 上报请求与 SSE 的在线/离线状态", async (t) => {
+  const notifications = [];
+  let mode = "ok";
+  const native = {
+    getBaseUrl: () => "https://mobile.example.com/",
+    getToken: () => "tok-native",
+    notifyNetworkState: (networkState, baseUrl) => {
+      notifications.push([networkState, baseUrl]);
+    },
+  };
+  const scheduler = new FakeScheduler();
+  const { client } = createBridgeTestClient({
+    native,
+    scheduler,
+    fetchHandler: async () => {
+      if (mode === "throw") {
+        throw new TypeError("network down");
+      }
+      if (mode === "abort") {
+        const error = new Error("aborted");
+        error.name = "AbortError";
+        throw error;
+      }
+      return jsonResponse(200, { ok: true });
+    },
+  });
+  await client.request("/mobile/v1/session");
+  assert.deepEqual(notifications, [["online", "https://mobile.example.com"]]);
+  mode = "throw";
+  await assert.rejects(() => client.request("/mobile/v1/session"), (error) => error.status === 0);
+  assert.deepEqual(notifications, [
+    ["online", "https://mobile.example.com"],
+    ["offline", "https://mobile.example.com"],
+  ]);
+  mode = "abort";
+  await assert.rejects(() => client.request("/mobile/v1/session"), (error) => error.name === "AbortError");
+  assert.deepEqual(notifications, [
+    ["online", "https://mobile.example.com"],
+    ["offline", "https://mobile.example.com"],
+  ]);
+
+  const sseStream = new FakeStream();
+  mode = "stream";
+  const sseClient = createBridgeTestClient({
+    native,
+    scheduler,
+    fetchHandler: async () => streamResponse(sseStream),
+  }).client;
+  const stream = sseClient.openEventStream("/mobile/v1/inbox/events", {});
+  t.after(() => stream.close());
+  await flush();
+  assert.deepEqual(notifications.at(-1), ["online", "https://mobile.example.com"]);
+  stream.close();
+
+  const failedClient = createBridgeTestClient({
+    native,
+    scheduler,
+    fetchHandler: async () => {
+      throw new TypeError("network down");
+    },
+  }).client;
+  const failedStream = failedClient.openEventStream("/mobile/v1/inbox/events", {});
+  t.after(() => failedStream.close());
+  await flush();
+  assert.deepEqual(notifications.at(-1), ["offline", "https://mobile.example.com"]);
+});
+
+function pairedNativeFetch(stream) {
+  return async (request) => {
+    if (request.url === "https://mobile.example.com/mobile/v1/session") {
+      return jsonResponse(200, {
+        device: { id: "dev-native", name: "Mate", client_type: "native" },
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: false },
+      });
+    }
+    if (request.url === "https://mobile.example.com/mobile/v1/inbox/events") {
+      return streamResponse(stream);
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+}
+
+test("__WeClawMobileBack 优先关弹窗再关侧栏，dispose 只清理本实例钩子", async (t) => {
+  const stream = new FakeStream();
+  const statusBarStyles = [];
+  const native = {
+    getBaseUrl: () => "https://mobile.example.com",
+    getToken: () => "tok-native",
+    setToken: () => {},
+    clearToken: () => {},
+    getPlatform: () => "harmony",
+    setStatusBarStyle: (style) => {
+      statusBarStyles.push(style);
+    },
+  };
+  const env = mountApp({ fetchHandler: pairedNativeFetch(stream), native });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  assert.deepEqual(statusBarStyles, ["light"]);
+  assert.equal(typeof env.window.__WeClawMobileBack, "function");
+
+  findAction(env.root, "open-menu").click();
+  const menuDialog = env.document.getElementById("menu-dialog");
+  assert.equal(menuDialog.open, true);
+  assert.equal(env.window.__WeClawMobileBack(), true);
+  assert.equal(menuDialog.open, false);
+  assert.equal(env.app.getState().sidebarOpen, false);
+
+  findAction(env.root, "open-sidebar").click();
+  assert.equal(env.app.getState().sidebarOpen, true);
+  assert.equal(env.window.__WeClawMobileBack(), true);
+  assert.equal(env.app.getState().sidebarOpen, false);
+  assert.equal(env.window.__WeClawMobileBack(), false);
+
+  findAction(env.root, "open-menu").click();
+  findAction(env.root, "toggle-theme").click();
+  assert.deepEqual(statusBarStyles, ["light", "dark"]);
+
+  const installedBack = env.window.__WeClawMobileBack;
+  env.app.dispose();
+  assert.equal(env.window.__WeClawMobileBack, undefined);
+  env.window.__WeClawMobileBack = installedBack;
+  env.app.dispose();
+  assert.equal(env.window.__WeClawMobileBack, installedBack);
+});
+
+function pairedWebFetch() {
+  let sessionCalls = 0;
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      sessionCalls += 1;
+      return jsonResponse(200, {
+        device: { id: "dev-web", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: false },
+      });
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  return { fetchHandler, sessionCalls: () => sessionCalls };
+}
+
+test("visibilitychange 与 pageshow 前台校验 Session 并重连 SSE，冷启动不重复拉取", async (t) => {
+  const { fetchHandler, sessionCalls } = pairedWebFetch();
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  assert.equal(sessionCalls(), 1);
+  const firstStream = env.EventSource.latest();
+  assert.ok(firstStream);
+
+  fire(env.window, "pageshow", { persisted: false });
+  await flush();
+  assert.equal(sessionCalls(), 1);
+  assert.equal(firstStream.closed, false);
+
+  env.document.hidden = true;
+  fire(env.document, "visibilitychange");
+  env.document.hidden = false;
+  fire(env.document, "visibilitychange");
+  await flush();
+  assert.equal(sessionCalls(), 2);
+  assert.equal(firstStream.closed, true);
+  const secondStream = env.EventSource.latest();
+  assert.notEqual(secondStream, firstStream);
+  assert.equal(env.EventSource.active().length, 1);
+
+  fire(env.window, "pageshow", { persisted: true });
+  await flush();
+  assert.equal(sessionCalls(), 3);
+  assert.equal(secondStream.closed, true);
+  assert.equal(env.EventSource.active().length, 1);
+
+  fire(env.window, "pageshow", { persisted: false });
+  await flush();
+  assert.equal(sessionCalls(), 3);
+
+  env.app.dispose();
+  assert.equal(env.window.listeners.get("pageshow")?.length || 0, 0);
+  assert.equal(env.document.listeners.get("visibilitychange")?.length || 0, 0);
+});
+
+test("前台恢复返回 401 时回到未配对且不重发用户消息", async (t) => {
+  let sessionCalls = 0;
+  let unauthorized = false;
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      sessionCalls += 1;
+      if (unauthorized) {
+        return jsonResponse(401, { error: { code: "session_expired", message: "设备会话已过期" } });
+      }
+      return jsonResponse(200, {
+        device: { id: "dev-web", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: false },
+      });
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  assert.equal(env.app.getState().paired, true);
+  unauthorized = true;
+  env.document.hidden = true;
+  fire(env.document, "visibilitychange");
+  env.document.hidden = false;
+  fire(env.document, "visibilitychange");
+  await flush();
+  assert.equal(sessionCalls, 2);
+  assert.equal(env.app.getState().paired, false);
+  assert.equal(env.app.getState().screen, "unpaired");
+  assert.match(env.root.textContent, /设备会话已过期，请重新配对/);
+  assert.equal(env.EventSource.active().length, 0);
+  assert.equal(env.fetch.calls.filter((call) => call.method === "POST").length, 0);
+});

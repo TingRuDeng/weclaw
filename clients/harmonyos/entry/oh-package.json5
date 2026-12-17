@@ -1,0 +1,10 @@
+{
+  "modelVersion": "6.0.0",
+  "name": "entry",
+  "version": "0.1.0",
+  "description": "WeClaw HarmonyOS entry 模块",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {}
+}
