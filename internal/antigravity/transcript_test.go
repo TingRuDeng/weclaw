@@ -342,6 +342,99 @@ func TestReadTranscriptPreservesMultilineMarkdownAndIgnoresSystemMessage(t *test
 	}
 }
 
+func TestCleanAntigravityUserInput(t *testing.T) {
+	for _, testCase := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "plain input stays unchanged",
+			raw:  "[WeClaw/飞书] 请总结",
+			want: "[WeClaw/飞书] 请总结",
+		},
+		{
+			name: "extracts user request and strips host wrappers",
+			raw: "<SYSTEM_MESSAGE>internal note</SYSTEM_MESSAGE>\n" +
+				"<USER_REQUEST>\n[WeClaw/飞书] 对比表格\n第二行\n</USER_REQUEST>\n" +
+				"<ADDITIONAL_METADATA>workspace=/tmp/demo</ADDITIONAL_METADATA>\n" +
+				"<USER_SETTINGS_CHANGE>model=x</USER_SETTINGS_CHANGE>\n" +
+				"<CONTEXT_SUMMARY>hidden summary</CONTEXT_SUMMARY>",
+			want: "[WeClaw/飞书] 对比表格\n第二行",
+		},
+		{
+			name: "request tag is case insensitive and multiline",
+			raw:  "<user_request>\n第一行\n\n第二行\n</user_request>",
+			want: "第一行\n\n第二行",
+		},
+		{
+			name: "pure image upload becomes placeholder",
+			raw: "<USER_REQUEST>\n   \n</USER_REQUEST>\n" +
+				"<ADDITIONAL_METADATA>The user has uploaded 2 image(s).</ADDITIONAL_METADATA>",
+			want: "[已发送 2 张图片]",
+		},
+		{
+			name: "text with images appends image suffix",
+			raw: "<USER_REQUEST>看看这张图</USER_REQUEST>\n" +
+				"<ADDITIONAL_METADATA>The user has uploaded 1 images.</ADDITIONAL_METADATA>",
+			want: "看看这张图\n\n[附 1 张图片]",
+		},
+		{
+			name: "pure host system payload is skipped",
+			raw: "<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>\n" +
+				"<USER_SETTINGS_CHANGE>settings</USER_SETTINGS_CHANGE>\n" +
+				"<CONTEXT_SUMMARY>summary</CONTEXT_SUMMARY>\n" +
+				"<SYSTEM_MESSAGE>system</SYSTEM_MESSAGE>",
+			want: "",
+		},
+		{
+			name: "strips wrappers but keeps real text",
+			raw: "真实问题\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>\n" +
+				"<SYSTEM_MESSAGE>system</SYSTEM_MESSAGE>",
+			want: "真实问题",
+		},
+		{
+			name: "preserves feishu marker outside request",
+			raw:  "[WeClaw/飞书]\n<USER_REQUEST>问题</USER_REQUEST>",
+			want: "[WeClaw/飞书] 问题",
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := cleanAntigravityUserInput(testCase.raw); got != testCase.want {
+				t.Fatalf("cleanAntigravityUserInput() = %q, want %q", got, testCase.want)
+			}
+		})
+	}
+}
+
+func TestReadTranscriptCleansWrappedUserInput(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeTranscript(t, path,
+		transcriptJSONLine(t, map[string]any{
+			"type": "USER_INPUT",
+			"content": "<USER_REQUEST>\n[WeClaw/飞书] 真实问题\n</USER_REQUEST>\n" +
+				"<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>",
+		}),
+		transcriptJSONLine(t, map[string]any{
+			"type":    "USER_INPUT",
+			"content": "<ADDITIONAL_METADATA>only metadata</ADDITIONAL_METADATA>",
+		}),
+		transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "ok"}),
+	)
+	result, err := ReadTranscript(path, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Events) != 2 ||
+		result.Events[0].Kind != EventTurnInput ||
+		result.Events[0].Text != "[WeClaw/飞书] 真实问题" ||
+		!result.Events[0].FromFeishu ||
+		result.Events[1].Kind != EventReply ||
+		result.Events[1].Text != "ok" {
+		t.Fatalf("events = %+v", result.Events)
+	}
+}
+
 func TestReadTranscriptAndBaselineSkipOversizedLineWithoutLivelock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "transcript.jsonl")
 	oversized := "{\"type\":\"TOOL_RESULT\",\"content\":\"" + strings.Repeat("x", maxTranscriptChunk+1024) + "\"}\n"

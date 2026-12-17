@@ -296,7 +296,7 @@ a {
 }
 
 .sidebar .app-title {
-  font-size: 18px;
+  font-size: 19px;
 }
 
 .sidebar-head-actions,
@@ -358,7 +358,7 @@ a {
   border-radius: 10px;
   background: transparent;
   color: var(--text);
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
   text-align: left;
 }
@@ -399,7 +399,7 @@ a {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: 12.5px;
 }
 
 .sidebar-toggle {
@@ -571,7 +571,7 @@ a {
   background: var(--danger-soft);
   color: var(--danger);
   border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
-  font-size: 13px;
+  font-size: 14px;
 }
 
 .app-main {
@@ -627,7 +627,7 @@ a {
 .muted,
 .hint {
   color: var(--text-muted);
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.5;
 }
 
@@ -683,7 +683,7 @@ a {
 .sources-banner {
   border-radius: 12px;
   padding: 10px 12px;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.45;
   border: 1px solid var(--border);
   background: var(--surface-2);
@@ -946,7 +946,7 @@ a {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 13px;
+  font-size: 14.5px;
   font-weight: 700;
   letter-spacing: 0.01em;
 }
@@ -1109,7 +1109,7 @@ a {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  font-size: 13.5px;
+  font-size: 14.5px;
   line-height: 1.4;
 }
 
@@ -1129,7 +1129,7 @@ a {
 }
 
 .item-meta {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1160,7 +1160,7 @@ a {
 
 .item-time {
   flex-shrink: 0;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-muted);
   white-space: nowrap;
 }
@@ -1193,7 +1193,7 @@ a {
   align-items: center;
   border-radius: 999px;
   padding: 2px 7px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 650;
   line-height: 1.5;
   background: var(--surface-3);
@@ -1218,18 +1218,20 @@ a {
   height: 6px;
   border-radius: 50%;
   background: var(--accent);
-  animation: pulse-dot 1.4s steps(6) infinite;
+  animation: pulse-dot 1.8s ease-in-out infinite;
 }
 
 @keyframes pulse-dot {
   0%,
   100% {
-    opacity: 1;
-    transform: scale(1);
+    opacity: 0.78;
+    transform: scale(0.92);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 18%, transparent);
   }
   50% {
-    opacity: 0.35;
-    transform: scale(0.75);
+    opacity: 1;
+    transform: scale(1.08);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 0%, transparent);
   }
 }
 
@@ -1238,7 +1240,8 @@ a {
   .send-spinner,
   .project-chevron,
   .activity-earbar-text,
-  .activity-pulse {
+  .activity-pulse,
+  .progress-step-active::before {
     animation: none;
     transition: none;
   }
@@ -1307,7 +1310,7 @@ a {
 
 .session-heading h2 {
   margin: 0;
-  font-size: 15px;
+  font-size: 16.5px;
   line-height: 1.3;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1315,7 +1318,7 @@ a {
 }
 
 .session-meta {
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1390,7 +1393,7 @@ a {
   border-radius: 999px;
   padding: 4px 9px;
   min-height: 28px;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 650;
   white-space: nowrap;
 }
@@ -1401,10 +1404,10 @@ a {
 }
 
 .progress-details {
-  padding: 0;
-  border: none;
-  border-radius: 0;
-  background: transparent;
+  padding: 2px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  background: var(--surface);
 }
 
 .chat-feed {
@@ -1444,9 +1447,9 @@ a {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 2px;
+  padding: 6px 4px;
   color: var(--text-muted);
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.5;
 }
 
@@ -1466,11 +1469,11 @@ a {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-height: 32px;
+  min-height: 34px;
   cursor: pointer;
   list-style: none;
   color: var(--text-muted);
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 600;
 }
 
@@ -1501,7 +1504,7 @@ a {
   padding: 0 0 4px 16px;
   border-left: 1.5px solid var(--hairline);
   list-style: none;
-  font-size: 12.5px;
+  font-size: 13.5px;
 }
 
 .progress-list {
@@ -1510,7 +1513,7 @@ a {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  font-size: 13px;
+  font-size: 13.5px;
   line-height: 1.5;
 }
 
@@ -1537,6 +1540,50 @@ a {
   color: var(--danger);
 }
 
+.progress-details .progress-list li.progress-error::before {
+  background: var(--danger);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger) 18%, transparent);
+}
+
+.progress-list li.progress-step-done {
+  color: var(--text-muted);
+}
+
+.progress-details .progress-list li.progress-step-done::before {
+  background: color-mix(in srgb, var(--text-muted) 52%, var(--surface));
+  box-shadow: 0 0 0 2px var(--bg);
+}
+
+.progress-list li.progress-step-active {
+  margin-left: -6px;
+  margin-right: -6px;
+  padding: 2px 6px;
+  border-radius: 7px;
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.progress-details .progress-list li.progress-step-active::before {
+  left: -13px;
+  top: 9px;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  animation: progress-step-breathe 1.8s ease-in-out infinite;
+}
+
+@keyframes progress-step-breathe {
+  0%,
+  100% {
+    opacity: 0.78;
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent);
+  }
+  50% {
+    opacity: 1;
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 8%, transparent);
+  }
+}
+
 .user-bubble-list {
   display: flex;
   flex-direction: column;
@@ -1547,12 +1594,12 @@ a {
 .user-bubble {
   position: relative;
   max-width: 84%;
-  padding: 9px 12px;
+  padding: 10px 14px;
   border-radius: 18px 18px 4px 18px;
   background: var(--user-bubble);
   color: var(--user-fg);
-  font-size: 14px;
-  line-height: 1.5;
+  font-size: 15.5px;
+  line-height: 1.55;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -1612,16 +1659,16 @@ a {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  font-size: 14.5px;
-  line-height: 1.65;
+  font-size: 16px;
+  line-height: 1.7;
   overflow-wrap: anywhere;
   word-break: break-word;
 }
 
 .reply-body .markdown {
   gap: 12px;
-  font-size: 15px;
-  line-height: 1.65;
+  font-size: 16.5px;
+  line-height: 1.7;
 }
 
 .markdown h1,
@@ -1635,18 +1682,18 @@ a {
 }
 
 .markdown h1 {
-  font-size: 18px;
+  font-size: 20px;
 }
 
 .markdown h2 {
-  font-size: 16px;
+  font-size: 18px;
 }
 
 .markdown h3,
 .markdown h4,
 .markdown h5,
 .markdown h6 {
-  font-size: 14px;
+  font-size: 16.5px;
 }
 
 .markdown p {
@@ -1669,6 +1716,64 @@ a {
   background: var(--surface-2);
   border-radius: 0 8px 8px 0;
   color: var(--text-muted);
+}
+
+.md-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  -webkit-overflow-scrolling: touch;
+}
+
+.md-table-wrap table {
+  width: 100%;
+  min-width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.md-table-wrap th,
+.md-table-wrap td {
+  padding: 8px 11px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--hairline);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.md-table-wrap th {
+  background: var(--surface-2);
+  color: var(--text);
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.md-table-wrap .md-align-center {
+  text-align: center;
+}
+
+.md-table-wrap .md-align-right {
+  text-align: right;
+}
+
+.md-table-wrap tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.md-table-wrap tbody tr:nth-child(even) td {
+  background: color-mix(in srgb, var(--surface-2) 42%, transparent);
+}
+
+.md-hr {
+  width: 100%;
+  margin: 2px 0;
+  border: none;
+  border-top: 1px solid var(--border);
 }
 
 .inline-code {
@@ -1694,7 +1799,7 @@ a {
   gap: 8px;
   padding: 6px 8px 6px 10px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  font-size: 11px;
+  font-size: 12px;
   color: color-mix(in srgb, var(--code-fg) 68%, transparent);
 }
 
@@ -1716,7 +1821,7 @@ a {
   background: transparent;
   color: var(--code-fg);
   padding: 3px 8px;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .code-scroll {
@@ -1724,8 +1829,8 @@ a {
   padding: 10px;
   overflow-x: auto;
   font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: 13.5px;
+  line-height: 1.55;
   white-space: pre;
   color: var(--code-fg);
 }
@@ -1770,7 +1875,7 @@ a {
   border-radius: 10px;
   background: var(--code-bg);
   color: var(--code-fg);
-  font-size: 13.5px;
+  font-size: 14.5px;
   line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -1790,7 +1895,7 @@ a {
   min-height: 40px;
   background: var(--surface);
   color: var(--text);
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
 }
 
@@ -1830,7 +1935,7 @@ a {
 }
 
 .question-title {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 650;
   line-height: 1.4;
 }
@@ -1839,7 +1944,7 @@ a {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.4;
 }
 
@@ -1859,13 +1964,39 @@ a {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 30px;
-  padding: 4px 8px;
-  border: 0.5px solid var(--hairline);
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--surface) 86%, transparent);
-  backdrop-filter: blur(12px) saturate(150%);
+  min-height: 38px;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: var(--shadow-soft);
   overflow: hidden;
+}
+
+.activity-earbar.has-error {
+  border-color: color-mix(in srgb, var(--danger) 34%, var(--border));
+  background: color-mix(in srgb, var(--danger-soft) 34%, var(--surface));
+}
+
+.activity-earbar.has-error .activity-pulse {
+  background: var(--warning);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 18%, transparent);
+}
+
+.activity-earbar.has-error .activity-earbar-text {
+  background-image:
+    linear-gradient(
+      100deg,
+      transparent 20%,
+      color-mix(in srgb, var(--danger) 25%, transparent) 50%,
+      transparent 80%
+    ),
+    linear-gradient(
+      90deg,
+      var(--danger),
+      color-mix(in srgb, var(--warning) 72%, var(--danger)),
+      var(--danger)
+    );
 }
 
 .activity-earbar-main {
@@ -1899,10 +2030,10 @@ a {
   background-size: 220% 100%, 100% 100%;
   -webkit-background-clip: text;
   background-clip: text;
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 650;
   line-height: 1.4;
-  animation: activity-shimmer 1.8s steps(30) infinite;
+  animation: activity-shimmer 2.2s ease-in-out infinite;
 }
 
 @keyframes activity-shimmer {
@@ -1917,19 +2048,19 @@ a {
 .activity-earbar-timer {
   flex-shrink: 0;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 
 .activity-stop-button {
   flex-shrink: 0;
-  min-height: 24px;
-  padding: 2px 9px;
+  min-height: 28px;
+  padding: 3px 10px;
   border: 0.5px solid color-mix(in srgb, var(--danger) 40%, transparent);
   border-radius: 999px;
   background: var(--danger-soft);
   color: var(--danger);
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 650;
 }
 
@@ -1957,7 +2088,7 @@ a {
   border: none;
   border-radius: 0;
   background: transparent;
-  font-size: 15px;
+  font-size: 16px;
 }
 
 .composer-send {

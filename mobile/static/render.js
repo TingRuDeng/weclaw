@@ -259,6 +259,234 @@ export async function copyTextFallback(doc, text) {
   }
 }
 
+const USER_TEXT_WRAPPER_TAGS = [
+  "ADDITIONAL_METADATA",
+  "USER_SETTINGS_CHANGE",
+  "CONTEXT_SUMMARY",
+  "SYSTEM_MESSAGE",
+];
+
+function trimUserTextBlankLines(text) {
+  const lines = String(text || "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n");
+  while (lines.length > 0 && lines[0].trim() === "") {
+    lines.shift();
+  }
+  while (lines.length > 0 && lines[lines.length - 1].trim() === "") {
+    lines.pop();
+  }
+  return lines.join("\n").trim();
+}
+
+function uploadedImageCount(text) {
+  const match = String(text || "").match(
+    /The user has uploaded\s+(\d+)\s+image(?:\(s\)|s)?/i,
+  );
+  if (!match) {
+    return 0;
+  }
+  const count = Number.parseInt(match[1], 10);
+  return Number.isFinite(count) && count > 0 ? count : 0;
+}
+
+function asciiUpper(text) {
+  return String(text || "").replace(/[a-z]/g, (char) => char.toUpperCase());
+}
+
+function findClosingUserMarkupTag(upper, closeToken, fromIndex) {
+  let search = fromIndex;
+  while (search < upper.length) {
+    const close = upper.indexOf(closeToken, search);
+    if (close === -1) {
+      return null;
+    }
+    const afterName = close + closeToken.length;
+    const boundary = upper.charAt(afterName);
+    if (boundary && boundary !== ">" && !/\s/.test(boundary)) {
+      search = close + 1;
+      continue;
+    }
+    const closeEnd = upper.indexOf(">", afterName);
+    if (closeEnd === -1) {
+      return null;
+    }
+    if (upper.slice(afterName, closeEnd).trim() !== "") {
+      search = close + 1;
+      continue;
+    }
+    return { start: close, end: closeEnd };
+  }
+  return null;
+}
+
+function stripUserTextWrapperTag(raw, tag) {
+  const upper = asciiUpper(raw);
+  const openToken = `<${tag}`;
+  const closeToken = `</${tag}`;
+  const parts = [];
+  let cursor = 0;
+  while (cursor < raw.length) {
+    const open = upper.indexOf(openToken, cursor);
+    if (open === -1) {
+      parts.push(raw.slice(cursor));
+      break;
+    }
+    const afterName = open + openToken.length;
+    const boundary = upper.charAt(afterName);
+    if (!boundary || (boundary !== ">" && !/\s/.test(boundary))) {
+      parts.push(raw.slice(cursor, open + 1));
+      cursor = open + 1;
+      continue;
+    }
+    const openEnd = boundary === ">" ? afterName : upper.indexOf(">", afterName);
+    if (openEnd === -1) {
+      parts.push(raw.slice(cursor));
+      break;
+    }
+    const closing = findClosingUserMarkupTag(upper, closeToken, openEnd + 1);
+    if (!closing) {
+      parts.push(raw.slice(cursor));
+      break;
+    }
+    parts.push(raw.slice(cursor, open));
+    parts.push("\n");
+    cursor = closing.end + 1;
+  }
+  return parts.join("");
+}
+
+export function cleanUserMessageText(text) {
+  const raw = String(text ?? "").replace(/\r\n?/g, "\n");
+  const upper = asciiUpper(raw);
+  const openToken = "<USER_REQUEST";
+  const closeToken = "</USER_REQUEST";
+  const bodies = [];
+  let matchedRequest = false;
+  let cursor = 0;
+  while (cursor < raw.length) {
+    const open = upper.indexOf(openToken, cursor);
+    if (open === -1) {
+      break;
+    }
+    const afterName = open + openToken.length;
+    const boundary = upper.charAt(afterName);
+    if (!boundary || (boundary !== ">" && !/\s/.test(boundary))) {
+      cursor = open + 1;
+      continue;
+    }
+    const openEnd = boundary === ">" ? afterName : upper.indexOf(">", afterName);
+    if (openEnd === -1) {
+      break;
+    }
+    const closing = findClosingUserMarkupTag(upper, closeToken, openEnd + 1);
+    if (!closing) {
+      break;
+    }
+    matchedRequest = true;
+    const body = trimUserTextBlankLines(raw.slice(openEnd + 1, closing.start));
+    if (body) {
+      bodies.push(body);
+    }
+    cursor = closing.end + 1;
+  }
+  const images = uploadedImageCount(raw);
+  if (matchedRequest) {
+    let body = bodies.join("\n\n");
+    if (!body) {
+      return images > 0 ? `[已发送 ${images} 张图片]` : "";
+    }
+    if (raw.includes("[WeClaw/飞书]") && !body.includes("[WeClaw/飞书]")) {
+      body = `[WeClaw/飞书] ${body}`;
+    }
+    if (images > 0) {
+      body = `${body.replace(/\s+$/, "")}\n\n[附 ${images} 张图片]`;
+    }
+    return trimUserTextBlankLines(body);
+  }
+  let stripped = raw;
+  for (const tag of USER_TEXT_WRAPPER_TAGS) {
+    stripped = stripUserTextWrapperTag(stripped, tag);
+  }
+  return trimUserTextBlankLines(stripped);
+}
+
+function isInlineWordChar(char) {
+  return Boolean(char) && /[\p{L}\p{N}]/u.test(char);
+}
+
+function parseMarkdownTableRow(line) {
+  let text = String(line || "").trim();
+  if (text.startsWith("|")) {
+    text = text.slice(1);
+  }
+  if (text.endsWith("|") && !text.endsWith("\\|")) {
+    text = text.slice(0, -1);
+  }
+  const cells = [];
+  let current = "";
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === "\\" && text[index + 1] === "|") {
+      current += "|";
+      index += 1;
+      continue;
+    }
+    if (char === "|") {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += char;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function isMarkdownTableDivider(line) {
+  if (!String(line || "").includes("|")) {
+    return false;
+  }
+  const cells = parseMarkdownTableRow(line);
+  return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell));
+}
+
+function parseMarkdownTableAlignments(line) {
+  return parseMarkdownTableRow(line).map((cell) => {
+    const value = String(cell || "").trim();
+    const left = value.startsWith(":");
+    const right = value.endsWith(":");
+    if (left && right) {
+      return "md-align-center";
+    }
+    if (right) {
+      return "md-align-right";
+    }
+    if (left) {
+      return "md-align-left";
+    }
+    return "md-align-left";
+  });
+}
+
+function isMarkdownTableStart(lines, index) {
+  if (index + 1 >= lines.length || !String(lines[index] || "").includes("|")) {
+    return false;
+  }
+  if (!isMarkdownTableDivider(lines[index + 1])) {
+    return false;
+  }
+  const headers = parseMarkdownTableRow(lines[index]);
+  const dividers = parseMarkdownTableRow(lines[index + 1]);
+  return headers.length > 0 && headers.length === dividers.length;
+}
+
+function isMarkdownHorizontalRule(line) {
+  return /^\s{0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$/.test(
+    String(line || ""),
+  );
+}
+
 function appendInline(doc, parent, text, { allowLinks = true } = {}) {
   const source = String(text || "");
   let index = 0;
@@ -292,8 +520,25 @@ function appendInline(doc, parent, text, { allowLinks = true } = {}) {
         continue;
       }
     }
-    if ((char === "*" || char === "_") && source[index + 1] !== char) {
-      const close = source.indexOf(char, index + 1);
+    if (char === "_" && source[index + 1] !== "_") {
+      const left = index > 0 ? source[index - 1] : "";
+      if (!isInlineWordChar(left)) {
+        let close = source.indexOf("_", index + 1);
+        while (close !== -1 && isInlineWordChar(source[close + 1] || "")) {
+          close = source.indexOf("_", close + 1);
+        }
+        if (close !== -1 && close > index + 1) {
+          flush();
+          const emphasis = el(doc, "em");
+          appendInline(doc, emphasis, source.slice(index + 1, close), { allowLinks });
+          parent.appendChild(emphasis);
+          index = close + 1;
+          continue;
+        }
+      }
+    }
+    if (char === "*" && source[index + 1] !== "*") {
+      const close = source.indexOf("*", index + 1);
       if (close !== -1 && close > index + 1) {
         flush();
         const emphasis = el(doc, "em");
@@ -413,6 +658,47 @@ export function renderMarkdown(doc, markdown, options = {}) {
       index += 1;
       continue;
     }
+    if (isMarkdownTableStart(lines, index)) {
+      const headers = parseMarkdownTableRow(line);
+      const alignments = parseMarkdownTableAlignments(lines[index + 1]);
+      const wrapper = el(doc, "div", { class: "md-table-wrap" });
+      const table = el(doc, "table");
+      const thead = el(doc, "thead");
+      const headRow = el(doc, "tr");
+      headers.forEach((cell, column) => {
+        const th = el(doc, "th", { class: alignments[column] || "" });
+        appendInline(doc, th, cell);
+        headRow.appendChild(th);
+      });
+      thead.appendChild(headRow);
+      table.appendChild(thead);
+      index += 2;
+      const tbody = el(doc, "tbody");
+      while (index < lines.length) {
+        const rowLine = lines[index];
+        if (rowLine.trim() === "" || !rowLine.includes("|")) {
+          break;
+        }
+        const cells = parseMarkdownTableRow(rowLine);
+        const row = el(doc, "tr");
+        for (let column = 0; column < headers.length; column += 1) {
+          const td = el(doc, "td", { class: alignments[column] || "" });
+          appendInline(doc, td, cells[column] || "");
+          row.appendChild(td);
+        }
+        tbody.appendChild(row);
+        index += 1;
+      }
+      table.appendChild(tbody);
+      wrapper.appendChild(table);
+      container.appendChild(wrapper);
+      continue;
+    }
+    if (isMarkdownHorizontalRule(line)) {
+      container.appendChild(el(doc, "hr", { class: "md-hr" }));
+      index += 1;
+      continue;
+    }
     if (/^\s{0,3}>\s?/.test(line)) {
       const quoteLines = [];
       while (index < lines.length && /^\s{0,3}>\s?/.test(lines[index])) {
@@ -457,7 +743,9 @@ export function renderMarkdown(doc, markdown, options = {}) {
         /^\s*```/.test(current) ||
         /^\s{0,3}(#{1,6})\s+/.test(current) ||
         /^\s{0,3}>\s?/.test(current) ||
-        /^\s*([-*+]|\d+\.)\s+/.test(current)
+        /^\s*([-*+]|\d+\.)\s+/.test(current) ||
+        isMarkdownHorizontalRule(current) ||
+        isMarkdownTableStart(lines, index)
       ) {
         break;
       }

@@ -595,7 +595,7 @@ func stepTranscriptLine(line []byte, offset int64, state *transcriptTaskState) (
 	content := transcriptContent(raw)
 	switch kind {
 	case "USER_INPUT":
-		text := sanitizeTranscriptText(content, 0)
+		text := cleanAntigravityUserInput(content)
 		if text == "" {
 			return nil, true
 		}
@@ -986,6 +986,14 @@ var (
 	transcriptSystemSenderPattern     = regexp.MustCompile(`sender\s*=\s*([^\s\]]+)`)
 	transcriptTaskFinishedPattern     = regexp.MustCompile(`Task id "([^"]+)" finished with result:`)
 	transcriptTaskWasCancelledPattern = regexp.MustCompile(`Task id "([^"]+)" was cancell?ed with result:`)
+	antigravityUserRequestPattern     = regexp.MustCompile(`(?is)<USER_REQUEST(?:\s[^>]*)?>(.*?)</USER_REQUEST\s*>`)
+	antigravityUploadedImagePattern   = regexp.MustCompile(`(?i)The user has uploaded\s+(\d+)\s+image(?:\(s\)|s)?`)
+	antigravityHostWrapperPatterns    = []*regexp.Regexp{
+		regexp.MustCompile(`(?is)<ADDITIONAL_METADATA(?:\s[^>]*)?>.*?</ADDITIONAL_METADATA\s*>`),
+		regexp.MustCompile(`(?is)<USER_SETTINGS_CHANGE(?:\s[^>]*)?>.*?</USER_SETTINGS_CHANGE\s*>`),
+		regexp.MustCompile(`(?is)<CONTEXT_SUMMARY(?:\s[^>]*)?>.*?</CONTEXT_SUMMARY\s*>`),
+		regexp.MustCompile(`(?is)<SYSTEM_MESSAGE(?:\s[^>]*)?>.*?</SYSTEM_MESSAGE\s*>`),
+	}
 )
 
 const transcriptServerRestartNotice = "All your subagents and background tasks have been stopped due to server restart."
@@ -1017,6 +1025,69 @@ func sanitizeMultilineText(text string, limit int) string {
 	text = strings.ReplaceAll(text, "\r", "\n")
 	text = strings.TrimSpace(text)
 	return redactAndTruncateTranscriptText(text, limit)
+}
+
+// cleanAntigravityUserInput extracts visible user text from host-wrapped
+// USER_INPUT records. System-only payloads intentionally yield an empty string
+// so no fake user bubble or Feishu notification is produced.
+func cleanAntigravityUserInput(raw string) string {
+	text := strings.ReplaceAll(raw, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	if matches := antigravityUserRequestPattern.FindAllStringSubmatch(text, -1); len(matches) > 0 {
+		bodies := make([]string, 0, len(matches))
+		for _, match := range matches {
+			if body := trimAntigravityUserBlankLines(match[1]); body != "" {
+				bodies = append(bodies, body)
+			}
+		}
+		body := strings.Join(bodies, "\n\n")
+		images := antigravityUploadedImageCount(text)
+		if body == "" {
+			if images > 0 {
+				return fmt.Sprintf("[已发送 %d 张图片]", images)
+			}
+			return ""
+		}
+		if strings.Contains(text, "[WeClaw/飞书]") && !strings.Contains(body, "[WeClaw/飞书]") {
+			body = "[WeClaw/飞书] " + body
+		}
+		if images > 0 {
+			body = strings.TrimRight(body, "\n") + fmt.Sprintf("\n\n[附 %d 张图片]", images)
+		}
+		return sanitizeMultilineText(body, 0)
+	}
+	for _, pattern := range antigravityHostWrapperPatterns {
+		text = pattern.ReplaceAllString(text, "\n")
+	}
+	text = trimAntigravityUserBlankLines(text)
+	if text == "" {
+		return ""
+	}
+	return sanitizeMultilineText(text, 0)
+}
+
+func trimAntigravityUserBlankLines(text string) string {
+	lines := strings.Split(text, "\n")
+	start, end := 0, len(lines)
+	for start < end && strings.TrimSpace(lines[start]) == "" {
+		start++
+	}
+	for end > start && strings.TrimSpace(lines[end-1]) == "" {
+		end--
+	}
+	return strings.TrimSpace(strings.Join(lines[start:end], "\n"))
+}
+
+func antigravityUploadedImageCount(text string) int {
+	match := antigravityUploadedImagePattern.FindStringSubmatch(text)
+	if len(match) < 2 {
+		return 0
+	}
+	count, err := strconv.Atoi(match[1])
+	if err != nil || count <= 0 {
+		return 0
+	}
+	return count
 }
 
 func redactAndTruncateTranscriptText(text string, limit int) string {

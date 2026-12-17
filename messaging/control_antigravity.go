@@ -3,6 +3,8 @@ package messaging
 import (
 	"context"
 	"errors"
+	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -172,9 +174,111 @@ func progressFromAntigravityEvents(events []antigravity.Event) []string {
 			}
 		case antigravity.EventAwaitDesktop:
 			progress = append(progress, "等待桌面端回答")
+		case antigravity.EventError:
+			if text := humanizeAntigravityMobileError(event.Text, false); text != "" {
+				progress = appendAntigravityErrorProgress(progress, text)
+			}
 		}
 	}
 	return progress
+}
+
+const antigravityMobileRetryHintPrefix = "桌面端连接波动，正在自动重试"
+
+var antigravityMobileAttemptPattern = regexp.MustCompile(`(?i)(?:attempt\s*#?\s*|第\s*)(\d+)`)
+
+// humanizeAntigravityMobileError 将底层连接/API 错误转为手机端可读提示，
+// 中间重试提示保持稳定文案，终态按网络、限流、鉴权分类收敛。
+func humanizeAntigravityMobileError(raw string, terminal bool) string {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return ""
+	}
+	if !terminal {
+		if attempt := antigravityMobileAttemptNumber(text); attempt > 0 {
+			return fmt.Sprintf("%s（第 %d 次）…", antigravityMobileRetryHintPrefix, attempt)
+		}
+		return antigravityMobileRetryHintPrefix + "…"
+	}
+	lower := strings.ToLower(text)
+	switch {
+	case containsAnyAntigravityErrorHint(lower, []string{
+		"401", "403", "unauthorized", "forbidden", "permission", "access denied",
+		"authentication", "invalid api key", "鉴权", "权限", "登录状态",
+	}):
+		return "桌面端登录状态或权限异常，请到桌面端确认"
+	case containsAnyAntigravityErrorHint(lower, []string{
+		"429", "rate limit", "rate_limit", "ratelimit", "too many requests",
+		"quota", "限流", "配额",
+	}):
+		return "桌面端模型请求限流或配额不足，请稍后再试"
+	case containsAnyAntigravityErrorHint(lower, []string{
+		"api error", "eof", "timeout", "timed out", "deadline exceeded",
+		"connection reset", "connection refused", "broken pipe", "stream read",
+		"overloaded", "unavailable", "bad gateway", "gateway timeout",
+		"service unavailable", "network", "socket", "fetch failed", "tls handshake",
+		"500", "502", "503", "504",
+	}):
+		return "桌面端连接中断或超时，请稍后重试或到桌面端查看"
+	default:
+		if isFriendlyAntigravityChineseError(text) {
+			return text
+		}
+		return "桌面端执行遇到异常，请稍后重试或到桌面端查看"
+	}
+}
+
+func antigravityMobileAttemptNumber(text string) int {
+	match := antigravityMobileAttemptPattern.FindStringSubmatch(text)
+	if len(match) < 2 {
+		return 0
+	}
+	attempt, err := strconv.Atoi(match[1])
+	if err != nil || attempt <= 0 {
+		return 0
+	}
+	return attempt
+}
+
+func containsAnyAntigravityErrorHint(text string, hints []string) bool {
+	for _, hint := range hints {
+		if strings.Contains(text, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+func isFriendlyAntigravityChineseError(text string) bool {
+	if !strings.ContainsFunc(text, func(r rune) bool {
+		return r >= 0x3400 && r <= 0x9fff
+	}) {
+		return false
+	}
+	if strings.Contains(text, "\n    at ") || strings.Contains(text, "{") ||
+		strings.Contains(text, "API error") || strings.Contains(text, "sidecar") ||
+		strings.Contains(text, "daemon") || strings.Contains(text, "goroutine") {
+		return false
+	}
+	return len([]rune(text)) <= 200
+}
+
+func isAntigravityRetryProgress(text string) bool {
+	return strings.HasPrefix(strings.TrimSpace(text), antigravityMobileRetryHintPrefix)
+}
+
+func appendAntigravityErrorProgress(lines []string, text string) []string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return lines
+	}
+	if len(lines) > 0 &&
+		isAntigravityRetryProgress(lines[len(lines)-1]) &&
+		isAntigravityRetryProgress(text) {
+		lines[len(lines)-1] = text
+		return lines
+	}
+	return appendAntigravityProgress(lines, text)
 }
 
 func (c *ControlFacade) refreshAntigravitySnapshot(ctx context.Context, session *controlSession) (SessionSnapshot, error) {
@@ -546,6 +650,7 @@ func (c *ControlFacade) applyAntigravityObserve(session *controlSession, result 
 			})
 		case antigravity.EventProgress:
 			session.agActivity = true
+			session.agLastError = ""
 			if text := strings.TrimSpace(event.Text); text != "" {
 				session.agProgress = appendAntigravityProgress(session.agProgress, text)
 				session.broadcastLocked("turn.progress", map[string]any{
@@ -554,6 +659,7 @@ func (c *ControlFacade) applyAntigravityObserve(session *controlSession, result 
 			}
 		case antigravity.EventFocus:
 			session.agActivity = true
+			session.agLastError = ""
 			if focus := strings.TrimSpace(event.Focus); focus != "" {
 				text := "聚焦：" + focus
 				session.agProgress = appendAntigravityProgress(session.agProgress, text)
@@ -563,6 +669,7 @@ func (c *ControlFacade) applyAntigravityObserve(session *controlSession, result 
 			}
 		case antigravity.EventAwaitDesktop:
 			session.agActivity = true
+			session.agLastError = ""
 			snapshot.AwaitDesktop = true
 			snapshot.Attention = ControlAttentionDesktop
 			text := "等待桌面端回答"
@@ -573,6 +680,7 @@ func (c *ControlFacade) applyAntigravityObserve(session *controlSession, result 
 			})
 		case antigravity.EventTool:
 			session.agActivity = true
+			session.agLastError = ""
 			if text := antigravityToolProgressText(event.Tool); text != "" &&
 				(len(session.agProgress) == 0 || session.agProgress[len(session.agProgress)-1] != text) {
 				session.agProgress = appendAntigravityProgress(session.agProgress, text)
@@ -582,12 +690,19 @@ func (c *ControlFacade) applyAntigravityObserve(session *controlSession, result 
 			}
 		case antigravity.EventError:
 			session.agActivity = true
-			if text := strings.TrimSpace(event.Text); text != "" {
-				session.agLastError = text
-				session.broadcastLocked("turn.progress", map[string]any{"text": text, "error": true})
+			if raw := strings.TrimSpace(event.Text); raw != "" {
+				session.agLastError = raw
+				if text := humanizeAntigravityMobileError(raw, false); text != "" {
+					session.agProgress = appendAntigravityErrorProgress(session.agProgress, text)
+					session.broadcastLocked("turn.progress", map[string]any{
+						"text": text, "error": true,
+						"progress": append([]string(nil), session.agProgress...),
+					})
+				}
 			}
 		case antigravity.EventReply:
 			session.agActivity = true
+			session.agLastError = ""
 			if text := strings.TrimSpace(event.Text); text != "" {
 				session.agTurnReply = text
 				session.agLatestReply = text
@@ -652,7 +767,7 @@ func (c *ControlFacade) applyAntigravityObserve(session *controlSession, result 
 			"cancelled": session.agSawCancelling,
 		}
 		if session.agLastError != "" {
-			data["error"] = session.agLastError
+			data["error"] = humanizeAntigravityMobileError(session.agLastError, true)
 		}
 		session.broadcastLocked("turn.terminal", data)
 		session.agCancelling = false

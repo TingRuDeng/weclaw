@@ -1,5 +1,13 @@
 import { createBridge, extractPairFromLocation } from "./bridge.js";
-import { copyTextFallback, el, replaceChildren, renderDiff, renderMarkdown, svgIcon } from "./render.js";
+import {
+  cleanUserMessageText,
+  copyTextFallback,
+  el,
+  replaceChildren,
+  renderDiff,
+  renderMarkdown,
+  svgIcon,
+} from "./render.js";
 import {
   RUNS_POLL_ACTIVE_MS,
   RUNS_POLL_IDLE_MS,
@@ -41,6 +49,198 @@ function mapPairError(error) {
   return (error && error.message) || "配对失败，请稍后重试";
 }
 
+const RETRY_PROGRESS_PREFIX = "桌面端连接波动，正在自动重试";
+
+function isRetryProgressText(text) {
+  return String(text || "").trim().startsWith(RETRY_PROGRESS_PREFIX);
+}
+
+function extractRuntimeAttempt(text) {
+  const match = String(text || "").match(/(?:attempt\s*#?\s*|第\s*)(\d+)/i);
+  if (!match) {
+    return 0;
+  }
+  const attempt = Number.parseInt(match[1], 10);
+  return Number.isFinite(attempt) && attempt > 0 ? attempt : 0;
+}
+
+function matchesRuntimeErrorHint(text, hints) {
+  const lower = String(text || "").toLowerCase();
+  return hints.some((hint) => lower.includes(hint));
+}
+
+function looksTechnicalRuntimeError(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text) {
+    return false;
+  }
+  if (isRetryProgressText(text)) {
+    return true;
+  }
+  if (
+    /API error|attempt\s*#?\s*\d+|\bEOF\b|timeout|timed out|deadline exceeded|connection reset|connection refused|ECONNRESET|ETIMEDOUT|ENOTFOUND|broken pipe|overloaded|unavailable|bad gateway|gateway timeout|service unavailable|rate[_\s-]?limit|quota|too many requests|unauthorized|forbidden|permission|access denied|\b(?:sidecar|daemon)\b/i.test(
+      text,
+    )
+  ) {
+    return true;
+  }
+  if (/(^|\D)(401|403|429|500|502|503|504)(\D|$)/.test(text)) {
+    return true;
+  }
+  if (/^\s*[{[]/.test(text) || /\n\s+at\s+/.test(text)) {
+    return true;
+  }
+  if (/\b(?:Error|Exception|TypeError|ReferenceError|panic):/.test(text)) {
+    return true;
+  }
+  return text.length > 160 && !/[\u3400-\u9fff]/.test(text);
+}
+
+function isFriendlyChineseError(text) {
+  return /[\u3400-\u9fff]/.test(text) && text.length <= 240;
+}
+
+export function humanizeRuntimeError(raw, { retrying = false } = {}) {
+  const text = String(raw ?? "").trim();
+  if (!text) {
+    return "";
+  }
+  const lower = text.toLowerCase();
+  if (!retrying) {
+    if (lower === "network_error") {
+      return "无法连接到办公电脑，请检查 Wi-Fi 或 MeshArc / Tailscale";
+    }
+    if (lower === "sidecar_unavailable") {
+      return "桌面端 Antigravity 暂未连接，请确认桌面端已打开";
+    }
+    if (lower === "daemon_unavailable") {
+      return "桌面端 Codex 暂未连接，请确认桌面端已运行";
+    }
+    if (lower === "runtime_draining") {
+      return "本机服务正在重启，请几秒后重试";
+    }
+    if (lower === "ai_runs_unavailable") {
+      return "协作监控服务暂不可用";
+    }
+  }
+  if (isRetryProgressText(text)) {
+    if (retrying) {
+      return text;
+    }
+    return "桌面端连接中断或超时，请稍后重试或到桌面端查看";
+  }
+  if (retrying) {
+    if (isFriendlyChineseError(text) && !looksTechnicalRuntimeError(text)) {
+      return text;
+    }
+    const attempt = extractRuntimeAttempt(text);
+    return attempt > 0
+      ? `${RETRY_PROGRESS_PREFIX}（第 ${attempt} 次）…`
+      : `${RETRY_PROGRESS_PREFIX}…`;
+  }
+  if (
+    matchesRuntimeErrorHint(lower, [
+      "401",
+      "403",
+      "unauthorized",
+      "forbidden",
+      "permission",
+      "access denied",
+      "authentication",
+      "invalid api key",
+      "鉴权",
+      "权限",
+      "登录状态",
+    ])
+  ) {
+    return "桌面端登录状态或权限异常，请到桌面端确认";
+  }
+  if (
+    matchesRuntimeErrorHint(lower, [
+      "429",
+      "rate limit",
+      "rate_limit",
+      "ratelimit",
+      "too many requests",
+      "quota",
+      "限流",
+      "配额",
+    ])
+  ) {
+    return "桌面端模型请求限流或配额不足，请稍后再试";
+  }
+  if (
+    matchesRuntimeErrorHint(lower, [
+      "api error",
+      "eof",
+      "timeout",
+      "timed out",
+      "deadline exceeded",
+      "connection reset",
+      "connection refused",
+      "broken pipe",
+      "stream read",
+      "overloaded",
+      "unavailable",
+      "bad gateway",
+      "gateway timeout",
+      "service unavailable",
+      "network",
+      "socket",
+      "fetch failed",
+      "load failed",
+      "tls handshake",
+      "500",
+      "502",
+      "503",
+      "504",
+    ])
+  ) {
+    return "桌面端连接中断或超时，请稍后重试或到桌面端查看";
+  }
+  if (isFriendlyChineseError(text) && !looksTechnicalRuntimeError(text)) {
+    return text;
+  }
+  return "桌面端执行遇到异常，请稍后重试或到桌面端查看";
+}
+
+function normalizeProgressEntries(rawTexts, rawErrors) {
+  const texts = Array.isArray(rawTexts) ? rawTexts.map(String) : [];
+  const errors = Array.isArray(rawErrors) ? rawErrors : [];
+  const merged = [];
+  texts.forEach((original, index) => {
+    if (!original.trim()) {
+      return;
+    }
+    const originalError = Boolean(errors[index]);
+    const retrying =
+      originalError || isRetryProgressText(original) || looksTechnicalRuntimeError(original);
+    let text = original;
+    let error = originalError;
+    if (retrying) {
+      text = humanizeRuntimeError(original, { retrying: true });
+      error =
+        originalError ||
+        isRetryProgressText(text) ||
+        isRetryProgressText(original) ||
+        text !== original;
+    }
+    if (!text.trim()) {
+      return;
+    }
+    const entry = { text, error: Boolean(error) };
+    const last = merged[merged.length - 1];
+    if (last && isRetryProgressText(last.text) && isRetryProgressText(entry.text)) {
+      merged[merged.length - 1] = entry;
+    } else if (last && last.error && entry.error && last.text === entry.text) {
+      merged[merged.length - 1] = entry;
+    } else {
+      merged.push(entry);
+    }
+  });
+  return merged;
+}
+
 function codeMessage(code) {
   switch (code) {
     case "delivery_unknown":
@@ -62,13 +262,15 @@ function codeMessage(code) {
     case "workspace_forbidden":
       return "工作空间未授权";
     case "ai_runs_unavailable":
-      return "AI Runs 不可用";
+      return "协作监控服务暂不可用";
     case "daemon_unavailable":
-      return "Codex daemon 不可用";
+      return "桌面端 Codex 暂未连接，请确认桌面端已运行";
     case "sidecar_unavailable":
-      return "Antigravity sidecar 不可用";
+      return "桌面端 Antigravity 暂未连接，请确认桌面端已打开";
     case "runtime_draining":
-      return "服务正在排空，请稍后再试";
+      return "本机服务正在重启，请几秒后重试";
+    case "network_error":
+      return "无法连接到办公电脑，请检查 Wi-Fi 或 MeshArc / Tailscale";
     default:
       return "";
   }
@@ -79,21 +281,28 @@ function mapApiError(error) {
     return "请求失败，请稍后重试";
   }
   if (error.status === 0 || error.code === "network_error") {
-    return "无法连接服务，请检查网络";
+    return "无法连接到办公电脑，请检查 Wi-Fi 或 MeshArc / Tailscale";
   }
   const mapped = codeMessage(error.code);
   if (mapped) {
     return mapped;
   }
-  return error.message || "请求失败，请稍后重试";
+  const rawMessage = typeof error.message === "string" ? error.message.trim() : "";
+  if (rawMessage) {
+    const friendly = humanizeRuntimeError(rawMessage, { retrying: false });
+    if (friendly) {
+      return friendly;
+    }
+  }
+  return "请求失败，请稍后重试";
 }
 
 function syncWarningText(code) {
   if (code === "daemon_unavailable") {
-    return "Codex 同步已降级：daemon 暂不可用";
+    return "Codex 同步已降级：桌面端 Codex 暂未连接，请确认桌面端已运行";
   }
   if (code === "sidecar_unavailable") {
-    return "Antigravity 同步已降级：sidecar 暂不可用";
+    return "Antigravity 同步已降级：桌面端 Antigravity 暂未连接，请确认桌面端已打开";
   }
   return "实时同步已降级，请稍后重试";
 }
@@ -2053,7 +2262,10 @@ export function createMobileApp(options = {}) {
     liveProgressSummary.appendChild(
       el(doc, "span", { class: "progress-summary-icon" }, [svgIcon(doc, "spark", { size: 15 })]),
     );
-    const liveProgressLabel = el(doc, "span", { class: "progress-summary-label", text: "执行步骤 (0)" });
+    const liveProgressLabel = el(doc, "span", {
+      class: "progress-summary-label",
+      text: "执行过程 · 0 步",
+    });
     liveProgressSummary.appendChild(liveProgressLabel);
     const liveProgressList = el(doc, "ul", { class: "progress-list" });
     liveProgressBlock.appendChild(liveProgressSummary);
@@ -2389,7 +2601,8 @@ export function createMobileApp(options = {}) {
   function normalizeSessionMessage(raw, index) {
     const item = raw && typeof raw === "object" ? raw : {};
     const role = item.role === "user" ? "user" : "assistant";
-    const text = typeof item.text === "string" ? item.text : "";
+    const rawText = typeof item.text === "string" ? item.text : "";
+    const text = role === "user" ? cleanUserMessageText(rawText) : rawText;
     if (!text.trim()) {
       return null;
     }
@@ -2726,8 +2939,8 @@ export function createMobileApp(options = {}) {
 
   function updateFeedMessageRecord(record, message) {
     if (message.role === "user") {
-      const text = String(message.text || "");
-      record.lastMessage = message;
+      const text = cleanUserMessageText(message.text);
+      record.lastMessage = { ...message, text };
       if (record.bubble.textContent !== text) {
         record.bubble.textContent = text;
         record.longText = "";
@@ -2768,7 +2981,7 @@ export function createMobileApp(options = {}) {
           record.progressList,
           progress.map((text, index) =>
             el(doc, "li", {
-              class: progressErrors[index] ? "progress-error" : "",
+              class: progressErrors[index] ? "progress-error" : "progress-step-done",
               text,
             }),
           ),
@@ -2857,10 +3070,9 @@ export function createMobileApp(options = {}) {
   function liveProgressLabelText(live) {
     const progress = Array.isArray(live.progress) ? live.progress : [];
     if (progress.length === 0) {
-      return "";
+      return "执行过程 · 0 步";
     }
-    const latest = String(progress[progress.length - 1] || "");
-    return `${latest} (${progress.length})`;
+    return `执行过程 · ${progress.length} 步`;
   }
 
   function updateLiveTurnUI() {
@@ -2879,7 +3091,11 @@ export function createMobileApp(options = {}) {
     const progress = Array.isArray(live.progress) ? live.progress.map(String) : [];
     const errors = Array.isArray(live.progressErrors) ? live.progressErrors : [];
     const hasProgress = progress.length > 0;
-    screenRefs.liveProgressBlock.hidden = !hasProgress;
+    const earBarVisible = state.sessionInteractions.length === 0;
+    const showProgressBlock =
+      hasProgress &&
+      (progress.length >= 2 || Boolean(errors[0]) || !earBarVisible);
+    screenRefs.liveProgressBlock.hidden = !showProgressBlock;
     if (hasProgress) {
       const signature = `${live.phase}\n${progress.length}\n${progress
         .map((text, index) => `${errors[index] ? "1" : "0"}:${text}`)
@@ -2890,13 +3106,19 @@ export function createMobileApp(options = {}) {
         replaceChildren(
           doc,
           screenRefs.liveProgressList,
-          progress.map((text, index) =>
-            el(doc, "li", { class: errors[index] ? "progress-error" : "", text }),
-          ),
+          progress.map((text, index) => {
+            let className = "progress-step-done";
+            if (errors[index]) {
+              className = "progress-error";
+            } else if (index === progress.length - 1) {
+              className = "progress-step-active";
+            }
+            return el(doc, "li", { class: className, text });
+          }),
         );
       }
       const shouldOpen =
-        live.userToggledProgress !== null ? Boolean(live.userToggledProgress) : true;
+        live.userToggledProgress !== null ? Boolean(live.userToggledProgress) : false;
       if (screenRefs.liveProgressBlock.open !== shouldOpen) {
         screenRefs.liveProgressBlock.open = shouldOpen;
       }
@@ -2904,7 +3126,7 @@ export function createMobileApp(options = {}) {
     } else {
       if (screenRefs.liveProgressSignature !== "") {
         screenRefs.liveProgressSignature = "";
-        screenRefs.liveProgressLabel.textContent = "执行步骤 (0)";
+        screenRefs.liveProgressLabel.textContent = liveProgressLabelText(live);
         replaceChildren(doc, screenRefs.liveProgressList, []);
       }
     }
@@ -2966,6 +3188,7 @@ export function createMobileApp(options = {}) {
     );
     if (!visible) {
       screenRefs.activityEarBar.hidden = true;
+      screenRefs.activityEarBar.className = "activity-earbar";
       clearActivityTimer();
       activityTimerLiveKey = "";
       activityTimerStartedAt = 0;
@@ -2973,14 +3196,21 @@ export function createMobileApp(options = {}) {
     }
     screenRefs.activityEarBar.hidden = false;
     let text = live.phase === "accepted" ? "等待响应…" : "正在思考…";
+    let hasError = false;
     if (live.phase === "cancelling") {
       text = "正在停止…";
     } else if (Array.isArray(live.progress)) {
-      const progress = live.progress.map((item) => String(item || "")).filter(Boolean);
-      if (progress.length > 0) {
-        text = progress[progress.length - 1];
+      const progress = live.progress.map((item) => String(item || ""));
+      const errors = Array.isArray(live.progressErrors) ? live.progressErrors : [];
+      for (let index = progress.length - 1; index >= 0; index -= 1) {
+        if (progress[index]) {
+          text = progress[index];
+          hasError = Boolean(errors[index]);
+          break;
+        }
       }
     }
+    screenRefs.activityEarBar.className = `activity-earbar${hasError ? " has-error" : ""}`;
     if (screenRefs.activityEarText.textContent !== text) {
       screenRefs.activityEarText.textContent = text;
     }
@@ -4059,8 +4289,12 @@ export function createMobileApp(options = {}) {
       }
     }
     state.sessionMessages = nextMessages;
-    state.sessionProgress = Array.isArray(data.progress) ? data.progress.map(String) : [];
-    state.sessionProgressErrors = state.sessionProgress.map(() => false);
+    const normalizedSnapshotProgress = normalizeProgressEntries(
+      Array.isArray(data.progress) ? data.progress.map(String) : [],
+      Array.isArray(data.progressErrors) ? data.progressErrors : [],
+    );
+    state.sessionProgress = normalizedSnapshotProgress.map((entry) => entry.text);
+    state.sessionProgressErrors = normalizedSnapshotProgress.map((entry) => entry.error);
     if (typeof data.latestReply === "string") {
       state.sessionReply = data.latestReply;
     } else {
@@ -4089,7 +4323,7 @@ export function createMobileApp(options = {}) {
         }
         if (state.sessionProgress.length > 0 || !Array.isArray(previousLive.progress)) {
           previousLive.progress = [...state.sessionProgress];
-          previousLive.progressErrors = state.sessionProgress.map(() => false);
+          previousLive.progressErrors = [...state.sessionProgressErrors];
         }
         previousLive.active = true;
         state.sessionLiveTurn = previousLive;
@@ -4098,6 +4332,7 @@ export function createMobileApp(options = {}) {
           turnId: data.activeTurnId || "",
           phase,
           progress: state.sessionProgress,
+          progressErrors: state.sessionProgressErrors,
         });
       }
     } else {
@@ -4190,7 +4425,9 @@ export function createMobileApp(options = {}) {
           state.session = {};
         }
         const startedText =
-          data && typeof data.text === "string" ? data.text.trim() : "";
+          data && typeof data.text === "string"
+            ? cleanUserMessageText(data.text).trim()
+            : "";
         const startedTurnId = data && data.turnId ? String(data.turnId).trim() : "";
         const startedOffset =
           data &&
@@ -4373,17 +4610,23 @@ export function createMobileApp(options = {}) {
         }
         const live = state.sessionLiveTurn;
         if (data && Array.isArray(data.progress)) {
-          live.progress = data.progress.map(String);
-          live.progressErrors = live.progress.map(() => false);
-        } else if (data && data.text) {
+          const entries = normalizeProgressEntries(
+            data.progress.map(String),
+            Array.isArray(data.progressErrors) ? data.progressErrors : [],
+          );
+          live.progress = entries.map((entry) => entry.text);
+          live.progressErrors = entries.map((entry) => entry.error);
+        } else if (data && typeof data.text === "string" && data.text) {
           const progress = Array.isArray(live.progress) ? [...live.progress] : [];
           const progressErrors = Array.isArray(live.progressErrors)
             ? [...live.progressErrors]
             : [];
-          progress.push(String(data.text));
-          progressErrors.push(Boolean(data.error));
-          live.progress = progress;
-          live.progressErrors = progressErrors;
+          const entries = normalizeProgressEntries(
+            [...progress, String(data.text)],
+            [...progressErrors, Boolean(data.error)],
+          );
+          live.progress = entries.map((entry) => entry.text);
+          live.progressErrors = entries.map((entry) => entry.error);
         }
         state.sessionProgress = Array.isArray(live.progress) ? [...live.progress] : [];
         state.sessionProgressErrors = Array.isArray(live.progressErrors)
@@ -4487,10 +4730,12 @@ export function createMobileApp(options = {}) {
           const finalTurnId =
             live.turnId || (data && data.turnId ? String(data.turnId) : "");
           markLiveLocalUserLinked(live, finalTurnId);
-          const progress = Array.isArray(live.progress) ? live.progress.map(String) : [];
-          const progressErrors = Array.isArray(live.progressErrors)
-            ? [...live.progressErrors]
-            : progress.map(() => false);
+          const normalizedLiveProgress = normalizeProgressEntries(
+            Array.isArray(live.progress) ? live.progress : [],
+            Array.isArray(live.progressErrors) ? live.progressErrors : [],
+          );
+          const progress = normalizedLiveProgress.map((entry) => entry.text);
+          const progressErrors = normalizedLiveProgress.map((entry) => entry.error);
           if (finalReply.trim() || progress.length > 0) {
             const settledKey = `settled-${live.key}`;
             const settled = {
@@ -4538,7 +4783,7 @@ export function createMobileApp(options = {}) {
         if (data && data.code === "delivery_unknown") {
           state.sessionNotice = "结果未确认，不自动重发。请刷新会话确认状态。";
         } else if (data && data.error) {
-          state.sessionError = String(data.error);
+          state.sessionError = humanizeRuntimeError(String(data.error), { retrying: false });
         }
         if (
           state.session &&

@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createMobileApp } from "./app.js";
+import { createMobileApp, humanizeRuntimeError } from "./app.js";
 import { createBridge, createSSEParser, extractPairFromLocation } from "./bridge.js";
 import {
   MAX_DIFF_RENDER_LINES,
+  cleanUserMessageText,
   copyTextFallback,
   renderDiff,
   renderMarkdown,
@@ -1358,7 +1359,7 @@ test("会话接管：审批问答表单、发送去重、delivery_unknown、中�
   );
   await flush();
   const restoredCard = findInteraction("int-approval");
-  assert.match(restoredCard.textContent, /Codex daemon 不可用/);
+  assert.match(restoredCard.textContent, /桌面端 Codex 暂未连接/);
   for (const button of findAll(restoredCard, (node) => node.tagName === "BUTTON")) {
     assert.equal(button.disabled, false);
   }
@@ -2511,10 +2512,13 @@ test("会话页：隐藏外层顶栏、空进度隐藏、Antigravity 隐藏停�
 
   env.EventSource.latest().emit("turn.progress", { text: "步骤一" });
   await flush();
-  assert.equal(progressDetails.hidden, false);
-  assert.equal(progressDetails.open, true);
-  assert.match(progressDetails.textContent, /步骤一 \(1\)/);
+  assert.equal(progressDetails.hidden, true);
+  assert.equal(progressDetails.open, false);
+  assert.match(progressDetails.textContent, /执行过程 · 1 步/);
   assert.match(progressDetails.textContent, /步骤一/);
+  const activityEar = findByClass(env.root, "activity-earbar");
+  assert.equal(activityEar.hidden, false);
+  assert.match(activityEar.textContent, /步骤一/);
 
   const sidebarToggle = find(
     sessionTop,
@@ -4188,10 +4192,10 @@ test("侧边栏按需刷新、活跃高亮、当前会话原地收起与在途�
   assert.equal(env.app.getState().sessionKey, "codex/thread-2");
   assert.equal(sessionStream2.closed, false);
   assert.equal(env.EventSource.active().length, 1);
-  assert.match(env.app.getState().inboxError, /Codex daemon 不可用/);
+  assert.match(env.app.getState().inboxError, /桌面端 Codex 暂未连接/);
   const sidebarError = findByClass(env.root, "sidebar-error");
   assert.equal(sidebarError.hidden, false);
-  assert.match(sidebarError.textContent, /Codex daemon 不可用/);
+  assert.match(sidebarError.textContent, /桌面端 Codex 暂未连接/);
   const closeButton = find(
     sidebar,
     (node) => node.getAttribute("data-action") === "close-sidebar",
@@ -4532,9 +4536,13 @@ test("聊天流：新消息追加在底部、turn.started 去重、进度零重�
   stream.emit("turn.progress", { text: "正在读取文件", progress: ["正在读取文件"] });
   await flush();
   const liveProgress = findByClass(findByClass(env.root, "live-turn"), "progress-details");
-  assert.equal(liveProgress.hidden, false);
-  assert.equal(liveProgress.open, true);
-  assert.match(liveProgress.textContent, /正在读取文件 \(1\)/);
+  assert.equal(liveProgress.hidden, true);
+  assert.equal(liveProgress.open, false);
+  assert.match(liveProgress.textContent, /执行过程 · 1 步/);
+  assert.match(
+    findByClass(env.root, "activity-earbar").textContent,
+    /正在读取文件/,
+  );
   assert.equal(oldReplyBody._mdSignature, "旧回答");
   assert.equal(oldReplyBody.parentNode !== null, true);
   assert.equal(oldMarkdown.parentNode, oldReplyBody);
@@ -4544,10 +4552,21 @@ test("聊天流：新消息追加在底部、turn.started 去重、进度零重�
     progress: ["正在读取文件", "正在修改文件"],
   });
   await flush();
+  assert.equal(
+    findByClass(findByClass(env.root, "live-turn"), "progress-details").hidden,
+    false,
+  );
   assert.match(
     findByClass(findByClass(env.root, "live-turn"), "progress-details").textContent,
-    /正在修改文件 \(2\)/,
+    /执行过程 · 2 步/,
   );
+  const liveProgressItems = findAll(
+    findByClass(findByClass(env.root, "live-turn"), "progress-list"),
+    (node) => node.tagName === "LI",
+  );
+  assert.equal(liveProgressItems.length, 2);
+  assert.ok(hasClass(liveProgressItems[0], "progress-step-done"));
+  assert.ok(hasClass(liveProgressItems[1], "progress-step-active"));
   assert.equal(find(oldReplyBody, (node) => hasClass(node, "markdown")), oldMarkdown);
 
   stream.emit("turn.terminal", { turnId: "turn-2", state: "idle", reply: "新回答" });
@@ -4561,6 +4580,13 @@ test("聊天流：新消息追加在底部、turn.started 去重、进度零重�
   const settledDetails = findByClass(assistantTurns[1], "progress-details");
   assert.equal(settledDetails.open, false);
   assert.match(settledDetails.textContent, /已完成 · 2 个步骤/);
+  assert.equal(
+    findAll(
+      findByClass(settledDetails, "progress-list"),
+      (node) => node.tagName === "LI" && hasClass(node, "progress-step-done"),
+    ).length,
+    2,
+  );
   assert.equal(oldReplyBody.parentNode !== null, true);
   assert.equal(env.app.getState().sessionReply, "新回答");
 });
@@ -5811,4 +5837,383 @@ test("前台恢复返回 401 时回到未配对且不重发用户消息", async 
   assert.match(env.root.textContent, /设备会话已过期，请重新配对/);
   assert.equal(env.EventSource.active().length, 0);
   assert.equal(env.fetch.calls.filter((call) => call.method === "POST").length, 0);
+});
+
+test("用户消息清洗：提取 USER_REQUEST、纯图片占位与纯系统注入", () => {
+  const wrapped = [
+    "<SYSTEM_MESSAGE>internal note</SYSTEM_MESSAGE>",
+    "<USER_REQUEST>",
+    "[WeClaw/飞书] 第一行",
+    "第二行",
+    "</USER_REQUEST>",
+    "<ADDITIONAL_METADATA>The user has uploaded 2 image(s).</ADDITIONAL_METADATA>",
+  ].join("\n");
+  const cleaned = cleanUserMessageText(wrapped);
+  assert.match(cleaned, /^\[WeClaw\/飞书\] 第一行\n第二行/);
+  assert.match(cleaned, /\[附 2 张图片\]$/);
+  assert.doesNotMatch(cleaned, /USER_REQUEST|ADDITIONAL_METADATA|SYSTEM_MESSAGE|internal note/);
+
+  assert.equal(
+    cleanUserMessageText(
+      "<USER_REQUEST>\n  \n</USER_REQUEST>\n<ADDITIONAL_METADATA>The user has uploaded 3 image(s).</ADDITIONAL_METADATA>",
+    ),
+    "[已发送 3 张图片]",
+  );
+  assert.equal(
+    cleanUserMessageText(
+      "<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>settings</USER_SETTINGS_CHANGE>\n<CONTEXT_SUMMARY>summary</CONTEXT_SUMMARY>\n<SYSTEM_MESSAGE>system</SYSTEM_MESSAGE>",
+    ),
+    "",
+  );
+  assert.equal(cleanUserMessageText("[WeClaw/飞书] 普通消息"), "[WeClaw/飞书] 普通消息");
+});
+
+test("聊天流：历史与实时用户气泡通过 cleanUserMessageText 清洗展示", async (t) => {
+  const fetchHandler = chatSessionFetch(async (request) =>
+    jsonResponse(500, { error: { code: "unexpected", message: request.url } }),
+  );
+  const { env, stream } = await openChatSession(t, {
+    fetchHandler,
+    snapshot: {
+      kind: "codex",
+      id: "thread-1",
+      title: "Chat Thread",
+      state: "idle",
+      attention: "none",
+      capabilities: { send: true, interrupt: true, respond: true },
+      messages: [
+        {
+          id: "u1",
+          role: "user",
+          text:
+            "<USER_REQUEST>\n历史问题\n</USER_REQUEST>\n" +
+            "<ADDITIONAL_METADATA>The user has uploaded 1 image(s).</ADDITIONAL_METADATA>",
+        },
+        { id: "a1", role: "assistant", text: "历史回答" },
+      ],
+    },
+  });
+  let bubbles = findAll(env.root, (node) => hasClass(node, "user-bubble"));
+  assert.equal(bubbles.length, 1);
+  assert.equal(bubbles[0].textContent, "历史问题\n\n[附 1 张图片]");
+  assert.doesNotMatch(bubbles[0].textContent, /USER_REQUEST|ADDITIONAL_METADATA/);
+
+  stream.emit("turn.started", {
+    turnId: "turn-2",
+    text: "<USER_REQUEST>实时问题</USER_REQUEST><SYSTEM_MESSAGE>hidden</SYSTEM_MESSAGE>",
+  });
+  await flush();
+  bubbles = findAll(env.root, (node) => hasClass(node, "user-bubble"));
+  assert.deepEqual(
+    bubbles.map((node) => node.textContent),
+    ["历史问题\n\n[附 1 张图片]", "实时问题"],
+  );
+});
+
+test("Markdown 渲染：GFM 表格、分隔线与下划线标识符不误解析斜体", () => {
+  const document = new FakeDocument();
+  const view = renderMarkdown(
+    document,
+    [
+      "| 项目 | 说明 |",
+      "| --- | :---: |",
+      "| entry_default_signed | `app_icon` |",
+      "| **重点** | _斜体_ 与 *星号* |",
+      "",
+      "---",
+      "",
+      "foo_bar_baz 保持完整",
+      "",
+      "***",
+    ].join("\n"),
+  );
+  const wraps = findAll(view, (node) => hasClass(node, "md-table-wrap"));
+  assert.equal(wraps.length, 1);
+  const table = find(wraps[0], (node) => node.tagName === "TABLE");
+  assert.ok(table);
+  assert.equal(findAll(table, (node) => node.tagName === "TH").length, 2);
+  assert.equal(findAll(table, (node) => node.tagName === "TD").length, 4);
+  assert.match(table.textContent, /entry_default_signed/);
+  assert.match(table.textContent, /app_icon/);
+  const hrs = findAll(view, (node) => node.tagName === "HR" && hasClass(node, "md-hr"));
+  assert.equal(hrs.length, 2);
+  assert.match(view.textContent, /foo_bar_baz 保持完整/);
+  const emphasis = findAll(view, (node) => node.tagName === "EM").map((node) => node.textContent);
+  assert.ok(emphasis.includes("斜体"));
+  assert.ok(emphasis.includes("星号"));
+  assert.ok(!emphasis.some((text) => /default|bar|icon/.test(text)));
+});
+
+test("运行时错误白话映射与前端连续重试进度合并", async (t) => {
+  assert.equal(
+    humanizeRuntimeError("API error (attempt 2): EOF", { retrying: true }),
+    "桌面端连接波动，正在自动重试（第 2 次）…",
+  );
+  assert.equal(
+    humanizeRuntimeError("timeout", { retrying: true }),
+    "桌面端连接波动，正在自动重试…",
+  );
+  assert.equal(
+    humanizeRuntimeError("API error (attempt 3): 503 Service Unavailable"),
+    "桌面端连接中断或超时，请稍后重试或到桌面端查看",
+  );
+  assert.equal(
+    humanizeRuntimeError("HTTP 429 rate limit exceeded"),
+    "桌面端模型请求限流或配额不足，请稍后再试",
+  );
+  assert.equal(
+    humanizeRuntimeError("401 Unauthorized"),
+    "桌面端登录状态或权限异常，请到桌面端确认",
+  );
+  assert.equal(
+    humanizeRuntimeError('{"error":"boom"}'),
+    "桌面端执行遇到异常，请稍后重试或到桌面端查看",
+  );
+  assert.equal(
+    humanizeRuntimeError("network_error"),
+    "无法连接到办公电脑，请检查 Wi-Fi 或 MeshArc / Tailscale",
+  );
+  assert.equal(
+    humanizeRuntimeError("sidecar_unavailable"),
+    "桌面端 Antigravity 暂未连接，请确认桌面端已打开",
+  );
+  assert.equal(
+    humanizeRuntimeError("daemon_unavailable"),
+    "桌面端 Codex 暂未连接，请确认桌面端已运行",
+  );
+  assert.equal(
+    humanizeRuntimeError("runtime_draining"),
+    "本机服务正在重启，请几秒后重试",
+  );
+  assert.equal(humanizeRuntimeError("ai_runs_unavailable"), "协作监控服务暂不可用");
+
+  const { env, stream } = await openChatSession(t, {
+    fetchHandler: chatSessionFetch(async (request) =>
+      jsonResponse(500, { error: { code: "unexpected", message: request.url } }),
+    ),
+  });
+  stream.emit("turn.started", { turnId: "turn-1", text: "问题" });
+  await flush();
+  for (const text of [
+    "API error (attempt 1): EOF",
+    "API error (attempt 2): timeout",
+    "API error (attempt 3): 503 unavailable",
+  ]) {
+    stream.emit("turn.progress", { text, error: true });
+    await flush();
+  }
+  assert.equal(env.app.getState().sessionLiveTurn.progress.length, 1);
+  assert.equal(
+    env.app.getState().sessionLiveTurn.progress[0],
+    "桌面端连接波动，正在自动重试（第 3 次）…",
+  );
+  assert.equal(env.app.getState().sessionLiveTurn.progressErrors[0], true);
+  const liveProgressList = findByClass(
+    findByClass(env.root, "live-turn"),
+    "progress-list",
+  );
+  assert.equal(
+    findAll(liveProgressList, (node) => node.tagName === "LI").length,
+    1,
+  );
+  assert.doesNotMatch(liveProgressList.textContent, /API error/);
+
+  stream.emit("turn.terminal", {
+    turnId: "turn-1",
+    state: "idle",
+    error: "API error (attempt 4): timeout",
+  });
+  await flush();
+  assert.equal(
+    env.app.getState().sessionError,
+    "桌面端连接中断或超时，请稍后重试或到桌面端查看",
+  );
+  assert.match(env.root.textContent, /桌面端连接中断或超时，请稍后重试或到桌面端查看/);
+  assert.doesNotMatch(env.root.textContent, /API error/);
+
+  stream.emit("snapshot", {
+    kind: "codex",
+    id: "thread-1",
+    title: "Chat Thread",
+    state: "running",
+    attention: "none",
+    capabilities: { send: true, interrupt: true, respond: true },
+    activeTurnId: "turn-2",
+    progress: ["API error (attempt 1): EOF", "API error (attempt 2): timeout"],
+  });
+  await flush();
+  const live = env.app.getState().sessionLiveTurn;
+  assert.ok(live);
+  assert.equal(live.progress.length, 1);
+  assert.equal(live.progress[0], "桌面端连接波动，正在自动重试（第 2 次）…");
+});
+
+test("cleanUserMessageText：大量未闭合标签线性扫描且保留正文", () => {
+  const raw = `${"<USER_REQUEST>".repeat(5000)}${"<ADDITIONAL_METADATA>".repeat(
+    5000,
+  )}正文保留`;
+  const startedAt = Date.now();
+  const cleaned = cleanUserMessageText(raw);
+  const elapsed = Date.now() - startedAt;
+  assert.match(cleaned, /正文保留/);
+  assert.ok(elapsed < 500, `cleanUserMessageText took ${elapsed}ms`);
+});
+
+test("Markdown 表格列对齐解析为安全 class", () => {
+  const view = renderMarkdown(
+    new FakeDocument(),
+    [
+      "| 左 | 中 | 右 | 默认 |",
+      "| :--- | :---: | ---: | --- |",
+      "| a | b | c | d |",
+    ].join("\n"),
+  );
+  const headers = findAll(view, (node) => node.tagName === "TH");
+  assert.deepEqual(
+    headers.map((node) => node.getAttribute("class")),
+    ["md-align-left", "md-align-center", "md-align-right", "md-align-left"],
+  );
+  const cells = findAll(view, (node) => node.tagName === "TD");
+  assert.deepEqual(
+    cells.map((node) => node.getAttribute("class")),
+    ["md-align-left", "md-align-center", "md-align-right", "md-align-left"],
+  );
+});
+
+test("会话快照：新建与更新活轮次均保留 progressErrors 标记", async (t) => {
+  const { env, stream } = await openChatSession(t, {
+    fetchHandler: chatSessionFetch(async (request) =>
+      jsonResponse(500, { error: { code: "unexpected", message: request.url } }),
+    ),
+    snapshot: {
+      kind: "codex",
+      id: "thread-1",
+      title: "Chat Thread",
+      state: "idle",
+      attention: "none",
+      capabilities: { send: true, interrupt: true, respond: true },
+    },
+  });
+  const runningSnapshot = {
+    kind: "codex",
+    id: "thread-1",
+    title: "Chat Thread",
+    state: "running",
+    attention: "none",
+    activeTurnId: "turn-1",
+    capabilities: { send: true, interrupt: true, respond: true },
+    progress: ["步骤一", "步骤二"],
+    progressErrors: [true, false],
+  };
+  stream.emit("snapshot", runningSnapshot);
+  await flush();
+  let live = env.app.getState().sessionLiveTurn;
+  assert.ok(live);
+  assert.deepEqual(live.progressErrors, [true, false]);
+  let items = findAll(
+    findByClass(findByClass(env.root, "live-turn"), "progress-list"),
+    (node) => node.tagName === "LI",
+  );
+  assert.ok(hasClass(items[0], "progress-error"));
+  assert.ok(hasClass(items[1], "progress-step-active"));
+
+  stream.emit("snapshot", { ...runningSnapshot, progressErrors: [false, true] });
+  await flush();
+  live = env.app.getState().sessionLiveTurn;
+  assert.ok(live);
+  assert.deepEqual(live.progressErrors, [false, true]);
+  items = findAll(
+    findByClass(findByClass(env.root, "live-turn"), "progress-list"),
+    (node) => node.tagName === "LI",
+  );
+  assert.ok(hasClass(items[0], "progress-step-done"));
+  assert.ok(hasClass(items[1], "progress-error"));
+});
+
+test("会话进度：单步隐藏卡片、多步默认折叠、错误高亮与手动展开保持", async (t) => {
+  const { env, stream } = await openChatSession(t, {
+    fetchHandler: chatSessionFetch(async (request) =>
+      jsonResponse(500, { error: { code: "unexpected", message: request.url } }),
+    ),
+    snapshot: {
+      kind: "codex",
+      id: "thread-1",
+      title: "Chat Thread",
+      state: "idle",
+      attention: "none",
+      capabilities: { send: true, interrupt: true, respond: true },
+    },
+  });
+  stream.emit("turn.started", { turnId: "turn-1", text: "问题" });
+  await flush();
+  stream.emit("turn.progress", { text: "步骤一", progress: ["步骤一"] });
+  await flush();
+  const liveTurn = findByClass(env.root, "live-turn");
+  const details = findByClass(liveTurn, "progress-details");
+  let earBar = findByClass(env.root, "activity-earbar");
+  assert.equal(details.hidden, true);
+  assert.equal(details.open, false);
+  assert.match(details.textContent, /执行过程 · 1 步/);
+  assert.equal(earBar.hidden, false);
+  assert.match(earBar.textContent, /步骤一/);
+  assert.equal(hasClass(earBar, "has-error"), false);
+
+  stream.emit("turn.progress", { text: "步骤二", progress: ["步骤一", "步骤二"] });
+  await flush();
+  assert.equal(details.hidden, false);
+  assert.equal(details.open, false);
+  assert.match(details.textContent, /执行过程 · 2 步/);
+  let items = findAll(
+    findByClass(liveTurn, "progress-list"),
+    (node) => node.tagName === "LI",
+  );
+  assert.equal(items.length, 2);
+  assert.ok(hasClass(items[0], "progress-step-done"));
+  assert.ok(hasClass(items[1], "progress-step-active"));
+
+  details.open = true;
+  details.dispatchEvent(new FakeEvent("toggle", { target: details }));
+  await flush();
+  assert.equal(env.app.getState().sessionLiveTurn.userToggledProgress, true);
+  stream.emit("turn.progress", {
+    text: "步骤三",
+    progress: ["步骤一", "步骤二", "步骤三"],
+  });
+  await flush();
+  assert.equal(details.open, true);
+  assert.match(details.textContent, /执行过程 · 3 步/);
+  items = findAll(
+    findByClass(liveTurn, "progress-list"),
+    (node) => node.tagName === "LI",
+  );
+  assert.ok(hasClass(items[1], "progress-step-done"));
+  assert.ok(hasClass(items[2], "progress-step-active"));
+
+  stream.emit("turn.terminal", { turnId: "turn-1", state: "idle", reply: "完成" });
+  await flush();
+  stream.emit("turn.started", { turnId: "turn-2", text: "再问" });
+  await flush();
+  stream.emit("turn.progress", {
+    text: "API error (attempt 1): EOF",
+    error: true,
+    progress: ["API error (attempt 1): EOF"],
+    progressErrors: [true],
+  });
+  await flush();
+  const errorDetails = findByClass(
+    findByClass(env.root, "live-turn"),
+    "progress-details",
+  );
+  earBar = findByClass(env.root, "activity-earbar");
+  assert.equal(errorDetails.hidden, false);
+  assert.equal(errorDetails.open, false);
+  assert.match(errorDetails.textContent, /执行过程 · 1 步/);
+  items = findAll(
+    findByClass(findByClass(env.root, "live-turn"), "progress-list"),
+    (node) => node.tagName === "LI",
+  );
+  assert.equal(items.length, 1);
+  assert.ok(hasClass(items[0], "progress-error"));
+  assert.equal(hasClass(earBar, "has-error"), true);
+  assert.match(earBar.textContent, /桌面端连接波动，正在自动重试（第 1 次）…/);
 });
