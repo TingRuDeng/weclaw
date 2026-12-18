@@ -434,6 +434,33 @@ export function deriveRunLocation(run) {
   return { kind: "main", label: "主仓" };
 }
 
+function normalizeActivityActions(raw) {
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  const result = [];
+  for (const action of list) {
+    let text = "";
+    if (typeof action === "string") {
+      text = action.trim();
+    } else if (action && typeof action === "object") {
+      const verb = firstString(action.verb, action.action, action.label, action.name, action.title);
+      const target = firstString(action.target, action.path, action.file, action.detail, action.description);
+      text = [verb, target].filter(Boolean).join(" ");
+      if (!text) {
+        text = firstString(
+          action.text,
+          action.summary,
+          stringifyValue(action.rawCmd),
+          stringifyValue(action.cmd),
+        );
+      }
+    }
+    if (text) {
+      result.push(text);
+    }
+  }
+  return result.slice(-5);
+}
+
 function normalizeActivity(raw) {
   const entries = Array.isArray(raw) ? raw : raw ? [raw] : [];
   const result = [];
@@ -447,14 +474,20 @@ function normalizeActivity(raw) {
     if (!entry || typeof entry !== "object") {
       continue;
     }
+    const actions = normalizeActivityActions(entry.actions);
+    const subtext = firstString(entry.subtext, entry.subText, entry.sub_text);
+    const alert = firstString(entry.alert, entry.warning, entry.error);
     const primary = firstString(
       entry.text,
+      entry.headline,
       entry.message,
       entry.summary,
       entry.detail,
       entry.content,
       entry.label,
       entry.title,
+      subtext,
+      alert,
       entry.name,
       entry.step,
       entry.stage,
@@ -465,18 +498,40 @@ function normalizeActivity(raw) {
     );
     const status = firstString(entry.status, entry.state, entry.phase);
     let text = primary;
+    if (!text && actions.length > 0) {
+      text = actions[0];
+    }
     if (!text && status) {
       text = status;
-    } else if (primary && status && !primary.toLowerCase().includes(status.toLowerCase())) {
-      text = `${primary} · ${status}`;
+    } else if (text && status && !text.toLowerCase().includes(status.toLowerCase())) {
+      text = `${text} · ${status}`;
     }
     if (!text) {
       continue;
     }
-    result.push({
+    const item = {
       text,
-      time: firstValue(entry.time, entry.at, entry.timestamp, entry.updatedAt, entry.updated_at, entry.startedAt, entry.createdAt),
-    });
+      time: firstValue(
+        entry.time,
+        entry.ts,
+        entry.at,
+        entry.timestamp,
+        entry.updatedAt,
+        entry.updated_at,
+        entry.startedAt,
+        entry.createdAt,
+      ),
+    };
+    if (subtext && subtext !== text) {
+      item.subtext = subtext;
+    }
+    if (alert && alert !== text) {
+      item.alert = alert;
+    }
+    if (actions.length > 0) {
+      item.actions = actions;
+    }
+    result.push(item);
   }
   return result;
 }

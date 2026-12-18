@@ -25,6 +25,7 @@ const DARK_INK = '#F1EDE4';
 const DARK_CARD = '#232120';
 const DARK_LINE = '#3A3631';
 const BACK_TIMEOUT_MS = 250;
+const BACK_EXIT_WINDOW_MS = 2000;
 const LOG_DOMAIN = 0x0A10;
 const LOG_TAG = 'WeClawShell';
 
@@ -43,6 +44,7 @@ struct Index {
   @State private darkMode: boolean = false;
   @State private assetsReady: boolean = false;
   @State private offlineDetail: string = '';
+  @State private backExitHintVisible: boolean = false;
 
   private controller: webview.WebviewController = new webview.WebviewController();
   private hostStore: HostStore | null = null;
@@ -54,6 +56,8 @@ struct Index {
   private backInFlight: boolean = false;
   private controllerAttached: boolean = false;
   private pendingLoadUrl: string = '';
+  private lastBackExitAt: number = 0;
+  private backExitTimer: number = -1;
 
   aboutToAppear(): void {
     const hostContext = this.getUIContext().getHostContext();
@@ -96,6 +100,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.clearBackExitHint();
     try {
       this.controller.deleteJavaScriptRegister(NATIVE_BRIDGE_NAME);
     } catch {
@@ -141,14 +146,41 @@ struct Index {
     if (canGoBack) {
       return;
     }
-    const context = this.abilityContext;
-    if (context !== null) {
+    if (this.lastBackExitAt > 0 && Date.now() - this.lastBackExitAt <= BACK_EXIT_WINDOW_MS) {
+      this.clearBackExitHint();
+      const context = this.abilityContext;
+      if (context === null) {
+        return;
+      }
       try {
         await context.terminateSelf();
       } catch {
         // 退出请求失败时保留当前页面。
       }
+      return;
     }
+    if (this.abilityContext === null) {
+      return;
+    }
+    this.lastBackExitAt = Date.now();
+    this.backExitHintVisible = true;
+    if (this.backExitTimer !== -1) {
+      clearTimeout(this.backExitTimer);
+    }
+    this.backExitTimer = setTimeout(() => {
+      this.backExitTimer = -1;
+      this.backExitHintVisible = false;
+      this.lastBackExitAt = 0;
+    }, BACK_EXIT_WINDOW_MS);
+  }
+
+  private clearBackExitHint(): void {
+    if (this.backExitTimer !== -1) {
+      clearTimeout(this.backExitTimer);
+      this.backExitTimer = -1;
+    }
+    this.backExitHintVisible = false;
+    this.lastBackExitAt = 0;
   }
 
   private async consumePageBack(): Promise<boolean> {
@@ -256,6 +288,7 @@ struct Index {
   }
 
   private openHostPanel(): void {
+    this.clearBackExitHint();
     this.panelVisible = true;
     this.notice = '';
   }
@@ -579,6 +612,7 @@ struct Index {
   }
 
   private handleForeground(): void {
+    this.clearBackExitHint();
     if (this.currentOrigin === '' || this.panelVisible) {
       return;
     }
@@ -854,6 +888,7 @@ struct Index {
       if (this.assetsReady) {
         Web({ src: '', controller: this.controller })
           .javaScriptAccess(true)
+          .zoomAccess(false)
           .domStorageAccess(true)
           .mixedMode(MixedMode.None)
           .fileAccess(false)
@@ -870,6 +905,7 @@ struct Index {
             event.request.deny();
           })
           .onPageBegin((event: OnPageBeginEvent) => {
+            this.clearBackExitHint();
             if (!this.isCurrentHostUrl(event.url)) {
               return;
             }
@@ -926,6 +962,24 @@ struct Index {
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
         .backgroundColor(this.palette())
+      }
+
+      if (this.backExitHintVisible) {
+        Column() {
+          Text('再返回一次退出 WeClaw')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(DARK_INK)
+            .padding({ left: 16, right: 16, top: 9, bottom: 9 })
+            .backgroundColor('#CC191816')
+            .borderRadius(18)
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.End)
+        .alignItems(HorizontalAlign.Center)
+        .padding({ bottom: 48 })
+        .hitTestBehavior(HitTestMode.None)
       }
     }
     .width('100%')

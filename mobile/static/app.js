@@ -546,6 +546,8 @@ export function createMobileApp(options = {}) {
   let runDrawerGeneration = 0;
   let runDetailAbort = null;
   let runDetailSeq = 0;
+  let agRunsAbort = null;
+  let agRunsSeq = 0;
   let agDetailAbort = null;
   let agDetailSeq = 0;
   let agDiffAbort = null;
@@ -564,6 +566,7 @@ export function createMobileApp(options = {}) {
   let disposed = false;
   let resumeInFlight = false;
   let mobileBackHandler = null;
+  let runsReturnTarget = null;
   let sessionScrollAttached = false;
   let sessionScrollTarget = null;
   let sessionScrollHandlers = null;
@@ -1259,8 +1262,8 @@ export function createMobileApp(options = {}) {
     const agRefresh = el(doc, "button", {
       class: "ghost-button",
       text: "刷新",
-      attrs: { type: "button" },
-      on: { click: () => reloadRelatedRuns() },
+      attrs: { type: "button", "data-action": "refresh-ag-drawer" },
+      on: { click: () => void refreshAgDrawer() },
     });
     const agClose = el(doc, "button", {
       class: "ghost-button",
@@ -5452,6 +5455,7 @@ export function createMobileApp(options = {}) {
   }
 
   function resetSessionState() {
+    abortAgRuns();
     state.session = null;
     state.sessionProgress = [];
     state.sessionProgressErrors = [];
@@ -6226,31 +6230,35 @@ export function createMobileApp(options = {}) {
     return latest.key;
   }
 
-  async function loadRelatedRuns(sessionId, gen) {
+  async function loadRelatedRuns(sessionId, gen, { deferDetail = false } = {}) {
     if (
       !supportsRelatedRuns() ||
       gen !== sessionGeneration ||
       state.sessionId !== sessionId
     ) {
-      return;
+      return false;
     }
+    abortAgRuns();
+    const seq = agRunsSeq;
+    const controller = new AbortController();
+    agRunsAbort = controller;
+    sessionControllers.add(controller);
     const relatedKey = `${sessionId}\u0000${String(state.session && state.session.workspace || "").trim()}`;
     state.agRuns = { ...state.agRuns, loading: true, error: "", loadedFor: relatedKey };
     updateSessionUI();
     renderAgDrawer();
-    const controller = new AbortController();
-    sessionControllers.add(controller);
     try {
       const payload = await client.request(relatedRunsUrl(), {
         signal: controller.signal,
       });
       if (
+        seq !== agRunsSeq ||
         controller.signal.aborted ||
         gen !== sessionGeneration ||
         !supportsRelatedRuns() ||
         state.sessionId !== sessionId
       ) {
-        return;
+        return false;
       }
       const summary = relatedRunsSummary(payload);
       state.agRuns = {
@@ -6286,6 +6294,7 @@ export function createMobileApp(options = {}) {
       updateSessionUI();
       renderAgDrawer();
       if (
+        !deferDetail &&
         state.agDrawer.open &&
         state.agDrawer.selectedKey &&
         state.agDrawer.detailKey !== state.agDrawer.selectedKey &&
@@ -6293,22 +6302,28 @@ export function createMobileApp(options = {}) {
       ) {
         void loadAgRunDetail(state.agDrawer.selectedKey);
       }
+      return true;
     } catch (error) {
       if (
+        seq !== agRunsSeq ||
         controller.signal.aborted ||
         gen !== sessionGeneration ||
         state.sessionId !== sessionId
       ) {
-        return;
+        return false;
       }
       if (error && error.status === 401) {
-        return;
+        return false;
       }
       state.agRuns = { ...state.agRuns, loading: false, error: mapApiError(error) };
       updateSessionUI();
       renderAgDrawer();
+      return false;
     } finally {
       sessionControllers.delete(controller);
+      if (agRunsAbort === controller) {
+        agRunsAbort = null;
+      }
     }
   }
 
@@ -6317,6 +6332,42 @@ export function createMobileApp(options = {}) {
       return;
     }
     void loadRelatedRuns(state.sessionId, sessionGeneration);
+  }
+
+  async function refreshAgDrawer() {
+    if (!supportsRelatedRuns()) {
+      return;
+    }
+    const latest = await loadRelatedRuns(state.sessionId, sessionGeneration, {
+      deferDetail: true,
+    });
+    if (!latest) {
+      return;
+    }
+    if (!state.agDrawer.open || !supportsRelatedRuns() || state.agRuns.error) {
+      return;
+    }
+    const key = state.agDrawer.selectedKey;
+    if (!key) {
+      return;
+    }
+    const runs = Array.isArray(state.agRuns.runs) ? state.agRuns.runs : [];
+    if (!runs.some((run) => run && run.key === key)) {
+      return;
+    }
+    void loadAgRunDetail(key);
+  }
+
+  function abortAgRuns() {
+    agRunsSeq += 1;
+    if (agRunsAbort) {
+      try {
+        agRunsAbort.abort();
+      } catch {
+        // 忽略已完成的关联任务列表请求。
+      }
+      agRunsAbort = null;
+    }
   }
 
   function abortAgDetail() {
@@ -6366,6 +6417,42 @@ export function createMobileApp(options = {}) {
       return run.stages;
     }
     return [];
+  }
+
+  function appendTimelineSteps(nodes, timeline, blockClass) {
+    for (const item of timeline) {
+      const block = el(doc, "div", { class: blockClass });
+      if (item.time) {
+        block.appendChild(
+          el(doc, "span", {
+            class: "run-meta",
+            text: formatUpdatedAt(item.time) || String(item.time),
+          }),
+        );
+      }
+      block.appendChild(el(doc, "div", { class: "detail-note timeline-title", text: item.text }));
+      if (item.subtext) {
+        block.appendChild(el(doc, "p", { class: "timeline-subtext", text: item.subtext }));
+      }
+      if (item.alert) {
+        block.appendChild(el(doc, "p", { class: "timeline-alert", text: item.alert }));
+      }
+      const actions = Array.isArray(item.actions) ? item.actions : [];
+      if (actions.length > 0) {
+        const list = el(doc, "ul", { class: "timeline-actions" });
+        for (const action of actions) {
+          const text = String(action || "").trim();
+          if (!text) {
+            continue;
+          }
+          list.appendChild(el(doc, "li", { class: "timeline-action", text }));
+        }
+        if (list.childNodes.length > 0) {
+          block.appendChild(list);
+        }
+      }
+      nodes.push(block);
+    }
   }
 
   function runMetaText(run, { includeStatus = true } = {}) {
@@ -6797,19 +6884,7 @@ export function createMobileApp(options = {}) {
         if (state.agDrawer.tab === "activity") {
           const timeline = runTimeline(selectedRun);
           if (timeline.length > 0) {
-            for (const item of timeline) {
-              const block = el(doc, "div", { class: "surface-block ag-timeline-step" });
-              if (item.time) {
-                block.appendChild(
-                  el(doc, "span", {
-                    class: "run-meta",
-                    text: formatUpdatedAt(item.time) || String(item.time),
-                  }),
-                );
-              }
-              block.appendChild(el(doc, "div", { class: "detail-note", text: item.text }));
-              nodes.push(block);
-            }
+            appendTimelineSteps(nodes, timeline, "surface-block ag-timeline-step");
           } else {
             nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无进度" }));
           }
@@ -7091,19 +7166,7 @@ export function createMobileApp(options = {}) {
       if (state.runDrawer.tab === "activity") {
         const timeline = runTimeline(run);
         if (timeline.length > 0) {
-          for (const item of timeline) {
-            const block = el(doc, "div", { class: "surface-block" });
-            if (item.time) {
-              block.appendChild(
-                el(doc, "span", {
-                  class: "run-meta",
-                  text: formatUpdatedAt(item.time) || String(item.time),
-                }),
-              );
-            }
-            block.appendChild(el(doc, "div", { class: "detail-note", text: item.text }));
-            nodes.push(block);
-          }
+          appendTimelineSteps(nodes, timeline, "surface-block");
         } else {
           nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无动态" }));
         }
@@ -7364,6 +7427,7 @@ export function createMobileApp(options = {}) {
     stopRunsPolling();
     abortDiff();
     abortRunDetail();
+    abortAgRuns();
     abortAgDetail();
     abortAgDiff();
     abortAgyConfig();
@@ -7390,6 +7454,13 @@ export function createMobileApp(options = {}) {
     if (!state.paired || !state.features.aiRuns) {
       return;
     }
+    runsReturnTarget =
+      state.screen === "session" && state.sessionKind && state.sessionId
+        ? {
+            kind: String(state.sessionKind).trim(),
+            id: String(state.sessionId).trim(),
+          }
+        : null;
     leaveScreen();
     state.screen = "runs";
     state.runs.error = "";
@@ -7419,6 +7490,7 @@ export function createMobileApp(options = {}) {
   }
 
   function transitionToUnpaired(message, { clearAuth = true } = {}) {
+    runsReturnTarget = null;
     leaveScreen();
     closeSidebar();
     state.paired = false;
@@ -7524,6 +7596,16 @@ export function createMobileApp(options = {}) {
         }
         if (state.sidebarOpen) {
           closeSidebar();
+          return true;
+        }
+        if (state.screen === "runs") {
+          const target = runsReturnTarget;
+          runsReturnTarget = null;
+          if (target && target.kind && target.id) {
+            openSession(target.kind, target.id);
+          } else {
+            enterInbox({ autoOpen: false });
+          }
           return true;
         }
         return false;

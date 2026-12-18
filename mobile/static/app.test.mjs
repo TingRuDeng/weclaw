@@ -3059,6 +3059,313 @@ test("AG 关联协作抽屉刷新列表后选中任务消失时取消旧详情�
   assert.equal(env.app.getState().agDrawer.selectedKey, "run-new");
 });
 
+test("协作抽屉连续刷新时旧列表请求被中止且不会覆盖新结果或触发过期详情", async (t) => {
+  const staleList = deferred();
+  const freshList = deferred();
+  let listCalls = 0;
+  let detailOldCalls = 0;
+  let detailNewCalls = 0;
+  let detailStaleCalls = 0;
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: true },
+      });
+    }
+    if (request.url === "/mobile/v1/runs?conversationId=conv-a" && request.method === "GET") {
+      listCalls += 1;
+      if (listCalls === 1) {
+        return jsonResponse(200, {
+          activeCount: 0,
+          runs: [
+            {
+              runId: "run-old",
+              summaryTitle: "旧任务",
+              status: "idle",
+              project: "/p/demo",
+            },
+          ],
+        });
+      }
+      if (listCalls === 2) {
+        return staleList.promise;
+      }
+      return freshList.promise;
+    }
+    if (
+      request.url === "/mobile/v1/runs?conversationId=conv-a&selectedRunKey=run-old" &&
+      request.method === "GET"
+    ) {
+      detailOldCalls += 1;
+      return jsonResponse(200, {
+        selected: {
+          key: "run-old",
+          summaryTitle: "旧任务",
+          status: "idle",
+          stages: [{ headline: "旧步骤" }],
+        },
+      });
+    }
+    if (
+      request.url === "/mobile/v1/runs?conversationId=conv-a&selectedRunKey=run-new" &&
+      request.method === "GET"
+    ) {
+      detailNewCalls += 1;
+      return jsonResponse(200, {
+        selected: {
+          key: "run-new",
+          summaryTitle: "新任务",
+          status: "running",
+          stages: [{ headline: "新步骤" }],
+        },
+      });
+    }
+    if (
+      request.url === "/mobile/v1/runs?conversationId=conv-a&selectedRunKey=run-stale" &&
+      request.method === "GET"
+    ) {
+      detailStaleCalls += 1;
+      return jsonResponse(200, {
+        selected: { key: "run-stale", summaryTitle: "过期任务", status: "idle" },
+      });
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  env.EventSource.latest().emit("snapshot", {
+    sources: {},
+    items: [{ kind: "antigravity", id: "conv-a", title: "AG 会话", state: "idle", attention: "none" }],
+  });
+  await flush();
+  find(env.root, (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === "conv-a").click();
+  await flush();
+  env.EventSource.latest().emit("snapshot", {
+    kind: "antigravity",
+    id: "conv-a",
+    title: "AG 任务",
+    state: "idle",
+    attention: "none",
+    capabilities: { send: true, interrupt: false, respond: false },
+  });
+  await flush();
+  const capsule = find(
+    env.root,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-action") === "ag-runs",
+  );
+  assert.ok(capsule);
+  capsule.click();
+  await flush();
+  const agDialog = find(
+    env.root,
+    (node) => node.tagName === "DIALOG" && node.getAttribute("id") === "ag-dialog",
+  );
+  assert.equal(agDialog.open, true);
+  assert.equal(listCalls, 1);
+  assert.equal(detailOldCalls, 1);
+  assert.match(agDialog.textContent, /旧步骤/);
+
+  const refreshButton = findButton(agDialog, "刷新");
+  refreshButton.click();
+  refreshButton.click();
+  await flush();
+  assert.equal(listCalls, 3);
+  const listRecords = env.fetch.calls.filter(
+    (call) => call.url === "/mobile/v1/runs?conversationId=conv-a",
+  );
+  assert.equal(listRecords[1].signal.aborted, true);
+  assert.equal(listRecords[2].signal.aborted, false);
+
+  staleList.resolve(
+    jsonResponse(200, {
+      activeCount: 1,
+      runs: [
+        {
+          runId: "run-stale",
+          summaryTitle: "过期任务",
+          status: "running",
+          project: "/p/demo",
+        },
+      ],
+    }),
+  );
+  await flush();
+  assert.deepEqual(
+    env.app.getState().agRuns.runs.map((run) => run.key),
+    ["run-old"],
+  );
+  assert.equal(env.app.getState().agDrawer.selectedKey, "run-old");
+  assert.equal(detailStaleCalls, 0);
+  assert.equal(detailNewCalls, 0);
+  assert.equal(detailOldCalls, 1);
+
+  freshList.resolve(
+    jsonResponse(200, {
+      activeCount: 1,
+      runs: [
+        {
+          runId: "run-new",
+          summaryTitle: "新任务",
+          status: "running",
+          project: "/p/demo",
+        },
+      ],
+    }),
+  );
+  await flush();
+  assert.deepEqual(
+    env.app.getState().agRuns.runs.map((run) => run.key),
+    ["run-new"],
+  );
+  assert.equal(env.app.getState().agDrawer.selectedKey, "run-new");
+  assert.equal(detailOldCalls, 1);
+  assert.equal(detailNewCalls, 1);
+  assert.equal(detailStaleCalls, 0);
+  assert.match(agDialog.textContent, /新步骤/);
+});
+
+test("协作抽屉进度兼容 ai-runs-server 的 headline/subtext/alert/actions/ts 阶段结构", async (t) => {
+  const stages = [
+    {
+      headline: "环境准备与上下文核查",
+      subtext: "已读取移动端状态归一化逻辑",
+      alert: "工作区存在未提交改动",
+      actions: [
+        { verb: "读取", target: "mobile/static/state.js", ts: 1797572281 },
+        { verb: "检索", target: "normalizeActivity", ts: 1797572282 },
+      ],
+      ts: 1797572281,
+    },
+    {
+      headline: "修复进度阶段渲染",
+      subtext: "",
+      alert: "",
+      actions: [],
+      ts: 1797572290,
+    },
+    {
+      actions: [{ verb: "验证", target: "node --test", ts: 1797572295 }],
+      ts: 1797572295,
+    },
+  ];
+  const extracted = extractRunsPayload({
+    selected: {
+      key: "run-ai",
+      summaryTitle: "ai-runs 任务",
+      status: "running",
+      stages,
+    },
+  });
+  assert.equal(extracted.runs.length, 1);
+  const run = extracted.runs[0];
+  assert.equal(run.stages.length, 3);
+  assert.equal(run.stages[0].text, "环境准备与上下文核查");
+  assert.equal(run.stages[0].subtext, "已读取移动端状态归一化逻辑");
+  assert.equal(run.stages[0].alert, "工作区存在未提交改动");
+  assert.deepEqual(run.stages[0].actions, [
+    "读取 mobile/static/state.js",
+    "检索 normalizeActivity",
+  ]);
+  assert.equal(run.stages[0].time, 1797572281);
+  assert.equal(run.stages[2].text, "验证 node --test");
+
+  let listCalls = 0;
+  let detailCalls = 0;
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: true },
+      });
+    }
+    if (request.url === "/mobile/v1/runs?conversationId=conv-ai" && request.method === "GET") {
+      listCalls += 1;
+      return jsonResponse(200, {
+        activeCount: 1,
+        runs: [
+          {
+            runId: "run-ai",
+            summaryTitle: "ai-runs 任务",
+            status: "running",
+            project: "/p/demo",
+          },
+        ],
+      });
+    }
+    if (
+      request.url === "/mobile/v1/runs?conversationId=conv-ai&selectedRunKey=run-ai" &&
+      request.method === "GET"
+    ) {
+      detailCalls += 1;
+      return jsonResponse(200, {
+        selected: {
+          key: "run-ai",
+          summaryTitle: "ai-runs 任务",
+          status: "running",
+          stages,
+        },
+      });
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  env.EventSource.latest().emit("snapshot", {
+    sources: {},
+    items: [{ kind: "antigravity", id: "conv-ai", title: "AG 会话", state: "idle", attention: "none" }],
+  });
+  await flush();
+  find(env.root, (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === "conv-ai").click();
+  await flush();
+  env.EventSource.latest().emit("snapshot", {
+    kind: "antigravity",
+    id: "conv-ai",
+    title: "AG 任务",
+    state: "idle",
+    attention: "none",
+    capabilities: { send: true, interrupt: false, respond: false },
+  });
+  await flush();
+  const capsule = find(
+    env.root,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-action") === "ag-runs",
+  );
+  assert.ok(capsule);
+  capsule.click();
+  await flush();
+  const agDialog = find(
+    env.root,
+    (node) => node.tagName === "DIALOG" && node.getAttribute("id") === "ag-dialog",
+  );
+  assert.equal(agDialog.open, true);
+  assert.equal(detailCalls, 1);
+  assert.match(agDialog.textContent, /环境准备与上下文核查/);
+  assert.match(agDialog.textContent, /已读取移动端状态归一化逻辑/);
+  assert.match(agDialog.textContent, /工作区存在未提交改动/);
+  assert.match(agDialog.textContent, /读取 mobile\/static\/state\.js/);
+  assert.match(agDialog.textContent, /检索 normalizeActivity/);
+  assert.match(agDialog.textContent, /验证 node --test/);
+  assert.doesNotMatch(agDialog.textContent, /暂无进度/);
+  assert.equal(findAll(agDialog, (node) => hasClass(node, "timeline-subtext")).length, 1);
+  assert.equal(findAll(agDialog, (node) => hasClass(node, "timeline-alert")).length, 1);
+  assert.equal(findAll(agDialog, (node) => hasClass(node, "timeline-action")).length, 3);
+
+  findButton(agDialog, "刷新").click();
+  await flush();
+  assert.equal(listCalls, 2);
+  assert.equal(detailCalls, 2);
+  assert.match(agDialog.textContent, /环境准备与上下文核查/);
+});
+
 test("状态纯函数：短路径、相对时间与真实 AI Runs 字段映射", () => {
   assert.equal(shortProjectName("/Users/alice/Desktop/weclaw/"), "weclaw");
   assert.equal(shortProjectName("C:\\work\\demo"), "demo");
@@ -5920,6 +6227,93 @@ test("__WeClawMobileBack 优先关弹窗再关侧栏，dispose 只清理本实�
   env.window.__WeClawMobileBack = installedBack;
   env.app.dispose();
   assert.equal(env.window.__WeClawMobileBack, installedBack);
+});
+
+test("__WeClawMobileBack 在协作大盘返回会话而非退出，会话页无遮挡时仍返回 false", async (t) => {
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: true },
+      });
+    }
+    if (request.url === "/mobile/v1/runs?scope=global" && request.method === "GET") {
+      return jsonResponse(200, { activeCount: 0, runs: [] });
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  const inboxStream = env.EventSource.latest();
+  inboxStream.emit("snapshot", {
+    sources: {},
+    items: [{ kind: "codex", id: "thread-1", title: "会话一", state: "idle", attention: "none" }],
+  });
+  await flush();
+  assert.equal(env.app.getState().screen, "session");
+  assert.equal(env.app.getState().sessionKey, "codex/thread-1");
+  assert.equal(env.window.__WeClawMobileBack(), false);
+
+  findAction(env.root, "open-sidebar").click();
+  assert.equal(env.app.getState().sidebarOpen, true);
+  find(
+    env.root,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-tab") === "runs",
+  ).click();
+  await flush();
+  assert.equal(env.app.getState().screen, "runs");
+
+  assert.equal(env.window.__WeClawMobileBack(), true);
+  assert.equal(env.app.getState().screen, "session");
+  assert.equal(env.app.getState().sessionKind, "codex");
+  assert.equal(env.app.getState().sessionId, "thread-1");
+  assert.equal(env.app.getState().sessionKey, "codex/thread-1");
+  assert.equal(env.EventSource.latest().url, "/mobile/v1/sessions/codex/thread-1/events");
+  assert.equal(env.window.__WeClawMobileBack(), false);
+});
+
+test("__WeClawMobileBack 从收件箱进入协作大盘后返回收件箱而非旧会话", async (t) => {
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: true },
+      });
+    }
+    if (request.url === "/mobile/v1/runs?scope=global" && request.method === "GET") {
+      return jsonResponse(200, { activeCount: 0, runs: [] });
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  env.EventSource.latest().emit("snapshot", { sources: {}, items: [] });
+  await flush();
+  const state = env.app.getState();
+  assert.equal(state.screen, "inbox");
+  state.sessionKind = "codex";
+  state.sessionId = "thread-old";
+  state.sessionKey = "codex/thread-old";
+
+  const runsShortcut = findAction(env.root, "inbox-runs");
+  assert.ok(runsShortcut);
+  assert.equal(runsShortcut.hidden, false);
+  runsShortcut.click();
+  await flush();
+  assert.equal(state.screen, "runs");
+
+  assert.equal(env.window.__WeClawMobileBack(), true);
+  assert.equal(state.screen, "inbox");
+  assert.equal(state.autoOpenSession, false);
+  assert.equal(env.EventSource.latest().url, "/mobile/v1/inbox/events");
 });
 
 function pairedWebFetch() {
