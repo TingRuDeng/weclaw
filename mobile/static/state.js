@@ -220,14 +220,14 @@ export function pendingCount(inbox) {
 }
 
 export function pendingCountByKind(inbox) {
-  const counts = { antigravity: 0, codex: 0 };
+  const counts = { agy: 0, antigravity: 0, codex: 0 };
   const items = Array.isArray(inbox && inbox.items) ? inbox.items : [];
   for (const item of items) {
     if (!item || typeof item !== "object") {
       continue;
     }
     const kind = String(item.kind || "").trim().toLowerCase();
-    if (kind !== "antigravity" && kind !== "codex") {
+    if (kind !== "agy" && kind !== "antigravity" && kind !== "codex") {
       continue;
     }
     const attention = String(item.attention || "").trim().toLowerCase();
@@ -242,7 +242,9 @@ export function groupInboxByProject(
   items,
   { kind = "antigravity", query = "", activeSessionKey = "" } = {},
 ) {
-  const targetKind = String(kind || "").trim().toLowerCase() === "codex" ? "codex" : "antigravity";
+  const normalizedKind = String(kind || "").trim().toLowerCase();
+  const targetKind =
+    normalizedKind === "agy" ? "agy" : normalizedKind === "codex" ? "codex" : "antigravity";
   const needle = String(query || "").trim().toLowerCase();
   const list = Array.isArray(items) ? items : [];
   const groups = new Map();
@@ -359,7 +361,14 @@ export function sourceWarnings(inbox) {
     if (available && healthy) {
       continue;
     }
-    const label = name === "codex" ? "Codex" : name === "antigravity" ? "Antigravity 桌面" : name;
+    const label =
+      name === "codex"
+        ? "Codex"
+        : name === "antigravity"
+          ? "Antigravity 桌面"
+          : name === "agy"
+            ? "AG CLI"
+            : name;
     warnings.push({
       name,
       label,

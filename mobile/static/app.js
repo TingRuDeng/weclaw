@@ -30,6 +30,13 @@ import {
 } from "./state.js";
 
 const THEME_STORAGE_KEY = "weclaw-mobile-theme";
+const INBOX_FILTER_STORAGE_KEY = "weclaw-mobile-inbox-source";
+const INBOX_FILTER_ORDER = ["agy", "antigravity", "codex"];
+
+function normalizeInboxFilter(value) {
+  const normalized = String(value || "").trim().toLowerCase();
+  return INBOX_FILTER_ORDER.includes(normalized) ? normalized : "";
+}
 
 function mapPairError(error) {
   const status = error && error.status;
@@ -121,6 +128,12 @@ export function humanizeRuntimeError(raw, { retrying = false } = {}) {
     }
     if (lower === "ai_runs_unavailable") {
       return "协作监控服务暂不可用";
+    }
+    if (lower === "agy_unavailable") {
+      return "AG CLI 暂不可用，请确认本机 Agy 已配置并可用";
+    }
+    if (lower === "workspace_forbidden") {
+      return "工作空间未授权或已隐藏，请选择允许的项目目录";
     }
   }
   if (isRetryProgressText(text)) {
@@ -260,7 +273,9 @@ function codeMessage(code) {
     case "run_not_found":
       return "任务已失效，请刷新列表";
     case "workspace_forbidden":
-      return "工作空间未授权";
+      return "工作空间未授权或已隐藏，请选择服务端允许的项目目录";
+    case "agy_unavailable":
+      return "AG CLI 暂不可用，请确认本机 Agy 已配置并可用";
     case "ai_runs_unavailable":
       return "协作监控服务暂不可用";
     case "daemon_unavailable":
@@ -271,6 +286,8 @@ function codeMessage(code) {
       return "本机服务正在重启，请几秒后重试";
     case "network_error":
       return "无法连接到办公电脑，请检查 Wi-Fi 或 MeshArc / Tailscale";
+    case "invalid_request":
+      return "请求参数无效";
     default:
       return "";
   }
@@ -303,6 +320,12 @@ function syncWarningText(code) {
   }
   if (code === "sidecar_unavailable") {
     return "Antigravity 同步已降级：桌面端 Antigravity 暂未连接，请确认桌面端已打开";
+  }
+  if (code === "agy_unavailable") {
+    return "AG CLI 同步已降级：本机 Agy 暂不可用，请确认已配置并启动";
+  }
+  if (code === "workspace_forbidden") {
+    return "工作空间未授权或已隐藏，请重新选择允许的项目目录";
   }
   return "实时同步已降级，请稍后重试";
 }
@@ -371,6 +394,17 @@ export function createMobileApp(options = {}) {
   };
   const storage =
     options.storage !== undefined ? options.storage : win && win.localStorage ? win.localStorage : null;
+  function readStoredInboxFilter() {
+    if (!storage || typeof storage.getItem !== "function") {
+      return "";
+    }
+    try {
+      return normalizeInboxFilter(storage.getItem(INBOX_FILTER_STORAGE_KEY));
+    } catch {
+      return "";
+    }
+  }
+  const savedInboxFilter = readStoredInboxFilter();
   const location =
     options.location || (win && win.location) || { pathname: "/", search: "", hash: "" };
   const history =
@@ -404,7 +438,9 @@ export function createMobileApp(options = {}) {
     deviceName: "",
     inbox: { sources: {}, items: [] },
     inboxError: "",
-    inboxFilter: "antigravity",
+    inboxFilter: savedInboxFilter || "agy",
+    inboxFilterInitialized: false,
+    inboxFilterPinned: Boolean(savedInboxFilter),
     inboxQuery: "",
     sidebarProjectExpanded: {},
     sidebarProjectShowAll: {},
@@ -432,17 +468,42 @@ export function createMobileApp(options = {}) {
     stopGuardUntil: 0,
     scrollFollowMode: "following",
     interactionBusyId: "",
+    interactionBusyIds: {},
     interactionSelections: {},
     interactionErrors: {},
     interruptBusy: false,
+    agyNewSession: {
+      open: false,
+      loading: false,
+      error: "",
+      workspaces: [],
+      path: "",
+      creating: false,
+      createError: "",
+    },
+    agyConfig: {
+      loading: false,
+      loaded: false,
+      error: "",
+      updateError: "",
+      updating: false,
+      updatingField: "",
+      data: null,
+    },
     agRuns: { loaded: false, loading: false, error: "", runs: [], activeCount: 0, count: 0 },
     agDrawer: {
       open: false,
+      expanded: false,
+      tab: "activity",
       selectedKey: "",
       detail: null,
       detailKey: "",
       detailLoading: false,
       detailError: "",
+      diff: null,
+      diffLoading: false,
+      diffError: "",
+      diffTruncated: false,
     },
     runs: {
       all: [],
@@ -487,6 +548,12 @@ export function createMobileApp(options = {}) {
   let runDetailSeq = 0;
   let agDetailAbort = null;
   let agDetailSeq = 0;
+  let agDiffAbort = null;
+  let agDiffSeq = 0;
+  let agyNewSessionAbort = null;
+  let agyNewSessionSeq = 0;
+  let agyConfigAbort = null;
+  let agyConfigSeq = 0;
   let sidebarInboxAbort = null;
   let sidebarInboxSeq = 0;
   let sidebarMediaQuery = null;
@@ -604,9 +671,326 @@ export function createMobileApp(options = {}) {
     updateThemeButton();
   }
 
+  function initialAgyConfigState() {
+    return {
+      loading: false,
+      loaded: false,
+      error: "",
+      updateError: "",
+      updating: false,
+      updatingField: "",
+      data: null,
+    };
+  }
+
+  function abortAgyConfig() {
+    agyConfigSeq += 1;
+    if (agyConfigAbort) {
+      try {
+        agyConfigAbort.abort();
+      } catch {
+        // 忽略已完成的配置请求。
+      }
+      agyConfigAbort = null;
+    }
+  }
+
+  function agyConfigSessionActive() {
+    return state.screen === "session" && state.sessionKind === "agy";
+  }
+
+  function agySessionRunning() {
+    const session = state.session || {};
+    const rawState = String(session.state || "").toLowerCase();
+    return (
+      rawState === "running" ||
+      rawState === "cancelling" ||
+      Boolean(state.sessionLiveTurn && state.sessionLiveTurn.active)
+    );
+  }
+
+  function agyConfigOptionValue(option, fallback = "") {
+    if (typeof option === "string") {
+      return option.trim();
+    }
+    if (!option || typeof option !== "object") {
+      return fallback;
+    }
+    return (
+      String(option.value ?? option.id ?? option.name ?? "").trim() || fallback
+    );
+  }
+
+  function agyConfigOptionLabel(option) {
+    if (typeof option === "string") {
+      return option.trim();
+    }
+    if (!option || typeof option !== "object") {
+      return "";
+    }
+    return (
+      String(option.label ?? option.name ?? option.value ?? option.id ?? "").trim() ||
+      agyConfigOptionValue(option)
+    );
+  }
+
+  function renderMenuAgyConfig() {
+    const menu = refs.dialogs && refs.dialogs.menu;
+    if (!menu || !menu.agySection) {
+      return;
+    }
+    if (!agyConfigSessionActive()) {
+      menu.agySection.hidden = true;
+      return;
+    }
+    menu.agySection.hidden = false;
+    const config = state.agyConfig;
+    const data = config.data && typeof config.data === "object" ? config.data : null;
+    const running = agySessionRunning();
+    const disabled = Boolean(
+      config.loading ||
+        config.updating ||
+        running ||
+        !config.loaded ||
+        !data,
+    );
+    const fields = [
+      ["model", "modelOptions", "model"],
+      ["thoughtLevel", "thoughtLevelOptions", "thoughtLevel"],
+      ["mode", "modeOptions", "mode"],
+    ];
+    for (const [field, optionsKey, valueKey] of fields) {
+      const select = menu.agyFields && menu.agyFields[field];
+      if (!select) {
+        continue;
+      }
+      select.disabled = disabled;
+      let options = data && Array.isArray(data[optionsKey]) ? data[optionsKey] : [];
+      if (field === "thoughtLevel" && options.length === 0 && data && Array.isArray(data.effortOptions)) {
+        options = data.effortOptions;
+      }
+      const current = String((data && data[valueKey]) || "").trim();
+      const nodes = [];
+      const seen = new Set();
+      for (const option of options) {
+        const value = agyConfigOptionValue(option);
+        if (!value || seen.has(value)) {
+          continue;
+        }
+        seen.add(value);
+        nodes.push(
+          el(doc, "option", {
+            text: agyConfigOptionLabel(option) || value,
+            props: { value },
+          }),
+        );
+      }
+      if (current && !seen.has(current)) {
+        nodes.push(el(doc, "option", { text: current, props: { value: current } }));
+      }
+      if (nodes.length === 0) {
+        nodes.push(el(doc, "option", { text: "暂无可选项", props: { value: "" } }));
+      }
+      replaceChildren(doc, select, nodes);
+      select.value = current || (nodes[0] && nodes[0].value) || "";
+      select.setAttribute("aria-busy", config.updating && config.updatingField === field ? "true" : "false");
+    }
+    menu.agyHint.hidden = !running || config.loading;
+    let statusText = "";
+    let isError = false;
+    if (config.loading) {
+      statusText = "正在加载参数…";
+    } else if (config.error) {
+      statusText = config.error;
+      isError = true;
+    } else if (config.updating) {
+      statusText = "正在更新参数…";
+    } else if (config.updateError) {
+      statusText = config.updateError;
+      isError = true;
+    }
+    menu.agyStatus.textContent = statusText;
+    menu.agyStatus.className = `menu-agy-status${isError ? " error" : ""}`;
+    menu.agyStatus.hidden = !statusText;
+  }
+
+  function handleMenuDialogClosed() {
+    abortAgyConfig();
+    state.agyConfig = initialAgyConfigState();
+  }
+
+  async function loadAgyConfig() {
+    if (!agyConfigSessionActive() || disposed) {
+      return;
+    }
+    abortAgyConfig();
+    const seq = agyConfigSeq;
+    const gen = sessionGeneration;
+    const key = state.sessionKey;
+    const id = state.sessionId;
+    const controller = new AbortController();
+    agyConfigAbort = controller;
+    sessionControllers.add(controller);
+    state.agyConfig = {
+      ...initialAgyConfigState(),
+      loading: true,
+    };
+    renderMenuAgyConfig();
+    try {
+      const payload = await client.request(
+        `/mobile/v1/sessions/agy/${encodeURIComponent(id)}/config`,
+        { signal: controller.signal },
+      );
+      if (
+        controller.signal.aborted ||
+        seq !== agyConfigSeq ||
+        gen !== sessionGeneration ||
+        !agyConfigSessionActive() ||
+        state.sessionKey !== key ||
+        disposed
+      ) {
+        return;
+      }
+      state.agyConfig = {
+        ...initialAgyConfigState(),
+        loaded: true,
+        data: payload && typeof payload === "object" ? payload : {},
+      };
+      renderMenuAgyConfig();
+    } catch (error) {
+      if (
+        controller.signal.aborted ||
+        seq !== agyConfigSeq ||
+        gen !== sessionGeneration ||
+        !agyConfigSessionActive() ||
+        state.sessionKey !== key ||
+        disposed
+      ) {
+        return;
+      }
+      state.agyConfig = {
+        ...initialAgyConfigState(),
+        error: error && error.status === 401 ? "" : mapApiError(error),
+      };
+      renderMenuAgyConfig();
+    } finally {
+      sessionControllers.delete(controller);
+      if (agyConfigAbort === controller) {
+        agyConfigAbort = null;
+      }
+    }
+  }
+
+  async function updateAgyConfigField(field, rawValue) {
+    if (
+      !agyConfigSessionActive() ||
+      !["model", "thoughtLevel", "mode"].includes(field) ||
+      state.agyConfig.updating ||
+      state.agyConfig.loading ||
+      !state.agyConfig.loaded ||
+      agySessionRunning() ||
+      disposed
+    ) {
+      renderMenuAgyConfig();
+      return;
+    }
+    const value = String(rawValue || "").trim();
+    if (!value) {
+      renderMenuAgyConfig();
+      return;
+    }
+    const previousData = state.agyConfig.data;
+    abortAgyConfig();
+    const seq = agyConfigSeq;
+    const gen = sessionGeneration;
+    const key = state.sessionKey;
+    const id = state.sessionId;
+    const controller = new AbortController();
+    agyConfigAbort = controller;
+    sessionControllers.add(controller);
+    state.agyConfig = {
+      ...state.agyConfig,
+      updating: true,
+      updatingField: field,
+      updateError: "",
+      data: previousData && typeof previousData === "object"
+        ? { ...previousData, [field]: value }
+        : previousData,
+    };
+    renderMenuAgyConfig();
+    try {
+      const payload = await client.request(
+        `/mobile/v1/sessions/agy/${encodeURIComponent(id)}/config`,
+        {
+          method: "PATCH",
+          body: { [field]: value },
+          signal: controller.signal,
+        },
+      );
+      if (
+        controller.signal.aborted ||
+        seq !== agyConfigSeq ||
+        gen !== sessionGeneration ||
+        !agyConfigSessionActive() ||
+        state.sessionKey !== key ||
+        disposed
+      ) {
+        return;
+      }
+      state.agyConfig = {
+        ...initialAgyConfigState(),
+        loaded: true,
+        data: payload && typeof payload === "object" ? payload : previousData,
+      };
+      renderMenuAgyConfig();
+    } catch (error) {
+      if (
+        controller.signal.aborted ||
+        seq !== agyConfigSeq ||
+        gen !== sessionGeneration ||
+        !agyConfigSessionActive() ||
+        state.sessionKey !== key ||
+        disposed
+      ) {
+        return;
+      }
+      const message =
+        error && error.code === "conversation_busy"
+          ? "任务运行中暂不可调整参数"
+          : error && error.status === 401
+            ? ""
+            : mapApiError(error);
+      state.agyConfig = {
+        ...state.agyConfig,
+        updating: false,
+        updatingField: "",
+        updateError: message,
+        data: previousData,
+      };
+      renderMenuAgyConfig();
+    } finally {
+      sessionControllers.delete(controller);
+      if (agyConfigAbort === controller) {
+        agyConfigAbort = null;
+      }
+    }
+  }
+
   function openMenuDialog() {
     updateMenuDialog();
+    if (agyConfigSessionActive()) {
+      abortAgyConfig();
+      state.agyConfig = { ...initialAgyConfigState(), loading: true };
+      renderMenuAgyConfig();
+    } else {
+      abortAgyConfig();
+      state.agyConfig = initialAgyConfigState();
+      renderMenuAgyConfig();
+    }
     showDialog(refs.dialogs.menu.dialog);
+    if (agyConfigSessionActive()) {
+      void loadAgyConfig();
+    }
   }
 
   function toggleTheme() {
@@ -725,6 +1109,51 @@ export function createMobileApp(options = {}) {
     const menuScroll = el(doc, "div", { class: "sheet-scroll" });
     const menuContent = el(doc, "div", { class: "menu-content" });
     const menuDevice = el(doc, "div", { class: "menu-device", props: { hidden: true } });
+    const menuAgyConfig = el(doc, "div", {
+      class: "menu-agy-config",
+      attrs: { "data-agy-config": "" },
+      props: { hidden: true },
+    });
+    menuAgyConfig.appendChild(
+      el(doc, "div", { class: "menu-agy-title", text: "AG CLI 会话参数" }),
+    );
+    const menuAgyHint = el(doc, "div", {
+      class: "menu-agy-hint",
+      text: "任务运行中暂不可调整参数",
+      props: { hidden: true },
+    });
+    const menuAgyStatus = el(doc, "div", {
+      class: "menu-agy-status",
+      props: { hidden: true },
+    });
+    menuAgyConfig.appendChild(menuAgyHint);
+    menuAgyConfig.appendChild(menuAgyStatus);
+    const menuAgyFields = {};
+    for (const [field, label] of [
+      ["model", "模型"],
+      ["thoughtLevel", "思考深度"],
+      ["mode", "执行模式"],
+    ]) {
+      const fieldRow = el(doc, "label", { class: "menu-agy-field" });
+      fieldRow.appendChild(el(doc, "span", { class: "menu-agy-label", text: label }));
+      const select = el(doc, "select", {
+        class: "menu-agy-select",
+        attrs: {
+          "data-agy-config-field": field,
+          "aria-label": label,
+        },
+        props: { disabled: true },
+        on: {
+          change: (event) => {
+            const value = String((event && event.target && event.target.value) || "");
+            void updateAgyConfigField(field, value);
+          },
+        },
+      });
+      fieldRow.appendChild(select);
+      menuAgyConfig.appendChild(fieldRow);
+      menuAgyFields[field] = select;
+    }
     const menuTheme = el(doc, "button", {
       class: "menu-item",
       attrs: { type: "button", "data-action": "toggle-theme" },
@@ -761,6 +1190,7 @@ export function createMobileApp(options = {}) {
       },
     });
     menuContent.appendChild(menuDevice);
+    menuContent.appendChild(menuAgyConfig);
     menuContent.appendChild(menuTheme);
     menuContent.appendChild(menuHost);
     menuContent.appendChild(menuLogout);
@@ -799,6 +1229,78 @@ export function createMobileApp(options = {}) {
     agScroll.appendChild(agContent);
     agDialog.appendChild(agHead);
     agDialog.appendChild(agScroll);
+
+    const agySessionDialog = el(doc, "dialog", {
+      class: "sheet-dialog",
+      attrs: { id: "agy-session-dialog", closedby: "any" },
+    });
+    const agySessionHead = el(doc, "div", { class: "sheet-head" });
+    agySessionHead.appendChild(el(doc, "div", { class: "sheet-handle" }));
+    const agySessionHeader = el(doc, "div", { class: "dialog-header" });
+    agySessionHeader.appendChild(
+      el(doc, "h2", { class: "dialog-title", text: "新建 AG CLI 会话" }),
+    );
+    const agySessionClose = el(doc, "button", {
+      class: "ghost-button",
+      text: "关闭",
+      attrs: { type: "button" },
+      on: { click: () => closeDialog(agySessionDialog) },
+    });
+    agySessionHeader.appendChild(agySessionClose);
+    agySessionHead.appendChild(agySessionHeader);
+    const agySessionScroll = el(doc, "div", { class: "sheet-scroll" });
+    const agySessionContent = el(doc, "div", { class: "agy-session-content" });
+    const agySessionLoading = el(doc, "p", {
+      class: "empty-hint",
+      text: "正在加载项目目录…",
+      props: { hidden: true },
+    });
+    const agySessionError = el(doc, "div", {
+      class: "error-banner",
+      props: { hidden: true },
+    });
+    const agySessionList = el(doc, "div", { class: "agy-workspace-list" });
+    const agySessionManual = el(doc, "div", { class: "agy-session-manual" });
+    agySessionManual.appendChild(
+      el(doc, "div", { class: "section-title", text: "手动输入项目路径" }),
+    );
+    const agySessionPathInput = el(doc, "input", {
+      class: "agy-session-path-input",
+      attrs: {
+        type: "text",
+        placeholder: "例如 /Users/me/projects/demo",
+        "aria-label": "手动输入项目路径",
+        autocomplete: "off",
+      },
+      props: { value: "" },
+    });
+    agySessionPathInput.addEventListener("input", (event) => {
+      state.agyNewSession.path = String((event && event.target && event.target.value) || "");
+      renderAgyNewSession();
+    });
+    const agySessionSubmit = el(doc, "button", {
+      class: "primary-button agy-session-submit",
+      text: "新建并进入",
+      attrs: { type: "button", "data-action": "create-agy-session" },
+      on: { click: () => void submitAgyNewSession(state.agyNewSession.path) },
+    });
+    agySessionManual.appendChild(agySessionPathInput);
+    agySessionManual.appendChild(agySessionSubmit);
+    const agySessionCreateError = el(doc, "div", {
+      class: "error-banner",
+      props: { hidden: true },
+    });
+    agySessionContent.appendChild(
+      el(doc, "div", { class: "section-title", text: "选择项目目录" }),
+    );
+    agySessionContent.appendChild(agySessionLoading);
+    agySessionContent.appendChild(agySessionError);
+    agySessionContent.appendChild(agySessionList);
+    agySessionContent.appendChild(agySessionManual);
+    agySessionContent.appendChild(agySessionCreateError);
+    agySessionScroll.appendChild(agySessionContent);
+    agySessionDialog.appendChild(agySessionHead);
+    agySessionDialog.appendChild(agySessionScroll);
 
     const runDialog = el(doc, "dialog", {
       class: "sheet-dialog",
@@ -850,11 +1352,25 @@ export function createMobileApp(options = {}) {
       menu: {
         dialog: menuDialog,
         device: menuDevice,
+        agySection: menuAgyConfig,
+        agyFields: menuAgyFields,
+        agyHint: menuAgyHint,
+        agyStatus: menuAgyStatus,
         themeButton: menuTheme,
         hostButton: menuHost,
         logoutButton: menuLogout,
       },
       ag: { dialog: agDialog, content: agContent },
+      agySession: {
+        dialog: agySessionDialog,
+        content: agySessionContent,
+        loading: agySessionLoading,
+        error: agySessionError,
+        list: agySessionList,
+        pathInput: agySessionPathInput,
+        submitButton: agySessionSubmit,
+        createError: agySessionCreateError,
+      },
       run: {
         dialog: runDialog,
         title: runTitle,
@@ -864,10 +1380,11 @@ export function createMobileApp(options = {}) {
       },
     };
     setupDialog(interruptDialog, handleInterruptDialogClosed);
-    setupDialog(menuDialog, () => {});
+    setupDialog(menuDialog, handleMenuDialogClosed);
+    setupDialog(agySessionDialog, handleAgyNewSessionDialogClosed);
     setupDialog(agDialog, handleAgDialogClosed);
     setupDialog(runDialog, handleRunDrawerClosed);
-    return [interruptDialog, menuDialog, agDialog, runDialog];
+    return [interruptDialog, menuDialog, agySessionDialog, agDialog, runDialog];
   }
 
   function createSidebarToggle() {
@@ -997,7 +1514,8 @@ export function createMobileApp(options = {}) {
     refs.sidebarFilterButtons = {};
     refs.sidebarFilterBadges = {};
     for (const [key, label] of [
-      ["antigravity", "Antigravity"],
+      ["agy", "AG CLI"],
+      ["antigravity", "AG 桌面"],
       ["codex", "Codex"],
     ]) {
       const badge = el(doc, "span", {
@@ -1011,6 +1529,15 @@ export function createMobileApp(options = {}) {
         on: {
           click: () => {
             state.inboxFilter = key;
+            state.inboxFilterInitialized = true;
+            state.inboxFilterPinned = true;
+            try {
+              if (storage && typeof storage.setItem === "function") {
+                storage.setItem(INBOX_FILTER_STORAGE_KEY, key);
+              }
+            } catch {
+              // 私密模式或存储禁用时仅保留本次会话内选择。
+            }
             updateSidebarUI();
           },
         },
@@ -1026,6 +1553,23 @@ export function createMobileApp(options = {}) {
     refs.sidebar.appendChild(head);
 
     const scroll = el(doc, "div", { class: "sidebar-scroll" });
+    refs.sidebarNewAgyButton = el(doc, "button", {
+      class: "sidebar-new-agy",
+      text: "+ 新建会话",
+      attrs: {
+        type: "button",
+        "data-action": "new-agy-session",
+        "aria-label": "新建 AG CLI 会话",
+      },
+      props: { hidden: true },
+      on: {
+        click: () => {
+          closeSidebar();
+          openAgyNewSessionDialog();
+        },
+      },
+    });
+    scroll.appendChild(refs.sidebarNewAgyButton);
     refs.sidebarGroups = el(doc, "div", { class: "inbox-groups" });
     scroll.appendChild(refs.sidebarGroups);
     refs.sidebar.appendChild(scroll);
@@ -1329,7 +1873,7 @@ export function createMobileApp(options = {}) {
     if (refs.sidebarRefreshButton) {
       refs.sidebarRefreshButton.disabled = state.sidebarRefreshing;
     }
-    const activeFilter = state.inboxFilter === "codex" ? "codex" : "antigravity";
+    const activeFilter = normalizeInboxFilter(state.inboxFilter) || "antigravity";
     if (state.inboxFilter !== activeFilter) {
       state.inboxFilter = activeFilter;
     }
@@ -1342,6 +1886,10 @@ export function createMobileApp(options = {}) {
       const count = pendingByKind[key] || 0;
       badge.textContent = count > 0 ? String(count) : "";
       badge.hidden = count === 0;
+    }
+    if (refs.sidebarNewAgyButton) {
+      refs.sidebarNewAgyButton.hidden = activeFilter !== "agy";
+      refs.sidebarNewAgyButton.disabled = !state.paired;
     }
     if (refs.sidebarSearchInput.value !== state.inboxQuery) {
       refs.sidebarSearchInput.value = state.inboxQuery || "";
@@ -1809,6 +2357,9 @@ export function createMobileApp(options = {}) {
 
   function inboxKindLabel(kind) {
     const normalized = String(kind || "").toLowerCase();
+    if (normalized === "agy") {
+      return "AG CLI";
+    }
     if (normalized === "codex") {
       return "Codex";
     }
@@ -1931,6 +2482,7 @@ export function createMobileApp(options = {}) {
         return;
       }
       state.inbox = normalizeInbox(payload);
+      reconcileInitialInboxFilter(state.inbox);
       state.inboxLoaded = true;
       state.inboxError = "";
       state.sidebarRefreshing = false;
@@ -1948,6 +2500,273 @@ export function createMobileApp(options = {}) {
     } finally {
       if (sidebarInboxAbort === controller) {
         sidebarInboxAbort = null;
+      }
+    }
+  }
+
+  function reconcileInitialInboxFilter(inbox) {
+    if (state.inboxFilterPinned || state.inboxFilterInitialized) {
+      state.inboxFilterInitialized = true;
+      return;
+    }
+    const items = Array.isArray(inbox && inbox.items) ? inbox.items : [];
+    const agyItems = items.some(
+      (item) => item && String(item.kind || "").toLowerCase() === "agy",
+    );
+    const agySource =
+      inbox && inbox.sources && typeof inbox.sources === "object"
+        ? inbox.sources.agy
+        : null;
+    const agyAvailable = Boolean(
+      agySource &&
+        agySource.available !== false &&
+        String(agySource.status || "").toLowerCase() !== "unavailable",
+    );
+    if (agyItems || agyAvailable) {
+      state.inboxFilter = "agy";
+      state.inboxFilterInitialized = true;
+      return;
+    }
+    const fallback = ["antigravity", "codex"].find((kind) =>
+      items.some((item) => item && String(item.kind || "").toLowerCase() === kind),
+    );
+    state.inboxFilter = fallback || "antigravity";
+    state.inboxFilterInitialized = true;
+  }
+
+  function initialAgyNewSessionState() {
+    return {
+      open: false,
+      loading: false,
+      error: "",
+      workspaces: [],
+      path: "",
+      creating: false,
+      createError: "",
+    };
+  }
+
+  function abortAgyNewSession() {
+    agyNewSessionSeq += 1;
+    if (agyNewSessionAbort) {
+      try {
+        agyNewSessionAbort.abort();
+      } catch {
+        // 忽略已完成的创建/目录请求。
+      }
+      agyNewSessionAbort = null;
+    }
+  }
+
+  function renderAgyNewSession() {
+    const dialogRefs = refs.dialogs && refs.dialogs.agySession;
+    if (!dialogRefs || !state.agyNewSession.open) {
+      return;
+    }
+    const sheet = state.agyNewSession;
+    dialogRefs.loading.hidden = !sheet.loading;
+    dialogRefs.error.textContent = sheet.error || "";
+    dialogRefs.error.hidden = !sheet.error;
+    dialogRefs.createError.textContent = sheet.createError || "";
+    dialogRefs.createError.hidden = !sheet.createError;
+    if (dialogRefs.pathInput.value !== sheet.path) {
+      dialogRefs.pathInput.value = sheet.path || "";
+    }
+    dialogRefs.pathInput.disabled = Boolean(sheet.creating);
+    dialogRefs.submitButton.disabled = Boolean(sheet.creating);
+    dialogRefs.submitButton.textContent = sheet.creating ? "正在创建…" : "新建并进入";
+    const nodes = [];
+    for (const candidate of Array.isArray(sheet.workspaces) ? sheet.workspaces : []) {
+      if (!candidate || typeof candidate !== "object") {
+        continue;
+      }
+      const path = String(candidate.path || "").trim();
+      if (!path) {
+        continue;
+      }
+      const name = String(candidate.name || "").trim() || path.split(/[\\/]/).filter(Boolean).pop() || path;
+      const option = el(
+        doc,
+        "button",
+        {
+          class: "agy-workspace-option",
+          attrs: {
+            type: "button",
+            "data-workspace-path": path,
+            "aria-label": `新建会话：${name}`,
+          },
+          props: { disabled: Boolean(sheet.creating) },
+          on: { click: () => void submitAgyNewSession(path) },
+        },
+        [
+          el(doc, "span", { class: "agy-workspace-name", text: name }),
+          el(doc, "span", { class: "agy-workspace-path", text: path }),
+        ],
+      );
+      nodes.push(option);
+    }
+    if (!sheet.loading && !sheet.error && nodes.length === 0) {
+      nodes.push(
+        el(doc, "p", {
+          class: "empty-hint",
+          text: "暂无可选项目目录，请手动输入项目路径",
+        }),
+      );
+    }
+    replaceChildren(doc, dialogRefs.list, nodes);
+  }
+
+  function handleAgyNewSessionDialogClosed() {
+    abortAgyNewSession();
+    state.agyNewSession = initialAgyNewSessionState();
+  }
+
+  function openAgyNewSessionDialog() {
+    if (disposed || !state.paired || !refs.dialogs || !refs.dialogs.agySession) {
+      return;
+    }
+    abortAgyNewSession();
+    state.agyNewSession = {
+      ...initialAgyNewSessionState(),
+      open: true,
+      loading: true,
+    };
+    renderAgyNewSession();
+    showDialog(refs.dialogs.agySession.dialog);
+    void loadAgyNewSessionWorkspaces();
+  }
+
+  async function loadAgyNewSessionWorkspaces() {
+    abortAgyNewSession();
+    const seq = agyNewSessionSeq;
+    const controller = new AbortController();
+    agyNewSessionAbort = controller;
+    state.agyNewSession = {
+      ...state.agyNewSession,
+      open: true,
+      loading: true,
+      error: "",
+      workspaces: [],
+    };
+    renderAgyNewSession();
+    try {
+      const payload = await client.request("/mobile/v1/agy/workspaces", {
+        signal: controller.signal,
+      });
+      if (
+        controller.signal.aborted ||
+        seq !== agyNewSessionSeq ||
+        !state.agyNewSession.open ||
+        disposed
+      ) {
+        return;
+      }
+      const workspaces =
+        payload && Array.isArray(payload.workspaces) ? payload.workspaces : [];
+      state.agyNewSession = {
+        ...state.agyNewSession,
+        loading: false,
+        error: "",
+        workspaces,
+      };
+      renderAgyNewSession();
+    } catch (error) {
+      if (
+        controller.signal.aborted ||
+        seq !== agyNewSessionSeq ||
+        !state.agyNewSession.open ||
+        disposed
+      ) {
+        return;
+      }
+      state.agyNewSession = {
+        ...state.agyNewSession,
+        loading: false,
+        error: error && error.status === 401 ? "" : mapApiError(error),
+      };
+      renderAgyNewSession();
+    } finally {
+      if (agyNewSessionAbort === controller) {
+        agyNewSessionAbort = null;
+      }
+    }
+  }
+
+  async function submitAgyNewSession(rawPath) {
+    if (disposed || !state.paired || state.agyNewSession.creating) {
+      return;
+    }
+    const workspace = String(rawPath ?? state.agyNewSession.path ?? "").trim();
+    if (!workspace) {
+      state.agyNewSession = {
+        ...state.agyNewSession,
+        createError: "请输入项目路径",
+      };
+      renderAgyNewSession();
+      return;
+    }
+    abortAgyNewSession();
+    const seq = agyNewSessionSeq;
+    const controller = new AbortController();
+    agyNewSessionAbort = controller;
+    state.agyNewSession = {
+      ...state.agyNewSession,
+      path: workspace,
+      creating: true,
+      createError: "",
+    };
+    renderAgyNewSession();
+    try {
+      const payload = await client.request("/mobile/v1/agy/sessions", {
+        method: "POST",
+        body: { workspace },
+        signal: controller.signal,
+      });
+      if (
+        controller.signal.aborted ||
+        seq !== agyNewSessionSeq ||
+        !state.agyNewSession.open ||
+        disposed
+      ) {
+        return;
+      }
+      const kind = normalizeInboxFilter(payload && payload.kind) || "agy";
+      const sessionId = String((payload && (payload.id || payload.sessionId)) || "").trim();
+      if (!sessionId) {
+        state.agyNewSession = {
+          ...state.agyNewSession,
+          creating: false,
+          createError: "新建会话响应缺少会话 ID",
+        };
+        renderAgyNewSession();
+        return;
+      }
+      state.agyNewSession = { ...initialAgyNewSessionState(), open: false };
+      const dialog = refs.dialogs && refs.dialogs.agySession && refs.dialogs.agySession.dialog;
+      if (dialog && dialog.open) {
+        closeDialog(dialog);
+      } else {
+        handleAgyNewSessionDialogClosed();
+      }
+      openSession(kind, sessionId);
+    } catch (error) {
+      if (
+        controller.signal.aborted ||
+        seq !== agyNewSessionSeq ||
+        !state.agyNewSession.open ||
+        disposed
+      ) {
+        return;
+      }
+      state.agyNewSession = {
+        ...state.agyNewSession,
+        creating: false,
+        createError: error && error.status === 401 ? "" : mapApiError(error),
+      };
+      renderAgyNewSession();
+    } finally {
+      if (agyNewSessionAbort === controller) {
+        agyNewSessionAbort = null;
       }
     }
   }
@@ -1991,15 +2810,31 @@ export function createMobileApp(options = {}) {
   function handleInboxPayload(payload) {
     state.inboxLoaded = true;
     state.inbox = normalizeInbox(payload);
+    reconcileInitialInboxFilter(state.inbox);
     state.inboxError = "";
     updateSidebarUI();
     updateInboxStageUI();
     if (state.autoOpenSession && state.screen === "inbox") {
       state.autoOpenSession = false;
-      const target = pickInitialSession(state.inbox);
+      let target = null;
+      if (state.inboxFilterPinned || state.inboxFilter === "agy") {
+        const preferred = normalizeInboxFilter(state.inboxFilter);
+        if (preferred) {
+          target = pickInitialSession({
+            ...state.inbox,
+            items: (state.inbox.items || []).filter(
+              (item) => item && String(item.kind || "").toLowerCase() === preferred,
+            ),
+          });
+        }
+      }
+      if (!target) {
+        target = pickInitialSession(state.inbox);
+      }
       if (target && target.kind && target.id) {
         state.inboxFilter =
-          String(target.kind).toLowerCase() === "codex" ? "codex" : "antigravity";
+          normalizeInboxFilter(target.kind) || state.inboxFilter || "antigravity";
+        state.inboxFilterInitialized = true;
         openSession(target.kind, target.id);
       }
     }
@@ -2232,8 +3067,18 @@ export function createMobileApp(options = {}) {
     heading.appendChild(meta);
     const related = el(doc, "div", { class: "session-related" });
     const topSide = el(doc, "div", { class: "session-top-side" });
+    const sessionMoreButton = el(doc, "button", {
+      class: "ghost-button session-more-button",
+      attrs: {
+        type: "button",
+        "data-action": "open-menu",
+        "aria-label": "更多操作",
+      },
+      on: { click: () => openMenuDialog() },
+    }, [svgIcon(doc, "dots", { size: 18 })]);
     topSide.appendChild(stateBadge);
     topSide.appendChild(related);
+    topSide.appendChild(sessionMoreButton);
     top.appendChild(sidebarToggle.button);
     top.appendChild(heading);
     top.appendChild(topSide);
@@ -2565,6 +3410,19 @@ export function createMobileApp(options = {}) {
       session && session.capabilities
         ? session.capabilities
         : state.capabilities;
+    if (state.sessionKind === "agy") {
+      const rawState = String((session && session.state) || "").toLowerCase();
+      const liveActive = Boolean(
+        state.sessionLiveTurn && state.sessionLiveTurn.active,
+      );
+      return Boolean(
+        session &&
+          caps &&
+          caps.interrupt &&
+          (rawState === "running" || rawState === "cancelling" || liveActive) &&
+          !state.interruptBusy,
+      );
+    }
     return Boolean(
       session &&
         state.sessionKind === "codex" &&
@@ -3244,20 +4102,31 @@ export function createMobileApp(options = {}) {
     }
     const session = state.session || {};
     const locked = Boolean(session.awaitDesktop || session.attention === "await_desktop");
-    screenRefs.composerInput.disabled = locked;
-    screenRefs.composerInput.placeholder = locked ? "等待桌面端处理，输入已锁定" : "输入消息…";
     const hasText = Boolean(String(state.composerText || "").trim());
     const rawState = String(session.state || "").toLowerCase();
     const caps = session.capabilities || state.capabilities || {};
     const liveActive = Boolean(state.sessionLiveTurn && state.sessionLiveTurn.active);
     const running = liveActive || rawState === "running" || rawState === "cancelling";
     const isCodex = state.sessionKind === "codex";
-    const canStop = isCodex && Boolean(caps.interrupt) && Boolean(session.activeTurnId);
+    const isAgy = state.sessionKind === "agy";
+    const agyRunning = isAgy && running;
+    const canStopCodex = isCodex && Boolean(caps.interrupt) && Boolean(session.activeTurnId);
+    const canStopAgy = agyRunning && Boolean(caps.interrupt);
+    screenRefs.composerInput.disabled = locked || (agyRunning && !caps.interrupt);
+    screenRefs.composerInput.placeholder = locked
+      ? "等待桌面端处理，输入已锁定"
+      : agyRunning
+        ? caps.interrupt
+          ? "任务运行中，请先停止后再发送"
+          : "任务运行中，请稍后"
+        : "输入消息…";
     let mode = "send";
     if (isCodex && running && hasText) {
       mode = "steer";
-    } else if (isCodex && running && canStop) {
+    } else if (isCodex && running && canStopCodex) {
       mode = "stop";
+    } else if (isAgy && running) {
+      mode = canStopAgy ? "stop" : "send";
     }
     let action = "send";
     let label = state.composerBusy ? "发送中" : "发送";
@@ -3269,11 +4138,13 @@ export function createMobileApp(options = {}) {
       label = state.interruptBusy ? "正在停止" : "停止";
       icon = "stop";
       className = `composer-send is-stop${state.interruptBusy ? " is-busy" : ""}`;
-      disabled = !canStop || state.interruptBusy;
+      disabled = !(canStopCodex || canStopAgy) || state.interruptBusy;
     } else if (mode === "steer") {
       label = state.composerBusy ? "发送中" : "Steer";
       icon = "steer";
       className = `composer-send is-steer${state.composerBusy ? " busy" : ""}`;
+    } else if (agyRunning) {
+      disabled = true;
     }
     screenRefs.sendButton.disabled = disabled;
     screenRefs.sendButton.setAttribute("data-action", action);
@@ -3609,7 +4480,10 @@ export function createMobileApp(options = {}) {
       attention: session.awaitDesktop ? "await_desktop" : session.attention,
     })}`;
     screenRefs.stateBadge.hidden = !showStateBadge;
-    if (state.sessionKind === "antigravity" && state.features.aiRuns) {
+    if (
+      (state.sessionKind === "antigravity" || state.sessionKind === "agy") &&
+      state.features.aiRuns
+    ) {
       let label = "协作";
       if (state.agRuns.loading) {
         label = "协作 …";
@@ -3653,6 +4527,14 @@ export function createMobileApp(options = {}) {
     updateActivityEarBar();
     updateComposerControls();
     updateScrollBottomButton();
+    if (
+      refs.dialogs &&
+      refs.dialogs.menu &&
+      refs.dialogs.menu.dialog &&
+      refs.dialogs.menu.dialog.open
+    ) {
+      renderMenuAgyConfig();
+    }
   }
 
   function approvalOptionMeta(option) {
@@ -3674,7 +4556,10 @@ export function createMobileApp(options = {}) {
 
   function createInteractionCard(interaction) {
     const interactionId = String(interaction.id || "");
-    const busy = state.interactionBusyId === interactionId;
+    const busy = Boolean(
+      (state.interactionBusyIds && state.interactionBusyIds[interactionId]) ||
+        state.interactionBusyId === interactionId,
+    );
     const card = el(doc, "div", {
       class: "interaction-card",
       attrs: { "data-interaction-id": interactionId, "data-kind": interaction.kind || "" },
@@ -3852,21 +4737,46 @@ export function createMobileApp(options = {}) {
     if (state.interactionBusyId && !alive.has(state.interactionBusyId)) {
       state.interactionBusyId = "";
     }
+    if (state.interactionBusyIds && typeof state.interactionBusyIds === "object") {
+      for (const interactionId of Object.keys(state.interactionBusyIds)) {
+        if (!alive.has(interactionId)) {
+          delete state.interactionBusyIds[interactionId];
+        }
+      }
+    }
   }
 
   async function submitInteraction(interactionId, payload) {
-    if (!state.session || state.interactionBusyId) {
+    if (
+      !state.session ||
+      (state.interactionBusyIds && state.interactionBusyIds[interactionId])
+    ) {
       return;
     }
     const gen = sessionGeneration;
     const key = state.sessionKey;
     const kind = state.sessionKind;
     const id = state.sessionId;
+    state.interactionBusyIds = {
+      ...(state.interactionBusyIds || {}),
+      [interactionId]: true,
+    };
     state.interactionBusyId = interactionId;
     delete state.interactionErrors[interactionId];
     updateInteractionsUI();
     const controller = new AbortController();
     sessionControllers.add(controller);
+    const clearBusy = () => {
+      if (state.interactionBusyIds && state.interactionBusyIds[interactionId]) {
+        const next = { ...state.interactionBusyIds };
+        delete next[interactionId];
+        state.interactionBusyIds = next;
+      }
+      if (state.interactionBusyId === interactionId) {
+        const remaining = Object.keys(state.interactionBusyIds || {});
+        state.interactionBusyId = remaining.length > 0 ? remaining[0] : "";
+      }
+    };
     try {
       await client.request(
         `/mobile/v1/sessions/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/interactions/${encodeURIComponent(interactionId)}`,
@@ -3875,7 +4785,7 @@ export function createMobileApp(options = {}) {
       if (controller.signal.aborted || gen !== sessionGeneration || state.sessionKey !== key) {
         return;
       }
-      state.interactionBusyId = "";
+      clearBusy();
       state.sessionInteractions = state.sessionInteractions.filter(
         (interaction) => String(interaction.id || "") !== interactionId,
       );
@@ -3889,7 +4799,7 @@ export function createMobileApp(options = {}) {
       if (controller.signal.aborted || gen !== sessionGeneration || state.sessionKey !== key) {
         return;
       }
-      state.interactionBusyId = "";
+      clearBusy();
       if (!state.sessionInteractions.some((interaction) => String(interaction.id || "") === interactionId)) {
         pruneInteractionState(state.sessionInteractions);
         if (state.session) {
@@ -3913,6 +4823,9 @@ export function createMobileApp(options = {}) {
       updateInteractionsUI();
       updateSessionUI();
     } finally {
+      if (gen === sessionGeneration && state.sessionKey === key) {
+        clearBusy();
+      }
       sessionControllers.delete(controller);
     }
   }
@@ -4002,7 +4915,52 @@ export function createMobileApp(options = {}) {
         sendSeq,
         linked: false,
       };
-      if (isSteer) {
+      const preexistingAgyUserIndex =
+        state.sessionKind === "agy" && !isSteer
+          ? state.sessionMessages.findIndex(
+              (message) =>
+                message &&
+                message.role === "user" &&
+                String(message.text || "").trim() === text &&
+                (!responseTurnId ||
+                  !message.turnId ||
+                  String(message.turnId) === responseTurnId),
+            )
+          : -1;
+      if (preexistingAgyUserIndex >= 0) {
+        const existing = state.sessionMessages[preexistingAgyUserIndex];
+        const mergedUser = {
+          ...existing,
+          ...userMessage,
+          key: existing.key || userMessage.key,
+          turnId: existing.turnId || responseTurnId,
+        };
+        state.sessionMessages = state.sessionMessages.map((message, index) =>
+          index === preexistingAgyUserIndex ? mergedUser : message,
+        );
+        if (state.sessionLiveTurn && state.sessionLiveTurn.active) {
+          state.sessionLiveTurn.userKey = mergedUser.key;
+          state.sessionLiveTurn.userText = text;
+          if (responseTurnId) {
+            state.sessionLiveTurn.turnId = responseTurnId;
+          }
+        } else {
+          state.sessionLiveTurn = createLiveTurn({
+            turnId: responseTurnId,
+            phase: "accepted",
+            userKey: mergedUser.key,
+            userText: text,
+            anchorAssistantText,
+            anchorAssistantKey,
+            anchorAssistantId,
+            anchorCount,
+            sendSeq,
+          });
+          state.sessionProgress = [];
+          state.sessionProgressErrors = [];
+          state.sessionReply = "";
+        }
+      } else if (isSteer) {
         state.sessionMessages = [...state.sessionMessages, userMessage];
         const live = state.sessionLiveTurn;
         const hint = "已发送补充指令";
@@ -4100,9 +5058,62 @@ export function createMobileApp(options = {}) {
     if (!interactionCanInterrupt(state.session)) {
       return;
     }
+    if (state.sessionKind === "agy") {
+      void performAgyInterrupt();
+      return;
+    }
     state.confirmInterrupt = { open: true, busy: false, error: "" };
     renderInterruptDialog();
     showDialog(refs.dialogs.interrupt.dialog);
+  }
+
+  async function performAgyInterrupt() {
+    const session = state.session;
+    if (!session || state.interruptBusy || !interactionCanInterrupt(session)) {
+      return;
+    }
+    const gen = sessionGeneration;
+    const key = state.sessionKey;
+    const id = state.sessionId;
+    if (!id) {
+      return;
+    }
+    state.interruptBusy = true;
+    state.sessionError = "";
+    updateSessionUI();
+    const controller = new AbortController();
+    sessionControllers.add(controller);
+    try {
+      await client.request(`/mobile/v1/sessions/agy/${encodeURIComponent(id)}/interrupt`, {
+        method: "POST",
+        body: { expectedSessionId: id },
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || gen !== sessionGeneration || state.sessionKey !== key) {
+        return;
+      }
+      if (state.session) {
+        state.session.state = "cancelling";
+      }
+      if (state.sessionLiveTurn && state.sessionLiveTurn.active) {
+        state.sessionLiveTurn.phase = "cancelling";
+      }
+      updateSessionUI();
+    } catch (error) {
+      if (controller.signal.aborted || gen !== sessionGeneration || state.sessionKey !== key) {
+        return;
+      }
+      state.interruptBusy = false;
+      if (!(error && error.status === 401)) {
+        state.sessionError =
+          error && error.code === "turn_changed"
+            ? "当前任务已变化，请刷新会话"
+            : mapApiError(error);
+      }
+      updateSessionUI();
+    } finally {
+      sessionControllers.delete(controller);
+    }
   }
 
   function handleInterruptDialogClosed() {
@@ -4181,17 +5192,34 @@ export function createMobileApp(options = {}) {
     state.sessionSentMessages = [];
     state.composerBusy = false;
     state.interactionBusyId = "";
+    state.interactionBusyIds = {};
     state.interactionSelections = {};
     state.interactionErrors = {};
     state.interruptBusy = false;
-    state.agRuns = { loaded: false, loading: false, error: "", runs: [], activeCount: 0, count: 0 };
+    state.agyNewSession = initialAgyNewSessionState();
+    state.agyConfig = initialAgyConfigState();
+    state.agRuns = {
+      loaded: false,
+      loading: false,
+      loadedFor: "",
+      error: "",
+      runs: [],
+      activeCount: 0,
+      count: 0,
+    };
     state.agDrawer = {
       open: false,
+      expanded: false,
+      tab: "activity",
       selectedKey: "",
       detail: null,
       detailKey: "",
       detailLoading: false,
       detailError: "",
+      diff: null,
+      diffLoading: false,
+      diffError: "",
+      diffTruncated: false,
     };
     state.confirmInterrupt = { open: false, busy: false, error: "" };
     expandedUserMessages.clear();
@@ -4399,6 +5427,12 @@ export function createMobileApp(options = {}) {
       scrollChatToBottom("auto");
     }
     updateScrollBottomButton();
+    if (supportsRelatedRuns()) {
+      const relatedKey = `${state.sessionId}\u0000${String(state.session.workspace || "").trim()}`;
+      if (state.agRuns.loadedFor !== relatedKey && !state.agRuns.loading) {
+        void loadRelatedRuns(state.sessionId, sessionGeneration);
+      }
+    }
   }
 
   function isCurrentSession(gen, key) {
@@ -4837,6 +5871,11 @@ export function createMobileApp(options = {}) {
         if (state.interactionBusyId === interactionId) {
           state.interactionBusyId = "";
         }
+        if (state.interactionBusyIds && state.interactionBusyIds[interactionId]) {
+          const nextBusy = { ...state.interactionBusyIds };
+          delete nextBusy[interactionId];
+          state.interactionBusyIds = nextBusy;
+        }
         pruneInteractionState(state.sessionInteractions);
         if (state.session) {
           state.session.attention = recomputeSessionAttention(state.session);
@@ -4870,36 +5909,77 @@ export function createMobileApp(options = {}) {
     });
   }
 
+  function supportsRelatedRuns() {
+    const kind = state.sessionKind;
+    return (
+      state.screen === "session" &&
+      (kind === "antigravity" || kind === "agy") &&
+      Boolean(state.features.aiRuns)
+    );
+  }
+
+  function relatedRunsUrl(selectedRunKey = "") {
+    const params = [`conversationId=${encodeURIComponent(state.sessionId)}`];
+    const workspace = String((state.session && state.session.workspace) || "").trim();
+    if (workspace) {
+      params.push(`workspace=${encodeURIComponent(workspace)}`);
+    }
+    if (selectedRunKey) {
+      params.push(`selectedRunKey=${encodeURIComponent(selectedRunKey)}`);
+    }
+    return `/mobile/v1/runs?${params.join("&")}`;
+  }
+
+  function pickAgDrawerRunKey(runs) {
+    const list = Array.isArray(runs) ? runs.filter((run) => run && run.key) : [];
+    if (list.length === 0) {
+      return "";
+    }
+    const running = list.find((run) => run.running);
+    if (running) {
+      return running.key;
+    }
+    let latest = list[0];
+    let latestStamp = Date.parse(String(latest.updatedAt || "")) || 0;
+    for (const run of list.slice(1)) {
+      const stamp = Date.parse(String(run.updatedAt || "")) || 0;
+      if (stamp > latestStamp) {
+        latest = run;
+        latestStamp = stamp;
+      }
+    }
+    return latest.key;
+  }
+
   async function loadRelatedRuns(sessionId, gen) {
     if (
-      state.screen !== "session" ||
+      !supportsRelatedRuns() ||
       gen !== sessionGeneration ||
-      state.sessionKind !== "antigravity" ||
-      !state.features.aiRuns
+      state.sessionId !== sessionId
     ) {
       return;
     }
-    state.agRuns = { ...state.agRuns, loading: true, error: "" };
+    const relatedKey = `${sessionId}\u0000${String(state.session && state.session.workspace || "").trim()}`;
+    state.agRuns = { ...state.agRuns, loading: true, error: "", loadedFor: relatedKey };
     updateSessionUI();
     renderAgDrawer();
     const controller = new AbortController();
     sessionControllers.add(controller);
     try {
-      const payload = await client.request(
-        `/mobile/v1/runs?scope=global&conversationId=${encodeURIComponent(sessionId)}`,
-        { signal: controller.signal },
-      );
+      const payload = await client.request(relatedRunsUrl(), {
+        signal: controller.signal,
+      });
       if (
         controller.signal.aborted ||
         gen !== sessionGeneration ||
-        state.screen !== "session" ||
-        state.sessionKind !== "antigravity" ||
+        !supportsRelatedRuns() ||
         state.sessionId !== sessionId
       ) {
         return;
       }
       const summary = relatedRunsSummary(payload);
       state.agRuns = {
+        ...state.agRuns,
         loaded: true,
         loading: false,
         error: "",
@@ -4908,16 +5988,23 @@ export function createMobileApp(options = {}) {
         count: summary.count,
       };
       if (state.agDrawer.open) {
-        const stillExists = summary.runs.some((run) => run.key === state.agDrawer.selectedKey);
+        const stillExists =
+          state.agDrawer.selectedKey &&
+          summary.runs.some((run) => run.key === state.agDrawer.selectedKey);
         if (!stillExists) {
           abortAgDetail();
+          abortAgDiff();
           state.agDrawer = {
             ...state.agDrawer,
-            selectedKey: summary.runs[0] ? summary.runs[0].key : "",
+            selectedKey: pickAgDrawerRunKey(summary.runs),
             detail: null,
             detailKey: "",
             detailLoading: false,
             detailError: "",
+            diff: null,
+            diffLoading: false,
+            diffError: "",
+            diffTruncated: false,
           };
         }
       }
@@ -4932,7 +6019,11 @@ export function createMobileApp(options = {}) {
         void loadAgRunDetail(state.agDrawer.selectedKey);
       }
     } catch (error) {
-      if (controller.signal.aborted || gen !== sessionGeneration || state.sessionId !== sessionId) {
+      if (
+        controller.signal.aborted ||
+        gen !== sessionGeneration ||
+        state.sessionId !== sessionId
+      ) {
         return;
       }
       if (error && error.status === 401) {
@@ -4947,11 +6038,7 @@ export function createMobileApp(options = {}) {
   }
 
   function reloadRelatedRuns() {
-    if (
-      state.screen !== "session" ||
-      state.sessionKind !== "antigravity" ||
-      !state.features.aiRuns
-    ) {
+    if (!supportsRelatedRuns()) {
       return;
     }
     void loadRelatedRuns(state.sessionId, sessionGeneration);
@@ -4966,6 +6053,18 @@ export function createMobileApp(options = {}) {
         // 忽略已完成的详情请求。
       }
       agDetailAbort = null;
+    }
+  }
+
+  function abortAgDiff() {
+    agDiffSeq += 1;
+    if (agDiffAbort) {
+      try {
+        agDiffAbort.abort();
+      } catch {
+        // 忽略已完成的 AG Diff 请求。
+      }
+      agDiffAbort = null;
     }
   }
 
@@ -5025,9 +6124,7 @@ export function createMobileApp(options = {}) {
     const key = String(runKey || "").trim();
     if (
       !key ||
-      state.screen !== "session" ||
-      state.sessionKind !== "antigravity" ||
-      !state.features.aiRuns ||
+      !supportsRelatedRuns() ||
       !state.agDrawer.open
     ) {
       return;
@@ -5048,15 +6145,14 @@ export function createMobileApp(options = {}) {
     renderAgDrawer();
     try {
       const payload = await client.request(
-        `/mobile/v1/runs?scope=global&conversationId=${encodeURIComponent(sessionId)}&selectedRunKey=${encodeURIComponent(key)}`,
+        relatedRunsUrl(key),
         { signal: controller.signal },
       );
       if (
         seq !== agDetailSeq ||
         controller.signal.aborted ||
         gen !== sessionGeneration ||
-        state.screen !== "session" ||
-        state.sessionKind !== "antigravity" ||
+        !supportsRelatedRuns() ||
         state.sessionId !== sessionId ||
         !state.agDrawer.open ||
         state.agDrawer.selectedKey !== key
@@ -5079,8 +6175,7 @@ export function createMobileApp(options = {}) {
         seq !== agDetailSeq ||
         controller.signal.aborted ||
         gen !== sessionGeneration ||
-        state.screen !== "session" ||
-        state.sessionKind !== "antigravity" ||
+        !supportsRelatedRuns() ||
         state.sessionId !== sessionId ||
         state.agDrawer.selectedKey !== key
       ) {
@@ -5109,14 +6204,28 @@ export function createMobileApp(options = {}) {
   }
 
   function openAgDrawer() {
-    const firstKey = state.agRuns.runs && state.agRuns.runs[0] ? state.agRuns.runs[0].key : "";
+    abortAgDetail();
+    abortAgDiff();
+    const runs = Array.isArray(state.agRuns.runs) ? state.agRuns.runs : [];
+    const existingKey =
+      state.agDrawer.selectedKey &&
+      runs.some((run) => run && run.key === state.agDrawer.selectedKey)
+        ? state.agDrawer.selectedKey
+        : "";
+    const selectedKey = existingKey || pickAgDrawerRunKey(runs);
     state.agDrawer = {
       open: true,
-      selectedKey: state.agDrawer.selectedKey || firstKey,
+      expanded: false,
+      tab: "activity",
+      selectedKey,
       detail: null,
       detailKey: "",
       detailLoading: false,
       detailError: "",
+      diff: null,
+      diffLoading: false,
+      diffError: "",
+      diffTruncated: false,
     };
     renderAgDrawer();
     showDialog(refs.dialogs.ag.dialog);
@@ -5127,14 +6236,135 @@ export function createMobileApp(options = {}) {
 
   function handleAgDialogClosed() {
     abortAgDetail();
+    abortAgDiff();
     state.agDrawer = {
-      ...state.agDrawer,
       open: false,
+      expanded: false,
+      tab: "activity",
+      selectedKey: "",
       detail: null,
       detailKey: "",
       detailLoading: false,
       detailError: "",
+      diff: null,
+      diffLoading: false,
+      diffError: "",
+      diffTruncated: false,
     };
+  }
+
+  function selectAgDrawerRun(key) {
+    const target = String(key || "").trim();
+    if (!target || !state.agDrawer.open) {
+      return;
+    }
+    if (target === state.agDrawer.selectedKey) {
+      state.agDrawer = { ...state.agDrawer, expanded: false };
+      renderAgDrawer();
+      return;
+    }
+    abortAgDetail();
+    abortAgDiff();
+    state.agDrawer = {
+      ...state.agDrawer,
+      selectedKey: target,
+      expanded: false,
+      detail: null,
+      detailKey: "",
+      detailLoading: false,
+      detailError: "",
+      diff: null,
+      diffLoading: false,
+      diffError: "",
+      diffTruncated: false,
+    };
+    renderAgDrawer();
+    void loadAgRunDetail(target);
+    if (state.agDrawer.tab === "diff") {
+      void loadAgDiff();
+    }
+  }
+
+  function selectAgDrawerTab(tab) {
+    if (!state.agDrawer.open || state.agDrawer.tab === tab) {
+      return;
+    }
+    state.agDrawer = { ...state.agDrawer, tab };
+    renderAgDrawer();
+    if (tab === "diff" && !state.agDrawer.diff && !state.agDrawer.diffLoading) {
+      void loadAgDiff();
+    }
+  }
+
+  async function loadAgDiff() {
+    if (!supportsRelatedRuns() || !state.agDrawer.open || !state.agDrawer.selectedKey) {
+      return;
+    }
+    abortAgDiff();
+    const seq = agDiffSeq;
+    const gen = sessionGeneration;
+    const sessionId = state.sessionId;
+    const key = state.agDrawer.selectedKey;
+    const controller = new AbortController();
+    agDiffAbort = controller;
+    sessionControllers.add(controller);
+    state.agDrawer = { ...state.agDrawer, diffLoading: true, diffError: "" };
+    renderAgDrawer();
+    try {
+      const payload = await client.request(
+        `/mobile/v1/runs/${encodeURIComponent(key)}/diff`,
+        { signal: controller.signal },
+      );
+      if (
+        seq !== agDiffSeq ||
+        controller.signal.aborted ||
+        gen !== sessionGeneration ||
+        !supportsRelatedRuns() ||
+        state.sessionId !== sessionId ||
+        !state.agDrawer.open ||
+        state.agDrawer.selectedKey !== key
+      ) {
+        return;
+      }
+      state.agDrawer = {
+        ...state.agDrawer,
+        diff: payload,
+        diffLoading: false,
+        diffError: "",
+        diffTruncated: Boolean(payload && payload.truncated),
+      };
+      renderAgDrawer();
+    } catch (error) {
+      if (
+        seq !== agDiffSeq ||
+        controller.signal.aborted ||
+        gen !== sessionGeneration ||
+        !supportsRelatedRuns() ||
+        state.sessionId !== sessionId ||
+        !state.agDrawer.open ||
+        state.agDrawer.selectedKey !== key
+      ) {
+        return;
+      }
+      if (error && error.status === 401) {
+        return;
+      }
+      const message =
+        error && error.status === 404 && error.code === "run_not_found"
+          ? "任务已失效，请刷新列表"
+          : mapApiError(error);
+      state.agDrawer = {
+        ...state.agDrawer,
+        diffLoading: false,
+        diffError: message,
+      };
+      renderAgDrawer();
+    } finally {
+      sessionControllers.delete(controller);
+      if (agDiffAbort === controller) {
+        agDiffAbort = null;
+      }
+    }
   }
 
   function renderAgDrawer() {
@@ -5159,90 +6389,211 @@ export function createMobileApp(options = {}) {
       nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无关联协作任务" }));
     } else {
       const runs = state.agRuns.runs;
-      if (!state.agDrawer.selectedKey) {
-        state.agDrawer.selectedKey = runs[0].key;
+      if (!state.agDrawer.selectedKey || !runs.some((run) => run.key === state.agDrawer.selectedKey)) {
+        state.agDrawer = {
+          ...state.agDrawer,
+          selectedKey: pickAgDrawerRunKey(runs),
+        };
       }
-      const list = el(doc, "div", { class: "ag-run-list" });
-      for (const run of runs) {
-        const selected = run.key === state.agDrawer.selectedKey;
-        const button = el(doc, "button", {
-          class: `ag-run-button${selected ? " selected" : ""}`,
-          attrs: { type: "button", "data-run-key": run.key },
-          on: {
-            click: () => {
-              abortAgDetail();
-              state.agDrawer = {
-                ...state.agDrawer,
-                selectedKey: run.key,
-                detail: null,
-                detailKey: "",
-                detailLoading: false,
-                detailError: "",
-              };
-              renderAgDrawer();
-              void loadAgRunDetail(run.key);
-            },
-          },
-        });
-        button.appendChild(el(doc, "span", { class: "run-title", text: run.title || run.key }));
-        button.appendChild(el(doc, "span", { class: "run-meta", text: runMetaText(run) }));
-        list.appendChild(button);
-      }
-      nodes.push(list);
       const summaryRun = runs.find((run) => run.key === state.agDrawer.selectedKey) || runs[0];
       const detailRun =
         state.agDrawer.detail && state.agDrawer.detailKey === state.agDrawer.selectedKey
           ? state.agDrawer.detail
           : null;
       const selectedRun = detailRun || summaryRun;
-      if (selectedRun) {
-        const detail = el(doc, "div", { class: "surface-block" });
-        detail.appendChild(el(doc, "h3", { class: "section-title", text: selectedRun.title || selectedRun.key }));
-        const metaText = runMetaText(selectedRun);
-        if (metaText) {
-          detail.appendChild(el(doc, "div", { class: "run-meta", text: metaText }));
+      const expanded = Boolean(state.agDrawer.expanded);
+      const pickerStatus = el(doc, "span", {
+        class: `ag-picker-status${selectedRun && selectedRun.running ? " running" : " idle"}`,
+        attrs: {
+          "aria-label": selectedRun && selectedRun.running ? "运行中" : "空闲",
+        },
+      });
+      pickerStatus.appendChild(
+        selectedRun && selectedRun.running
+          ? el(doc, "span", { class: "pulse-dot" })
+          : el(doc, "span", { class: "idle-dot" }),
+      );
+      const pickerMain = el(doc, "span", { class: "ag-run-picker-main" });
+      pickerMain.appendChild(
+        el(doc, "span", {
+          class: "ag-run-picker-title",
+          text: (selectedRun && (selectedRun.title || selectedRun.key)) || "未选择任务",
+        }),
+      );
+      pickerMain.appendChild(
+        el(doc, "span", {
+          class: "ag-run-picker-meta",
+          text: selectedRun ? runMetaText(selectedRun) : "",
+        }),
+      );
+      const pickerSide = el(doc, "span", { class: "ag-run-picker-side" });
+      pickerSide.appendChild(
+        el(doc, "span", { class: "ag-run-picker-count", text: `共 ${runs.length} 条` }),
+      );
+      const pickerChevron = el(doc, "span", { class: "ag-run-picker-chevron" });
+      pickerChevron.appendChild(svgIcon(doc, "chevron-down", { size: 16 }));
+      pickerSide.appendChild(pickerChevron);
+      const picker = el(
+        doc,
+        "button",
+        {
+          class: `ag-run-picker${expanded ? " expanded" : ""}`,
+          attrs: {
+            type: "button",
+            "data-action": "toggle-ag-run-picker",
+            "aria-expanded": expanded ? "true" : "false",
+          },
+          on: {
+            click: () => {
+              state.agDrawer = { ...state.agDrawer, expanded: !expanded };
+              renderAgDrawer();
+            },
+          },
+        },
+        [pickerStatus, pickerMain, pickerSide],
+      );
+      nodes.push(picker);
+      if (expanded) {
+        const menu = el(doc, "div", { class: "ag-run-menu" });
+        for (const run of runs) {
+          const selected = run.key === state.agDrawer.selectedKey;
+          const option = el(
+            doc,
+            "button",
+            {
+              class: `ag-run-option${selected ? " selected" : ""}`,
+              attrs: { type: "button", "data-run-key": run.key },
+              on: { click: () => selectAgDrawerRun(run.key) },
+            },
+            [
+              el(doc, "span", {
+                class: `ag-picker-status${run.running ? " running" : " idle"}`,
+              }, [
+                run.running
+                  ? el(doc, "span", { class: "pulse-dot" })
+                  : el(doc, "span", { class: "idle-dot" }),
+              ]),
+              el(doc, "span", { class: "ag-run-option-main" }, [
+                el(doc, "span", {
+                  class: "ag-run-option-title",
+                  text: run.title || run.key,
+                }),
+                el(doc, "span", { class: "ag-run-option-meta", text: runMetaText(run) }),
+              ]),
+            ],
+          );
+          menu.appendChild(option);
         }
-        if (state.agDrawer.detailLoading) {
-          detail.appendChild(el(doc, "p", { class: "empty-hint", text: "正在加载详情…" }));
-        } else if (state.agDrawer.detailError) {
-          detail.appendChild(el(doc, "div", { class: "error-banner", text: state.agDrawer.detailError }));
-        }
-        const timeline = runTimeline(selectedRun);
-        const completion = selectedRun.completion || {};
-        if (selectedRun.briefing) {
-          detail.appendChild(el(doc, "h3", { class: "section-title", text: "简报" }));
-          detail.appendChild(renderMarkdown(doc, selectedRun.briefing));
-        }
-        if (timeline.length > 0) {
-          detail.appendChild(el(doc, "h3", { class: "section-title", text: "动态" }));
-          for (const item of timeline) {
-            detail.appendChild(el(doc, "div", { class: "detail-note", text: item.text }));
+        nodes.push(menu);
+      }
+      const tabs = el(doc, "div", {
+        class: "run-tabs",
+        attrs: { role: "tablist" },
+      });
+      for (const [key, label] of [
+        ["activity", "进度"],
+        ["briefing", "简报"],
+        ["conclusion", "结论"],
+        ["diff", "Diff"],
+      ]) {
+        const active = state.agDrawer.tab === key;
+        tabs.appendChild(
+          el(doc, "button", {
+            class: `run-tab${active ? " active" : ""}`,
+            text: label,
+            attrs: {
+              type: "button",
+              role: "tab",
+              "data-ag-drawer-tab": key,
+              "aria-selected": active ? "true" : "false",
+            },
+            on: { click: () => selectAgDrawerTab(key) },
+          }),
+        );
+      }
+      nodes.push(tabs);
+      if (state.agDrawer.detailLoading) {
+        nodes.push(el(doc, "p", { class: "empty-hint", text: "正在加载详情…" }));
+      } else if (state.agDrawer.detailError) {
+        nodes.push(
+          el(doc, "div", { class: "error-banner", text: state.agDrawer.detailError }),
+        );
+      } else if (selectedRun) {
+        if (state.agDrawer.tab === "activity") {
+          const timeline = runTimeline(selectedRun);
+          if (timeline.length > 0) {
+            for (const item of timeline) {
+              const block = el(doc, "div", { class: "surface-block ag-timeline-step" });
+              if (item.time) {
+                block.appendChild(
+                  el(doc, "span", {
+                    class: "run-meta",
+                    text: formatUpdatedAt(item.time) || String(item.time),
+                  }),
+                );
+              }
+              block.appendChild(el(doc, "div", { class: "detail-note", text: item.text }));
+              nodes.push(block);
+            }
+          } else {
+            nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无进度" }));
+          }
+        } else if (state.agDrawer.tab === "briefing") {
+          if (selectedRun.briefing) {
+            nodes.push(renderMarkdown(doc, selectedRun.briefing));
+          } else {
+            nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无简报" }));
+          }
+        } else if (state.agDrawer.tab === "conclusion") {
+          const completion = selectedRun.completion || {};
+          if (completion.title || completion.summary || selectedRun.conclusion) {
+            if (completion.title) {
+              nodes.push(
+                el(doc, "div", { class: "section-title", text: completion.title }),
+              );
+            }
+            if (completion.summary) {
+              nodes.push(renderMarkdown(doc, completion.summary));
+            }
+            if (selectedRun.conclusion && selectedRun.conclusion !== completion.summary) {
+              nodes.push(renderMarkdown(doc, selectedRun.conclusion));
+            }
+          } else {
+            nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无结论" }));
+          }
+        } else if (state.agDrawer.tab === "diff") {
+          const actions = el(doc, "div", { class: "detail-actions" });
+          actions.appendChild(
+            el(doc, "span", { class: "section-title", text: "按需改动 Diff" }),
+          );
+          actions.appendChild(
+            el(doc, "button", {
+              class: "secondary-button",
+              text: "刷新",
+              attrs: { type: "button", "data-action": "refresh-ag-diff" },
+              on: { click: () => void loadAgDiff() },
+            }),
+          );
+          nodes.push(actions);
+          if (state.agDrawer.diffLoading) {
+            nodes.push(el(doc, "p", { class: "empty-hint", text: "正在加载 Diff…" }));
+          } else if (state.agDrawer.diffError) {
+            nodes.push(
+              el(doc, "div", { class: "error-banner", text: state.agDrawer.diffError }),
+            );
+          } else if (state.agDrawer.diff) {
+            nodes.push(renderDiff(doc, state.agDrawer.diff));
+          } else {
+            nodes.push(
+              el(doc, "p", {
+                class: "empty-hint",
+                text: "尚未加载 Diff，请点击刷新",
+              }),
+            );
           }
         }
-        if (completion.title || completion.summary || selectedRun.conclusion) {
-          detail.appendChild(el(doc, "h3", { class: "section-title", text: "结论" }));
-          if (completion.title) {
-            detail.appendChild(el(doc, "div", { class: "section-title", text: completion.title }));
-          }
-          if (completion.summary) {
-            detail.appendChild(renderMarkdown(doc, completion.summary));
-          }
-          if (selectedRun.conclusion && selectedRun.conclusion !== completion.summary) {
-            detail.appendChild(renderMarkdown(doc, selectedRun.conclusion));
-          }
-        }
-        if (
-          !selectedRun.briefing &&
-          !completion.title &&
-          !completion.summary &&
-          !selectedRun.conclusion &&
-          timeline.length === 0 &&
-          !state.agDrawer.detailLoading &&
-          !state.agDrawer.detailError
-        ) {
-          detail.appendChild(el(doc, "p", { class: "empty-hint", text: "暂无详情" }));
-        }
-        nodes.push(detail);
+      } else {
+        nodes.push(el(doc, "p", { class: "empty-hint", text: "任务记录不存在" }));
       }
     }
     replaceChildren(doc, dialogRefs.content, nodes);
@@ -5739,6 +7090,9 @@ export function createMobileApp(options = {}) {
     abortDiff();
     abortRunDetail();
     abortAgDetail();
+    abortAgDiff();
+    abortAgyConfig();
+    abortAgyNewSession();
     closeAllDialogs();
     state.autoOpenSession = false;
     state.sessionSentMessages = [];
@@ -5769,7 +7123,9 @@ export function createMobileApp(options = {}) {
   }
 
   function openSession(kind, id) {
-    const normalizedKind = String(kind || "").toLowerCase();
+    const normalizedKind =
+      normalizeInboxFilter(String(kind || "").toLowerCase()) ||
+      String(kind || "").toLowerCase();
     const normalizedId = String(id || "").trim();
     if (!state.paired || !normalizedKind || !normalizedId) {
       return;
@@ -5780,13 +7136,11 @@ export function createMobileApp(options = {}) {
     state.sessionKind = normalizedKind;
     state.sessionId = normalizedId;
     state.sessionKey = `${normalizedKind}/${normalizedId}`;
-    state.inboxFilter = normalizedKind === "codex" ? "codex" : "antigravity";
+    state.inboxFilter = normalizeInboxFilter(normalizedKind) || "antigravity";
+    state.inboxFilterInitialized = true;
     const gen = ++sessionGeneration;
     renderCurrentScreen({ force: true });
     openSessionStream(normalizedKind, normalizedId, gen);
-    if (normalizedKind === "antigravity" && state.features.aiRuns) {
-      void loadRelatedRuns(normalizedId, gen);
-    }
   }
 
   function transitionToUnpaired(message, { clearAuth = true } = {}) {
@@ -5803,13 +7157,33 @@ export function createMobileApp(options = {}) {
     resetSessionState();
     state.inbox = { sources: {}, items: [] };
     state.inboxError = "";
-    state.inboxFilter = "antigravity";
+    const restoredInboxFilter = readStoredInboxFilter();
+    state.inboxFilter = restoredInboxFilter || "agy";
+    state.inboxFilterInitialized = false;
+    state.inboxFilterPinned = Boolean(restoredInboxFilter);
     state.inboxQuery = "";
     state.sidebarProjectExpanded = {};
     state.sidebarProjectShowAll = {};
     state.inboxLoaded = false;
     state.autoOpenSession = false;
     state.sidebarRefreshing = false;
+    state.interactionBusyIds = {};
+    state.agyNewSession = initialAgyNewSessionState();
+    state.agyConfig = initialAgyConfigState();
+    state.agDrawer = {
+      open: false,
+      expanded: false,
+      tab: "activity",
+      selectedKey: "",
+      detail: null,
+      detailKey: "",
+      detailLoading: false,
+      detailError: "",
+      diff: null,
+      diffLoading: false,
+      diffError: "",
+      diffTruncated: false,
+    };
     state.runs = {
       all: [],
       activeCount: 0,
@@ -5935,6 +7309,9 @@ export function createMobileApp(options = {}) {
     abortDiff();
     abortRunDetail();
     abortAgDetail();
+    abortAgDiff();
+    abortAgyConfig();
+    abortAgyNewSession();
     closeAllDialogs();
     if (doc && typeof doc.removeEventListener === "function") {
       doc.removeEventListener("visibilitychange", handleVisibilityChange);
