@@ -133,7 +133,6 @@ func (a *ACPAgent) SetAgySessionConfig(ctx context.Context, update AgySessionCon
 		if err := a.ensureAgyConfigTarget(update.ConversationID, sessionID, revision); err != nil {
 			return partialAgyConfigError(updated, agyModeConfigID, err)
 		}
-		updated = append(updated, agyModeConfigID)
 	}
 	if err := a.ensureAgyConfigTarget(update.ConversationID, sessionID, revision); err != nil {
 		return fmt.Errorf("Agy session 绑定校验失败: %w", err)
@@ -431,9 +430,7 @@ func agyConfigChoices(option *acpSessionConfigOption) []AgyConfigChoice {
 	}
 	choices := make([]AgyConfigChoice, 0, len(option.Options))
 	for _, choice := range option.Options {
-		choices = append(choices, AgyConfigChoice{
-			Value: choice.Value, Name: choice.Name, Description: choice.Description,
-		})
+		choices = append(choices, AgyConfigChoice(choice))
 	}
 	return choices
 }

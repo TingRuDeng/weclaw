@@ -479,16 +479,6 @@ func (s *Server) handleSessionInteraction(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// handleCodexInterrupt 保留旧 Codex 专用处理器名，兼容历史调用路径。
-func (s *Server) handleCodexInterrupt(w http.ResponseWriter, r *http.Request) {
-	s.handleSessionInterrupt(w, r)
-}
-
-// handleCodexInteraction 保留旧 Codex 专用处理器名，兼容历史调用路径。
-func (s *Server) handleCodexInteraction(w http.ResponseWriter, r *http.Request) {
-	s.handleSessionInteraction(w, r)
-}
-
 type agyCreateSessionRequest struct {
 	Workspace string `json:"workspace,omitempty"`
 	Path      string `json:"path,omitempty"`
