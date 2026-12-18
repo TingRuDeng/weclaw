@@ -14,10 +14,11 @@ const (
 )
 
 var (
-	_ AgyACPSessionAgent        = (*ACPAgent)(nil)
-	_ AgyACPSessionHistoryAgent = (*ACPAgent)(nil)
-	_ AgyACPSessionRestoreAgent = (*ACPAgent)(nil)
-	_ AgyACPModelAgent          = (*ACPAgent)(nil)
+	_ AgyACPSessionAgent              = (*ACPAgent)(nil)
+	_ AgyACPSessionHistoryAgent       = (*ACPAgent)(nil)
+	_ AgyACPSessionRecentHistoryAgent = (*ACPAgent)(nil)
+	_ AgyACPSessionRestoreAgent       = (*ACPAgent)(nil)
+	_ AgyACPModelAgent                = (*ACPAgent)(nil)
 )
 
 // AgyModelStatus 返回后续新建 Agy session 使用的显式默认配置。
@@ -83,37 +84,61 @@ func (a *ACPAgent) SetAgySessionConfig(ctx context.Context, update AgySessionCon
 	}
 	model := strings.TrimSpace(update.Model)
 	effort := strings.TrimSpace(update.Effort)
-	if model == "" && effort == "" {
-		return fmt.Errorf("模型和思考强度不能同时为空")
+	mode := strings.TrimSpace(update.Mode)
+	if model == "" && effort == "" && mode == "" {
+		return fmt.Errorf("模型、思考强度和模式不能同时为空")
 	}
 	options := a.agySessionConfigSnapshot(sessionID)
-	modelOption, effortOption, _ := findAgyConfigOptions(options)
+	modelOption, effortOption, modeOption := findAgyConfigOptions(options)
 	if model != "" && (modelOption == nil || !configOptionHasValue(modelOption, model)) {
 		return newAgySessionConfigUnsupportedError(agyModelConfigID, model, modelOption)
 	}
 	if effort != "" && (effortOption == nil || !configOptionHasValue(effortOption, effort)) {
 		return newAgySessionConfigUnsupportedError(agyEffortConfigID, effort, effortOption)
 	}
+	if mode != "" && (modeOption == nil || !configOptionHasValue(modeOption, mode)) {
+		return newAgySessionConfigUnsupportedError(agyModeConfigID, mode, modeOption)
+	}
+	updated := make([]string, 0, 3)
 	if model != "" {
 		if err := a.setAgyConfigValue(ctx, sessionID, modelOption.ID, model); err != nil {
-			return fmt.Errorf("设置 agy model 失败: %w", err)
+			return partialAgyConfigError(updated, agyModelConfigID, err)
 		}
-		if effort != "" {
-			if err := a.ensureAgyConfigTarget(update.ConversationID, sessionID, revision); err != nil {
-				return partialAgyConfigError(model, err)
-			}
+		if err := a.ensureAgyConfigTarget(update.ConversationID, sessionID, revision); err != nil {
+			return partialAgyConfigError(updated, agyModelConfigID, err)
 		}
+		updated = append(updated, agyModelConfigID)
 	}
 	if effort != "" {
 		_, currentEffort, _ := findAgyConfigOptions(a.agySessionConfigSnapshot(sessionID))
 		if currentEffort == nil || !configOptionHasValue(currentEffort, effort) {
-			return partialAgyConfigError(model, newAgySessionConfigUnsupportedError(agyEffortConfigID, effort, currentEffort))
+			return partialAgyConfigError(updated, agyEffortConfigID, newAgySessionConfigUnsupportedError(agyEffortConfigID, effort, currentEffort))
 		}
 		if err := a.setAgyConfigValue(ctx, sessionID, currentEffort.ID, effort); err != nil {
-			return partialAgyConfigError(model, err)
+			return partialAgyConfigError(updated, agyEffortConfigID, err)
 		}
+		if err := a.ensureAgyConfigTarget(update.ConversationID, sessionID, revision); err != nil {
+			return partialAgyConfigError(updated, agyEffortConfigID, err)
+		}
+		updated = append(updated, agyEffortConfigID)
 	}
-	return a.ensureAgyConfigTarget(update.ConversationID, sessionID, revision)
+	if mode != "" {
+		_, _, currentMode := findAgyConfigOptions(a.agySessionConfigSnapshot(sessionID))
+		if currentMode == nil || !configOptionHasValue(currentMode, mode) {
+			return partialAgyConfigError(updated, agyModeConfigID, newAgySessionConfigUnsupportedError(agyModeConfigID, mode, currentMode))
+		}
+		if err := a.setAgyConfigValue(ctx, sessionID, currentMode.ID, mode); err != nil {
+			return partialAgyConfigError(updated, agyModeConfigID, err)
+		}
+		if err := a.ensureAgyConfigTarget(update.ConversationID, sessionID, revision); err != nil {
+			return partialAgyConfigError(updated, agyModeConfigID, err)
+		}
+		updated = append(updated, agyModeConfigID)
+	}
+	if err := a.ensureAgyConfigTarget(update.ConversationID, sessionID, revision); err != nil {
+		return fmt.Errorf("Agy session 绑定校验失败: %w", err)
+	}
+	return nil
 }
 
 type agySessionBootstrap struct {
@@ -173,11 +198,31 @@ func newAgySessionConfigUnsupportedError(configID string, value string, option *
 	}
 }
 
-func partialAgyConfigError(updatedModel string, cause error) error {
-	if updatedModel == "" {
-		return fmt.Errorf("设置 agy effort 失败: %w", cause)
+func agyConfigFieldLabel(field string) string {
+	switch field {
+	case agyModelConfigID:
+		return "模型"
+	case agyEffortConfigID:
+		return "思考强度"
+	case agyModeConfigID:
+		return "执行模式"
+	default:
+		return field
 	}
-	return fmt.Errorf("Agy session 配置部分完成：模型已更新为 %s，但思考强度更新失败: %w", updatedModel, cause)
+}
+
+func partialAgyConfigError(updated []string, field string, cause error) error {
+	if len(updated) == 0 {
+		return fmt.Errorf("设置 agy %s 失败: %w", field, cause)
+	}
+	labels := make([]string, 0, len(updated))
+	for _, item := range updated {
+		labels = append(labels, agyConfigFieldLabel(item))
+	}
+	return fmt.Errorf(
+		"Agy session 配置部分完成：%s已更新，但%s更新失败: %w",
+		strings.Join(labels, "、"), agyConfigFieldLabel(field), cause,
+	)
 }
 
 func (a *ACPAgent) currentAgyConfigTarget(conversationID string) (string, uint64, error) {
@@ -194,7 +239,7 @@ func (a *ACPAgent) ensureAgyConfigTarget(conversationID string, sessionID string
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.sessions[conversationID] != sessionID || a.bindingRevisions[conversationID] != revision {
-		return fmt.Errorf("Agy 会话绑定已变化，配置结果仅保留在原 session")
+		return fmt.Errorf("Agy 会话绑定已变化，配置结果仅保留在原 session: %w", ErrAgentSessionNotBound)
 	}
 	return nil
 }
@@ -366,6 +411,10 @@ func agyConfigFromOptions(options []acpSessionConfigOption) (AgySessionConfig, b
 		Model:         configStringValue(modelOption.CurrentValue),
 		ModelOptions:  configChoiceValues(modelOption),
 		EffortOptions: configChoiceValues(effortOption),
+		ModeOptions:   configChoiceValues(modeOption),
+		ModelChoices:  agyConfigChoices(modelOption),
+		EffortChoices: agyConfigChoices(effortOption),
+		ModeChoices:   agyConfigChoices(modeOption),
 	}
 	if effortOption != nil {
 		config.Effort = configStringValue(effortOption.CurrentValue)
@@ -374,6 +423,19 @@ func agyConfigFromOptions(options []acpSessionConfigOption) (AgySessionConfig, b
 		config.Mode = configStringValue(modeOption.CurrentValue)
 	}
 	return config, config.Model != ""
+}
+
+func agyConfigChoices(option *acpSessionConfigOption) []AgyConfigChoice {
+	if option == nil || len(option.Options) == 0 {
+		return nil
+	}
+	choices := make([]AgyConfigChoice, 0, len(option.Options))
+	for _, choice := range option.Options {
+		choices = append(choices, AgyConfigChoice{
+			Value: choice.Value, Name: choice.Name, Description: choice.Description,
+		})
+	}
+	return choices
 }
 
 func cloneAgyModels(source []AgyModel) []AgyModel {

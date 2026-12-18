@@ -39,6 +39,7 @@ type fakeAgyAgent struct {
 	newSessionHook   func()
 	historyHook      func()
 	latestReply      string
+	recentMessages   []agent.AgyLoadedMessage
 	historyCalls     []agyHistoryCall
 	enteredOnce      sync.Once
 	clearCalls       int
@@ -173,6 +174,7 @@ func (f *fakeAgyAgent) UseAgySession(_ context.Context, conversationID string, s
 			Model: "gemini-4-neon", Effort: "low", Mode: "default",
 			ModelOptions:  []string{"gemini-4-neon", "gemini-4-pro"},
 			EffortOptions: []string{"low", "medium", "high", "xhigh"},
+			ModeOptions:   []string{"default", "accept-edits", "auto", "plan"},
 		}
 	}
 	return nil
@@ -192,6 +194,23 @@ func (f *fakeAgyAgent) UseAgySessionWithLatestReply(ctx context.Context, convers
 		hook()
 	}
 	return reply, nil
+}
+
+func (f *fakeAgyAgent) UseAgySessionWithRecentMessages(ctx context.Context, conversationID string, sessionID string) (agent.AgyLoadedHistory, error) {
+	f.mu.Lock()
+	f.historyCalls = append(f.historyCalls, agyHistoryCall{
+		conversationID: conversationID, sessionID: sessionID,
+	})
+	messages := append([]agent.AgyLoadedMessage(nil), f.recentMessages...)
+	reply, hook := f.latestReply, f.historyHook
+	f.mu.Unlock()
+	if err := f.UseAgySession(ctx, conversationID, sessionID); err != nil {
+		return agent.AgyLoadedHistory{}, err
+	}
+	if hook != nil {
+		hook()
+	}
+	return agent.AgyLoadedHistory{Messages: messages, LatestReply: reply, HistoryComplete: false}, nil
 }
 
 func (f *fakeAgyAgent) CurrentAgySession(conversationID string) (string, bool) {
@@ -217,6 +236,7 @@ func (f *fakeAgyAgent) NewAgySession(_ context.Context, conversationID string, l
 		Model: "gemini-4-neon", Effort: "low", Mode: "plan",
 		ModelOptions:  []string{"gemini-4-neon", "gemini-4-pro"},
 		EffortOptions: []string{"low", "medium", "high", "xhigh"},
+		ModeOptions:   []string{"default", "accept-edits", "auto", "plan"},
 	}
 	f.sessions = append(f.sessions, agent.ACPSessionEntry{
 		ID: sessionID, ProtocolCwd: localCwd, LocalCwd: localCwd, Title: "新会话",
@@ -300,6 +320,14 @@ func (f *fakeAgyAgent) SetAgySessionConfig(_ context.Context, update agent.AgySe
 			}
 		}
 		config.Effort = effort
+	}
+	if mode := strings.TrimSpace(update.Mode); mode != "" {
+		if len(config.ModeOptions) == 0 || !stringListContains(config.ModeOptions, mode) {
+			return &agent.AgySessionConfigUnsupportedError{
+				ConfigID: "mode", Value: mode, Available: config.ModeOptions,
+			}
+		}
+		config.Mode = mode
 	}
 	f.configs[update.ConversationID] = config
 	f.setConfigs = append(f.setConfigs, update)

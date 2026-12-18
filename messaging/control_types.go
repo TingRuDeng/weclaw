@@ -5,6 +5,7 @@ import "errors"
 const (
 	ControlKindCodex         = "codex"
 	ControlKindAntigravity   = "antigravity"
+	ControlKindAgy           = "agy"
 	ControlAttentionNone     = "none"
 	ControlAttentionApproval = "approval"
 	ControlAttentionInput    = "user_input"
@@ -28,6 +29,7 @@ var (
 	ErrControlWorkspaceForbidden = errors.New("workspace is forbidden")
 	ErrControlSidecarUnavailable = errors.New("antigravity sidecar unavailable")
 	ErrControlDaemonUnavailable  = errors.New("codex daemon unavailable")
+	ErrControlAgyUnavailable     = errors.New("agy unavailable")
 	ErrControlAIRunsUnavailable  = errors.New("ai runs unavailable")
 	ErrControlRuntimeDraining    = errors.New("runtime is draining")
 	ErrInteractionSubmitFailed   = errors.New("codex interaction submit failed")
@@ -93,6 +95,43 @@ type Interaction struct {
 	Options   []InteractionOption   `json:"options,omitempty"`
 	Questions []InteractionQuestion `json:"questions,omitempty"`
 	TurnID    string                `json:"turnId,omitempty"`
+}
+
+// AgyWorkspaceCandidate 描述手机端可新建 Agy 会话的项目目录来源。
+type AgyWorkspaceCandidate struct {
+	Path   string `json:"path"`
+	Name   string `json:"name,omitempty"`
+	Source string `json:"source,omitempty"`
+}
+
+// AgyConfigOptionView 是 Agy configOptions 中单个可选值的展示视图。
+type AgyConfigOptionView struct {
+	ID          string `json:"id"`
+	Value       string `json:"value,omitempty"`
+	Label       string `json:"label"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+	Kind        string `json:"kind,omitempty"`
+}
+
+// AgySessionConfigView 是手机端读取或更新后的 Agy 会话配置视图。
+type AgySessionConfigView struct {
+	SessionID           string                `json:"sessionId"`
+	Model               string                `json:"model"`
+	ThoughtLevel        string                `json:"thoughtLevel"`
+	Mode                string                `json:"mode"`
+	ModelOptions        []AgyConfigOptionView `json:"modelOptions"`
+	ThoughtLevelOptions []AgyConfigOptionView `json:"thoughtLevelOptions"`
+	EffortOptions       []AgyConfigOptionView `json:"effortOptions,omitempty"`
+	ModeOptions         []AgyConfigOptionView `json:"modeOptions"`
+}
+
+// AgySessionConfigPatch 描述手机端对当前 Agy 会话配置的一次局部更新。
+type AgySessionConfigPatch struct {
+	Model        string `json:"model,omitempty"`
+	ThoughtLevel string `json:"thoughtLevel,omitempty"`
+	Effort       string `json:"effort,omitempty"`
+	Mode         string `json:"mode,omitempty"`
 }
 
 // SessionMessage 是会话快照中的单条历史或最新对话消息。

@@ -187,8 +187,12 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /mobile/v1/sessions/{kind}/{id}", s.handleSessionSnapshot)
 	mux.HandleFunc("GET /mobile/v1/sessions/{kind}/{id}/events", s.handleSessionEvents)
 	mux.HandleFunc("POST /mobile/v1/sessions/{kind}/{id}/messages", s.handleSessionMessage)
-	mux.HandleFunc("POST /mobile/v1/sessions/codex/{id}/interrupt", s.handleCodexInterrupt)
-	mux.HandleFunc("POST /mobile/v1/sessions/codex/{id}/interactions/{interactionId}", s.handleCodexInteraction)
+	mux.HandleFunc("POST /mobile/v1/sessions/{kind}/{id}/interrupt", s.handleSessionInterrupt)
+	mux.HandleFunc("POST /mobile/v1/sessions/{kind}/{id}/interactions/{interactionId}", s.handleSessionInteraction)
+	mux.HandleFunc("GET /mobile/v1/agy/workspaces", s.handleAgyWorkspaces)
+	mux.HandleFunc("POST /mobile/v1/agy/sessions", s.handleAgyCreateSession)
+	mux.HandleFunc("GET /mobile/v1/sessions/agy/{id}/config", s.handleAgySessionConfig)
+	mux.HandleFunc("PATCH /mobile/v1/sessions/agy/{id}/config", s.handleAgyUpdateSessionConfig)
 	mux.HandleFunc("GET /mobile/v1/runs", s.handleRuns)
 	mux.HandleFunc("GET /mobile/v1/runs/{runId}/diff", s.handleRunDiff)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -385,6 +389,8 @@ func mapControlError(err error) error {
 		return newAPIError(http.StatusServiceUnavailable, "sidecar_unavailable", "Antigravity sidecar 不可用")
 	case errors.Is(err, messaging.ErrControlDaemonUnavailable):
 		return newAPIError(http.StatusServiceUnavailable, "daemon_unavailable", "Codex daemon 不可用")
+	case errors.Is(err, messaging.ErrControlAgyUnavailable):
+		return newAPIError(http.StatusServiceUnavailable, "agy_unavailable", "Agy 不可用")
 	case errors.Is(err, messaging.ErrControlAIRunsUnavailable):
 		return newAPIError(http.StatusServiceUnavailable, "ai_runs_unavailable", "AI Runs 不可用")
 	case errors.Is(err, messaging.ErrControlRuntimeDraining):

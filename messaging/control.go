@@ -169,6 +169,14 @@ type controlSession struct {
 	agMessages       []SessionMessage
 	codexWatcherBusy bool
 	mobileTask       *controlMobileTask
+	agyLoaded        bool
+	agyLoadMu        sync.Mutex
+	agyActive        bool
+	agyCancelling    bool
+	agyTurnCancel    context.CancelFunc
+	agyTurnID        string
+	agyWorkspace     string
+	agyAgentName     string
 }
 
 func newControlFacade(h *Handler) *ControlFacade {
@@ -203,6 +211,8 @@ func normalizeControlKind(kind string) string {
 		return ControlKindCodex
 	case ControlKindAntigravity:
 		return ControlKindAntigravity
+	case ControlKindAgy:
+		return ControlKindAgy
 	default:
 		return ""
 	}
@@ -226,6 +236,13 @@ func (c *ControlFacade) session(key controlSessionKey) *controlSession {
 		c.sessions[key] = session
 	}
 	return session
+}
+
+// existingSession 只读取已存在的控制会话，不在收件箱轮询时创建空会话。
+func (c *ControlFacade) existingSession(key controlSessionKey) *controlSession {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sessions[key]
 }
 
 func (s *controlSession) wakeObserver() {
@@ -674,6 +691,8 @@ func (s *controlSession) runObserver() {
 		s.facade.runAntigravityObserver(s)
 	case ControlKindCodex:
 		s.facade.runCodexObserver(s)
+	case ControlKindAgy:
+		s.facade.runAgyObserver(s)
 	}
 }
 
@@ -696,6 +715,8 @@ func (s *controlSession) refreshSnapshot(ctx context.Context) (SessionSnapshot, 
 		return s.facade.refreshAntigravitySnapshot(ctx, s)
 	case ControlKindCodex:
 		return s.facade.refreshCodexSnapshot(ctx, s)
+	case ControlKindAgy:
+		return s.facade.refreshAgySnapshot(ctx, s)
 	default:
 		return SessionSnapshot{}, ErrControlInvalidRequest
 	}
@@ -711,6 +732,8 @@ func (c *ControlFacade) SendMessage(ctx context.Context, kind string, id string,
 		return c.SendAntigravityMessage(ctx, id, text, clientMessageID)
 	case ControlKindCodex:
 		return c.SendCodexMessage(ctx, id, text, clientMessageID)
+	case ControlKindAgy:
+		return c.SendAgyMessage(ctx, id, text, clientMessageID)
 	default:
 		return SendResult{}, ErrControlInvalidRequest
 	}

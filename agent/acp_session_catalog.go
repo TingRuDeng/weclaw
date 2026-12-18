@@ -350,6 +350,208 @@ func (a *ACPAgent) UseAgySessionWithLatestReply(
 	return collector.LatestReply(), nil
 }
 
+const (
+	agyRecentMessageLimit    = 20
+	agyRecentMessageMaxBytes = 32 << 10
+	agyRecentHistoryMaxBytes = 128 << 10
+)
+
+// UseAgySessionWithRecentMessages 通过标准 ACP session/load 绑定会话，并归约
+// 末尾有界的用户/助手消息；回放流可能远大于内存窗口，单条与总量都必须受限。
+func (a *ACPAgent) UseAgySessionWithRecentMessages(
+	ctx context.Context,
+	conversationID string,
+	sessionID string,
+) (AgyLoadedHistory, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return AgyLoadedHistory{}, fmt.Errorf("sessionId 不能为空")
+	}
+	revision := a.beginBindingIntent(conversationID)
+	sessions, err := a.ListAgySessions(ctx)
+	if err != nil {
+		return AgyLoadedHistory{}, err
+	}
+	selected, ok := findACPSessionEntry(sessions, sessionID)
+	if !ok {
+		return AgyLoadedHistory{}, fmt.Errorf("session/list 中不存在 sessionId %q", sessionID)
+	}
+	if !a.acpCapabilitiesSnapshot().Session.Load {
+		if err := a.UseAgySession(ctx, conversationID, sessionID); err != nil {
+			return AgyLoadedHistory{}, err
+		}
+		return AgyLoadedHistory{HistoryComplete: false}, nil
+	}
+
+	a.claudeHostControlMu.Lock()
+	collector := &agyRecentMessagesCollector{}
+	unregister, ok := a.registerLoadReplayObserver(selected.ID, collector.Observe)
+	if !ok {
+		a.claudeHostControlMu.Unlock()
+		return AgyLoadedHistory{}, fmt.Errorf(
+			"session %s already has an active prompt or replay; cannot load recent messages", selected.ID,
+		)
+	}
+	defer a.claudeHostControlMu.Unlock()
+	defer unregister()
+
+	params := acpSessionResumeParams{
+		SessionID: selected.ID, Cwd: selected.ProtocolCwd, McpServers: []interface{}{},
+	}
+	result, sequence, err := a.rpcWithSequence(ctx, "session/load", params)
+	if err != nil {
+		return AgyLoadedHistory{}, fmt.Errorf("session/load 失败: %w", err)
+	}
+	if err := validateACPObjectResult(result, "session/load"); err != nil {
+		return AgyLoadedHistory{}, err
+	}
+	if err := a.cacheAgySessionConfigResult(selected.ID, "session/load", result, sequence); err != nil {
+		return AgyLoadedHistory{}, err
+	}
+	a.markManagedACPSessionLoaded(selected.ID, selected.ProtocolCwd)
+	commit := conversationBindingCommit{
+		sessionID: selected.ID, cwd: selected.LocalCwd, protocolCwd: selected.ProtocolCwd,
+	}
+	if err := a.commitBindingIntent(conversationID, revision, commit); err != nil {
+		return AgyLoadedHistory{}, err
+	}
+	return collector.History(), nil
+}
+
+// agyRecentMessagesCollector 同步消费回放事件，只保留最近 20 条消息，
+// 每条与总量均设字节上限；内存占用不随离开窗口的历史增长。
+type agyRecentMessagesCollector struct {
+	mu           sync.Mutex
+	messages     []AgyLoadedMessage
+	role         string
+	current      strings.Builder
+	currentBytes int
+}
+
+func (c *agyRecentMessagesCollector) Observe(update *sessionUpdate) {
+	if c == nil || update == nil {
+		return
+	}
+	switch update.SessionUpdate {
+	case "user_message_chunk":
+		if text := agyReplayChunkText(update); text != "" {
+			c.appendChunk("user", text)
+		}
+	case "agent_message_chunk":
+		if text := agyReplayChunkText(update); text != "" {
+			c.appendChunk("assistant", text)
+		}
+	case "tool_call", "tool_call_update":
+		c.mu.Lock()
+		c.finishSegmentLocked()
+		c.mu.Unlock()
+	}
+}
+
+func (c *agyRecentMessagesCollector) appendChunk(role string, text string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.role != role {
+		c.finishSegmentLocked()
+		c.role = role
+	}
+	remaining := agyRecentMessageMaxBytes - c.currentBytes
+	if remaining <= 0 {
+		return
+	}
+	if len(text) > remaining {
+		text = truncateAgyReplayText(text, remaining)
+	}
+	if text == "" {
+		return
+	}
+	c.current.WriteString(text)
+	c.currentBytes += len(text)
+}
+
+func (c *agyRecentMessagesCollector) finishSegmentLocked() {
+	role := c.role
+	text := strings.TrimSpace(c.current.String())
+	c.current.Reset()
+	c.currentBytes = 0
+	c.role = ""
+	if role == "" || text == "" {
+		return
+	}
+	if len(text) > agyRecentMessageMaxBytes {
+		text = truncateAgyReplayText(text, agyRecentMessageMaxBytes)
+		text = strings.TrimSpace(text)
+	}
+	if text == "" {
+		return
+	}
+	c.messages = append(c.messages, AgyLoadedMessage{Role: role, Text: text})
+	if len(c.messages) > agyRecentMessageLimit {
+		c.messages = c.messages[len(c.messages)-agyRecentMessageLimit:]
+	}
+	total := 0
+	for _, message := range c.messages {
+		total += len(message.Text)
+	}
+	for len(c.messages) > 1 && total > agyRecentHistoryMaxBytes {
+		total -= len(c.messages[0].Text)
+		c.messages = c.messages[1:]
+	}
+}
+
+func (c *agyRecentMessagesCollector) History() AgyLoadedHistory {
+	if c == nil {
+		return AgyLoadedHistory{HistoryComplete: false}
+	}
+	c.mu.Lock()
+	c.finishSegmentLocked()
+	messages := append([]AgyLoadedMessage(nil), c.messages...)
+	c.mu.Unlock()
+	latestReply := ""
+	for index := len(messages) - 1; index >= 0; index-- {
+		if messages[index].Role == "assistant" && strings.TrimSpace(messages[index].Text) != "" {
+			latestReply = strings.TrimSpace(messages[index].Text)
+			break
+		}
+	}
+	return AgyLoadedHistory{
+		Messages: messages, LatestReply: latestReply, HistoryComplete: false,
+	}
+}
+
+func agyReplayChunkText(update *sessionUpdate) string {
+	if update == nil {
+		return ""
+	}
+	if text := update.Text; text != "" {
+		return text
+	}
+	if len(update.Content) == 0 {
+		return ""
+	}
+	var content struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(update.Content, &content) != nil {
+		return ""
+	}
+	if content.Type != "" && content.Type != "text" {
+		return ""
+	}
+	return content.Text
+}
+
+func truncateAgyReplayText(value string, maxBytes int) string {
+	if maxBytes <= 0 || len(value) <= maxBytes {
+		return value
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(value[cut]) {
+		cut--
+	}
+	return value[:cut]
+}
+
 // agyReplayLatestReplyCollector 以不累积历史的方式消费 session/load 的无界回放流。
 // 它只保留最新 user turn 当前工具段之后的助手文本；工具后没有新文本时，
 // lastTurnReply 会保留工具前旁白，避免丢失唯一可见答复。

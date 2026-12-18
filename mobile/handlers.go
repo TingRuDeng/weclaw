@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -360,10 +361,34 @@ func (s *Server) handleSessionMessage(w http.ResponseWriter, r *http.Request) {
 }
 
 type interruptRequest struct {
-	ExpectedTurnID string `json:"expectedTurnId"`
+	ExpectedTurnID    string `json:"expectedTurnId,omitempty"`
+	ExpectedSessionID string `json:"expectedSessionId,omitempty"`
 }
 
-func (s *Server) handleCodexInterrupt(w http.ResponseWriter, r *http.Request) {
+func decodeOptionalJSONRequest(w http.ResponseWriter, r *http.Request, target any, maxBytes int64) bool {
+	payload, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "请求正文过大或读取失败")
+		return false
+	}
+	if len(bytes.TrimSpace(payload)) == 0 {
+		return true
+	}
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "请求 JSON 无效")
+		return false
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "请求只能包含一个 JSON 值")
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleSessionInterrupt(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.authenticate(w, r); !ok {
 		return
 	}
@@ -372,22 +397,43 @@ func (s *Server) handleCodexInterrupt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request interruptRequest
-	if !decodeJSONRequest(w, r, &request, maxPairRequestBytes) {
+	if !decodeOptionalJSONRequest(w, r, &request, maxPairRequestBytes) {
 		return
 	}
-	if strings.TrimSpace(request.ExpectedTurnID) == "" {
-		writeAPIError(w, http.StatusBadRequest, "invalid_request", "expectedTurnId 必填")
+	kind := strings.ToLower(strings.TrimSpace(r.PathValue("kind")))
+	if kind == "" {
+		kind = messaging.ControlKindCodex
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "会话 ID 必填")
+		return
+	}
+	expected := ""
+	switch kind {
+	case messaging.ControlKindCodex:
+		expected = strings.TrimSpace(request.ExpectedTurnID)
+		if expected == "" {
+			writeAPIError(w, http.StatusBadRequest, "invalid_request", "expectedTurnId 必填")
+			return
+		}
+	case messaging.ControlKindAgy:
+		expected = firstNonEmptyString(request.ExpectedSessionID, request.ExpectedTurnID)
+	default:
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "不支持的会话类型")
 		return
 	}
 	ctx, cancel := s.nextRESTContext(r)
 	defer cancel()
-	if err := s.control.InterruptCodex(ctx, r.PathValue("id"), request.ExpectedTurnID); err != nil {
+	if err := s.control.InterruptSession(ctx, kind, id, expected); err != nil {
 		writeError(w, mapControlError(err))
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{
-		"accepted": true, "turnId": strings.TrimSpace(request.ExpectedTurnID),
-	})
+	payload := map[string]any{"accepted": true, "turnId": firstNonEmptyString(expected, id)}
+	if kind == messaging.ControlKindAgy {
+		payload["sessionId"] = id
+	}
+	writeJSON(w, http.StatusAccepted, payload)
 }
 
 type interactionSubmitRequest struct {
@@ -398,7 +444,7 @@ type interactionSubmitRequest struct {
 	Answers  map[string][]string `json:"answers,omitempty"`
 }
 
-func (s *Server) handleCodexInteraction(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleSessionInteraction(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.authenticate(w, r); !ok {
 		return
 	}
@@ -418,13 +464,124 @@ func (s *Server) handleCodexInteraction(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", "需要审批选项或问答回答")
 		return
 	}
+	kind := strings.ToLower(strings.TrimSpace(r.PathValue("kind")))
+	if kind == "" {
+		kind = messaging.ControlKindCodex
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	interactionID := strings.TrimSpace(r.PathValue("interactionId"))
 	ctx, cancel := s.nextRESTContext(r)
 	defer cancel()
-	if err := s.control.RespondInteraction(ctx, r.PathValue("id"), r.PathValue("interactionId"), response); err != nil {
+	if err := s.control.RespondSessionInteraction(ctx, kind, id, interactionID, response); err != nil {
 		writeError(w, mapControlError(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleCodexInterrupt 保留旧 Codex 专用处理器名，兼容历史调用路径。
+func (s *Server) handleCodexInterrupt(w http.ResponseWriter, r *http.Request) {
+	s.handleSessionInterrupt(w, r)
+}
+
+// handleCodexInteraction 保留旧 Codex 专用处理器名，兼容历史调用路径。
+func (s *Server) handleCodexInteraction(w http.ResponseWriter, r *http.Request) {
+	s.handleSessionInteraction(w, r)
+}
+
+type agyCreateSessionRequest struct {
+	Workspace string `json:"workspace,omitempty"`
+	Path      string `json:"path,omitempty"`
+}
+
+func (s *Server) handleAgyWorkspaces(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	if s.control == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "runtime_draining", "控制面暂不可用")
+		return
+	}
+	ctx, cancel := s.nextRESTContext(r)
+	defer cancel()
+	workspaces, err := s.control.ListAgyWorkspaces(ctx)
+	if err != nil {
+		writeError(w, mapControlError(err))
+		return
+	}
+	if workspaces == nil {
+		workspaces = []messaging.AgyWorkspaceCandidate{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workspaces": workspaces})
+}
+
+func (s *Server) handleAgyCreateSession(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	if s.control == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "runtime_draining", "控制面暂不可用")
+		return
+	}
+	var request agyCreateSessionRequest
+	if !decodeJSONRequest(w, r, &request, maxPairRequestBytes) {
+		return
+	}
+	workspace := firstNonEmptyString(request.Workspace, request.Path)
+	if workspace == "" {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "workspace 必填")
+		return
+	}
+	ctx, cancel := s.nextRESTContext(r)
+	defer cancel()
+	snapshot, err := s.control.CreateAgySession(ctx, workspace)
+	if err != nil {
+		writeError(w, mapControlError(err))
+		return
+	}
+	writeJSON(w, http.StatusOK, snapshot)
+}
+
+func (s *Server) handleAgySessionConfig(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	if s.control == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "runtime_draining", "控制面暂不可用")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	ctx, cancel := s.nextRESTContext(r)
+	defer cancel()
+	view, err := s.control.GetAgySessionConfig(ctx, id)
+	if err != nil {
+		writeError(w, mapControlError(err))
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) handleAgyUpdateSessionConfig(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	if s.control == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "runtime_draining", "控制面暂不可用")
+		return
+	}
+	var patch messaging.AgySessionConfigPatch
+	if !decodeJSONRequest(w, r, &patch, maxPairRequestBytes) {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	ctx, cancel := s.nextRESTContext(r)
+	defer cancel()
+	view, err := s.control.UpdateAgySessionConfig(ctx, id, patch)
+	if err != nil {
+		writeError(w, mapControlError(err))
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
@@ -452,6 +609,11 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 		Scope: query.Get("scope"), Workspace: query.Get("workspace"),
 		ConversationID: query.Get("conversationId"), Task: query.Get("task"),
 		SelectedRunKey: query.Get("selectedRunKey"),
+	}
+	if strings.EqualFold(strings.TrimSpace(request.Scope), "global") &&
+		strings.TrimSpace(request.ConversationID) != "" {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "scope=global 不能与 conversationId 同时使用")
+		return
 	}
 	ctx, cancel := s.nextRESTContext(r)
 	defer cancel()

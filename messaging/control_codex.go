@@ -625,8 +625,11 @@ func (c *ControlFacade) ListInbox(ctx context.Context) InboxSnapshot {
 	result.Sources[ControlKindAntigravity] = antigravityHealth
 	codexItems, codexHealth, _ := c.codexInbox(ctx)
 	result.Sources[ControlKindCodex] = codexHealth
+	agyItems, agyHealth := c.agyInbox(ctx)
+	result.Sources[ControlKindAgy] = agyHealth
 	result.Items = append(result.Items, codexItems...)
 	result.Items = append(result.Items, antigravityItems...)
+	result.Items = append(result.Items, agyItems...)
 	sort.SliceStable(result.Items, func(i, j int) bool {
 		left, right := result.Items[i], result.Items[j]
 		leftPriority, rightPriority := inboxItemPriority(left), inboxItemPriority(right)
@@ -862,7 +865,15 @@ func (c *ControlFacade) finishCodexWatch(session *controlSession, turnID string,
 }
 
 func (s *controlSession) resolveAllInteractionsLocked(status string) {
-	for id := range s.interactions {
+	for id, pending := range s.interactions {
+		if pending != nil && pending.ActiveAttempt != nil {
+			select {
+			case pending.ActiveAttempt.result <- ErrInteractionResolved:
+			default:
+			}
+			pending.ActiveAttempt = nil
+			pending.Resolving = false
+		}
 		delete(s.interactions, id)
 		s.resolved[id] = status
 		s.broadcastLocked("interaction.resolved", map[string]any{"interactionId": id, "status": status})
@@ -1181,12 +1192,29 @@ func (c *ControlFacade) InterruptCodex(ctx context.Context, id string, expectedT
 }
 
 func (c *ControlFacade) RespondInteraction(ctx context.Context, id string, interactionID string, response InteractionResponse) error {
+	return c.RespondSessionInteraction(ctx, ControlKindCodex, id, interactionID, response)
+}
+
+// RespondCodexInteraction 保留 Codex 专用调用名，语义与 RespondInteraction 一致。
+func (c *ControlFacade) RespondCodexInteraction(ctx context.Context, id string, interactionID string, response InteractionResponse) error {
+	return c.RespondSessionInteraction(ctx, ControlKindCodex, id, interactionID, response)
+}
+
+// RespondSessionInteraction 按控制面类型提交审批或问答响应。
+func (c *ControlFacade) RespondSessionInteraction(
+	ctx context.Context,
+	kind string,
+	id string,
+	interactionID string,
+	response InteractionResponse,
+) error {
+	kind = normalizeControlKind(kind)
 	id = strings.TrimSpace(id)
 	interactionID = strings.TrimSpace(interactionID)
-	if id == "" || interactionID == "" {
+	if kind == "" || id == "" || interactionID == "" {
 		return ErrControlInvalidRequest
 	}
-	session := c.session(controlSessionKey{Kind: ControlKindCodex, ID: id})
+	session := c.session(controlSessionKey{Kind: kind, ID: id})
 	attempt, err := session.beginInteractionAttempt(interactionID, response)
 	if err != nil {
 		return err
@@ -1196,6 +1224,26 @@ func (c *ControlFacade) RespondInteraction(ctx context.Context, id string, inter
 		return submitErr
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// InterruptSession 按控制面类型中断当前活动任务。
+func (c *ControlFacade) InterruptSession(ctx context.Context, kind string, id string, expectedTurnOrSessionID string) error {
+	kind = normalizeControlKind(kind)
+	id = strings.TrimSpace(id)
+	if kind == "" || id == "" {
+		return ErrControlInvalidRequest
+	}
+	switch kind {
+	case ControlKindCodex:
+		if strings.TrimSpace(expectedTurnOrSessionID) == "" {
+			return ErrControlInvalidRequest
+		}
+		return c.InterruptCodex(ctx, id, expectedTurnOrSessionID)
+	case ControlKindAgy:
+		return c.interruptAgy(ctx, id, expectedTurnOrSessionID)
+	default:
+		return ErrRuntimeNotControllable
 	}
 }
 

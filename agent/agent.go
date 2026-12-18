@@ -387,6 +387,25 @@ type AgyACPSessionHistoryAgent interface {
 	UseAgySessionWithLatestReply(ctx context.Context, conversationID string, sessionID string) (string, error)
 }
 
+// AgyLoadedMessage 表示 Agy session/load 回放得到的一条用户或助手消息。
+type AgyLoadedMessage struct {
+	Role string
+	Text string
+}
+
+// AgyLoadedHistory 表示有界近期消息回放结果；HistoryComplete 恒为 false，
+// 因为标准 ACP session/load 不承诺提供完整历史，控制面只使用末尾有界窗口。
+type AgyLoadedHistory struct {
+	Messages        []AgyLoadedMessage
+	LatestReply     string
+	HistoryComplete bool
+}
+
+// AgyACPSessionRecentHistoryAgent 通过标准 ACP session/load 绑定会话并返回有界近期消息。
+type AgyACPSessionRecentHistoryAgent interface {
+	UseAgySessionWithRecentMessages(ctx context.Context, conversationID string, sessionID string) (AgyLoadedHistory, error)
+}
+
 // AgyACPSessionRestoreAgent 供分片 2 在重启后恢复 pending_resume 绑定。
 type AgyACPSessionRestoreAgent interface {
 	RestoreAgySessionBinding(conversationID string, sessionID string, protocolCwd string) error
@@ -406,6 +425,13 @@ type AgyModel struct {
 	EffortOptions []string
 }
 
+// AgyConfigChoice 描述一个 configOptions 选项值及其展示信息。
+type AgyConfigChoice struct {
+	Value       string
+	Name        string
+	Description string
+}
+
 // AgySessionConfig 是当前绑定 Agy session 的只读配置快照。
 type AgySessionConfig struct {
 	Model         string
@@ -413,13 +439,19 @@ type AgySessionConfig struct {
 	Mode          string
 	ModelOptions  []string
 	EffortOptions []string
+	ModeOptions   []string
+	// Choices 保留 configOptions 公布的展示名与说明，兼容旧调用方只读取选项值。
+	ModelChoices  []AgyConfigChoice
+	EffortChoices []AgyConfigChoice
+	ModeChoices   []AgyConfigChoice
 }
 
-// AgySessionConfigUpdate 只更新当前绑定 session 的模型与思考强度。
+// AgySessionConfigUpdate 只更新当前绑定 session 的模型、思考强度与模式。
 type AgySessionConfigUpdate struct {
 	ConversationID string
 	Model          string
 	Effort         string
+	Mode           string
 }
 
 // AgyACPModelAgent 暴露 Agy 的模型与 session configOptions 控制能力。

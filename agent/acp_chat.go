@@ -148,6 +148,12 @@ func (a *ACPAgent) waitLegacyPrompt(state legacyPromptState) (string, error) {
 			emitLegacyProgress(state, update)
 		case event := <-state.approvalCh:
 			if err := a.handleLegacyInteraction(state.ctx, event); err != nil {
+				if state.ctx.Err() != nil {
+					if cancelErr := a.cancelLegacyPrompt(state); cancelErr != nil {
+						return "", cancelErr
+					}
+					return "", state.ctx.Err()
+				}
 				return "", err
 			}
 		case done := <-state.promptDone:
@@ -207,6 +213,12 @@ func (a *ACPAgent) finishLegacyPrompt(state legacyPromptState, parts []string, d
 			emitLegacyProgress(state, update)
 		case event := <-state.approvalCh:
 			if err := a.handleLegacyInteraction(state.ctx, event); err != nil {
+				if state.ctx.Err() != nil {
+					if cancelErr := a.cancelLegacyPrompt(state); cancelErr != nil {
+						return "", cancelErr
+					}
+					return "", state.ctx.Err()
+				}
 				return "", err
 			}
 		default:
