@@ -2524,11 +2524,13 @@ test("会话页：隐藏外层顶栏、空进度隐藏、Antigravity 隐藏停�
   await flush();
   assert.equal(progressDetails.hidden, true);
   assert.equal(progressDetails.open, false);
-  assert.match(progressDetails.textContent, /执行过程 · 1 步/);
+  assert.match(progressDetails.textContent, /1 步/);
   assert.match(progressDetails.textContent, /步骤一/);
-  const activityEar = findByClass(env.root, "activity-earbar");
-  assert.equal(activityEar.hidden, false);
-  assert.match(activityEar.textContent, /步骤一/);
+  assert.equal(findByClass(env.root, "activity-earbar"), null);
+  const thinkingRow = findByClass(findByClass(env.root, "live-turn"), "thinking-row");
+  assert.equal(thinkingRow.hidden, false);
+  assert.match(thinkingRow.textContent, /步骤一/);
+  assert.match(findByClass(thinkingRow, "thinking-timer").textContent, /^0:00$/);
 
   const sidebarToggle = find(
     sessionTop,
@@ -4405,6 +4407,145 @@ test("窄屏关闭侧边栏不可聚焦，宽屏切换恢复交互且 dispose �
   assert.equal(sidebar.getAttribute("aria-hidden"), null);
 });
 
+test("侧边栏滑动手势：右滑打开、左滑关闭并忽略纵向/滚动区/弹窗/touchcancel", async (t) => {
+  let desktopSidebar = false;
+  const { env } = await openChatSession(t, {
+    fetchHandler: chatSessionFetch(async (request) =>
+      jsonResponse(500, { error: { code: "unexpected", message: request.url } }),
+    ),
+    snapshot: {
+      kind: "codex",
+      id: "thread-1",
+      title: "Chat Thread",
+      state: "idle",
+      attention: "none",
+      capabilities: { send: true, interrupt: true, respond: true },
+      messages: [
+        { id: "u1", role: "user", text: "问题" },
+        {
+          id: "a1",
+          role: "assistant",
+          text: "| 列 | 值 |\n| --- | --- |\n| A | B |\n\n```js\nconst x = 1;\n```",
+        },
+      ],
+    },
+    onMount: (value) => {
+      value.window.matchMedia = () => ({
+        get matches() {
+          return desktopSidebar;
+        },
+      });
+    },
+  });
+  const state = env.app.getState();
+  const sidebar = findByClass(env.root, "sidebar");
+  const sessionStream = findByClass(env.root, "session-stream");
+  const tableWrap = findByClass(env.root, "md-table-wrap");
+  const codeScroll = findByClass(env.root, "code-scroll");
+  assert.ok(sidebar && sessionStream && tableWrap && codeScroll);
+  for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
+    assert.equal((env.root.listeners.get(type) || []).length, 1);
+  }
+
+  const swipe = (target, fromX, fromY, toX, toY) => {
+    fire(env.root, "touchstart", {
+      target,
+      touches: [{ clientX: fromX, clientY: fromY }],
+    });
+    fire(env.root, "touchmove", {
+      target,
+      touches: [{ clientX: toX, clientY: toY }],
+    });
+    fire(env.root, "touchend", {
+      target,
+      touches: [],
+      changedTouches: [{ clientX: toX, clientY: toY }],
+    });
+  };
+
+  swipe(sessionStream, 20, 200, 120, 203);
+  assert.equal(state.sidebarOpen, true);
+
+  const sidebarHead = findByClass(sidebar, "sidebar-head") || sidebar;
+  swipe(sidebarHead, 220, 200, 120, 203);
+  assert.equal(state.sidebarOpen, false);
+
+  swipe(sessionStream, 20, 200, 80, 270);
+  assert.equal(state.sidebarOpen, false);
+
+  const tableCell = find(tableWrap, (node) => node.tagName === "TD") || tableWrap;
+  swipe(tableCell, 20, 200, 160, 204);
+  assert.equal(state.sidebarOpen, false);
+
+  const codeNode = find(codeScroll, (node) => node.tagName === "CODE") || codeScroll;
+  swipe(codeNode, 20, 200, 160, 204);
+  assert.equal(state.sidebarOpen, false);
+
+  findAction(env.root, "open-menu").click();
+  const menuDialog = env.document.getElementById("menu-dialog");
+  assert.equal(menuDialog.open, true);
+  swipe(sessionStream, 20, 200, 160, 204);
+  assert.equal(state.sidebarOpen, false);
+  fire(menuDialog, "cancel");
+  assert.equal(menuDialog.open, false);
+
+  fire(env.root, "touchstart", {
+    target: sessionStream,
+    touches: [
+      { clientX: 20, clientY: 200 },
+      { clientX: 30, clientY: 210 },
+    ],
+  });
+  fire(env.root, "touchend", {
+    target: sessionStream,
+    touches: [],
+    changedTouches: [{ clientX: 150, clientY: 203 }],
+  });
+  assert.equal(state.sidebarOpen, false);
+
+  fire(env.root, "touchstart", {
+    target: sessionStream,
+    touches: [{ clientX: 20, clientY: 200 }],
+  });
+  fire(env.root, "touchmove", {
+    target: sessionStream,
+    touches: [{ clientX: 120, clientY: 203 }],
+  });
+  fire(env.root, "touchcancel", {
+    target: sessionStream,
+    touches: [],
+  });
+  fire(env.root, "touchend", {
+    target: sessionStream,
+    touches: [],
+    changedTouches: [{ clientX: 150, clientY: 203 }],
+  });
+  assert.equal(state.sidebarOpen, false);
+
+  swipe(sessionStream, 20, 200, 120, 203);
+  assert.equal(state.sidebarOpen, true);
+  const searchInput = find(sidebar, (node) => node.tagName === "INPUT");
+  assert.ok(searchInput);
+  swipe(searchInput, 220, 200, 120, 203);
+  assert.equal(state.sidebarOpen, true);
+  swipe(sidebarHead, 220, 200, 120, 203);
+  assert.equal(state.sidebarOpen, false);
+  for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
+    assert.equal((env.root.listeners.get(type) || []).length, 1);
+  }
+
+  desktopSidebar = true;
+  const fetchCountBeforeDesktopSwipe = env.fetch.calls.length;
+  swipe(sessionStream, 20, 200, 120, 203);
+  assert.equal(state.sidebarOpen, false);
+  assert.equal(env.fetch.calls.length, fetchCountBeforeDesktopSwipe);
+
+  env.app.dispose();
+  for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
+    assert.equal((env.root.listeners.get(type) || []).length, 0);
+  }
+});
+
 async function openChatSession(
   t,
   { fetchHandler, kind = "codex", id = "thread-1", snapshot = null, onMount = null },
@@ -4542,6 +4683,9 @@ test("聊天流：新消息追加在底部、turn.started 去重、进度零重�
   const liveTurn = findByClass(env.root, "live-turn");
   assert.equal(liveTurn.hidden, false);
   assert.match(liveTurn.textContent, /等待响应…/);
+  assert.equal(findAll(liveTurn, (node) => hasClass(node, "thinking-row")).length, 1);
+  assert.equal(findByClass(liveTurn, "thinking-timer").textContent, "0:00");
+  assert.equal(findByClass(liveTurn, "progress-details").hidden, true);
   const userBubbles = findAll(env.root, (node) => hasClass(node, "user-bubble"));
   assert.deepEqual(userBubbles.map((node) => node.textContent), ["旧问题", "新问题"]);
   const feedTurns = findAll(env.root, (node) => hasClass(node, "chat-turn"));
@@ -4560,11 +4704,12 @@ test("聊天流：新消息追加在底部、turn.started 去重、进度零重�
   const liveProgress = findByClass(findByClass(env.root, "live-turn"), "progress-details");
   assert.equal(liveProgress.hidden, true);
   assert.equal(liveProgress.open, false);
-  assert.match(liveProgress.textContent, /执行过程 · 1 步/);
-  assert.match(
-    findByClass(env.root, "activity-earbar").textContent,
-    /正在读取文件/,
-  );
+  assert.match(liveProgress.textContent, /1 步/);
+  const singleStepRow = findByClass(env.root, "thinking-row");
+  assert.equal(singleStepRow.hidden, false);
+  assert.equal(findByClass(singleStepRow, "thinking-text").textContent, "正在读取文件");
+  assert.equal(findByClass(singleStepRow, "thinking-timer").textContent, "0:00");
+  assert.doesNotMatch(findByClass(env.root, "live-turn").textContent, /正在思考…/);
   assert.equal(oldReplyBody._mdSignature, "旧回答");
   assert.equal(oldReplyBody.parentNode !== null, true);
   assert.equal(oldMarkdown.parentNode, oldReplyBody);
@@ -4578,10 +4723,18 @@ test("聊天流：新消息追加在底部、turn.started 去重、进度零重�
     findByClass(findByClass(env.root, "live-turn"), "progress-details").hidden,
     false,
   );
-  assert.match(
-    findByClass(findByClass(env.root, "live-turn"), "progress-details").textContent,
-    /执行过程 · 2 步/,
+  const multiStepDetails = findByClass(
+    findByClass(env.root, "live-turn"),
+    "progress-details",
   );
+  assert.equal(
+    findByClass(findByClass(env.root, "live-turn"), "thinking-row").hidden,
+    true,
+  );
+  assert.match(multiStepDetails.textContent, /正在修改文件/);
+  assert.match(multiStepDetails.textContent, /2 步/);
+  assert.equal(findByClass(multiStepDetails, "progress-timer").textContent, "0:00");
+  assert.equal(findByClass(env.root, "activity-earbar"), null);
   const liveProgressItems = findAll(
     findByClass(findByClass(env.root, "live-turn"), "progress-list"),
     (node) => node.tagName === "LI",
@@ -4595,6 +4748,10 @@ test("聊天流：新消息追加在底部、turn.started 去重、进度零重�
   await flush();
   assert.equal(env.app.getState().sessionLiveTurn, null);
   assert.equal(findByClass(env.root, "live-turn").hidden, true);
+  assert.equal(
+    env.scheduler.pending().some((timer) => timer.delay === 1000),
+    false,
+  );
   const assistantTurns = findAll(env.root, (node) => hasClass(node, "assistant-turn"));
   assert.equal(assistantTurns.length, 2);
   assert.match(assistantTurns[0].textContent, /旧回答/);
@@ -4990,7 +5147,7 @@ test("聊天流：Antigravity 新偏移同文案 turn.started 不误吞合法重
   );
 });
 
-test("单主槽位 Send/Steer/Stop、500ms 停止冷却与运行耳标", async (t) => {
+test("单主槽位 Send/Steer/Stop、500ms 停止冷却与运行态消息流状态", async (t) => {
   let messageCalls = 0;
   let interruptCalls = 0;
   const { env, stream } = await openChatSession(t, {
@@ -5030,17 +5187,15 @@ test("单主槽位 Send/Steer/Stop、500ms 停止冷却与运行耳标", async (
   assert.equal(mainButton.disabled, false);
   assert.ok(find(mainButton, (node) => node.tagName === "RECT"));
 
-  const earBar = findByClass(env.root, "activity-earbar");
-  assert.ok(earBar);
-  assert.equal(earBar.hidden, false);
-  assert.match(earBar.textContent, /执行中步骤/);
-  const earStop = findAction(env.root, "interrupt-earbar");
-  assert.ok(earStop);
-  assert.equal(earStop.hidden, false);
-  assert.equal(earStop.disabled, false);
-  const earTimer = findByClass(earBar, "activity-earbar-timer");
-  assert.ok(earTimer);
-  assert.equal(earTimer.textContent, "0:00");
+  assert.equal(findByClass(env.root, "activity-earbar"), null);
+  assert.equal(findAction(env.root, "interrupt-earbar"), null);
+  const liveTurn = findByClass(env.root, "live-turn");
+  assert.equal(liveTurn.hidden, false);
+  const thinkingRow = findByClass(liveTurn, "thinking-row");
+  assert.equal(thinkingRow.hidden, false);
+  assert.match(thinkingRow.textContent, /执行中步骤/);
+  assert.equal(findByClass(thinkingRow, "thinking-timer").textContent, "0:00");
+  assert.equal(findByClass(liveTurn, "progress-details").hidden, true);
   assert.ok(env.scheduler.pending().some((timer) => timer.delay === 1000));
 
   mainButton.click();
@@ -5053,6 +5208,7 @@ test("单主槽位 Send/Steer/Stop、500ms 停止冷却与运行耳标", async (
   assert.equal(interruptDialog.open, false);
 
   const textarea = find(env.root, (node) => node.tagName === "TEXTAREA");
+  assert.equal(textarea.disabled, false);
   textarea.value = "补充指令";
   fire(textarea, "input");
   assert.equal(mainButton.getAttribute("data-action"), "send");
@@ -5071,7 +5227,7 @@ test("单主槽位 Send/Steer/Stop、500ms 停止冷却与运行耳标", async (
   textarea.value = "";
   fire(textarea, "input");
   assert.equal(mainButton.getAttribute("aria-label"), "停止");
-  earStop.click();
+  mainButton.click();
   assert.equal(interruptDialog.open, true);
   findButton(interruptDialog, "确认停止").click();
   await flush();
@@ -5107,7 +5263,7 @@ test("单主槽位 Send/Steer/Stop、500ms 停止冷却与运行耳标", async (
     options: [{ id: "allow_once", label: "允许" }],
   });
   await flush();
-  assert.equal(earBar.hidden, true);
+  assert.equal(findByClass(env.root, "activity-earbar"), null);
 });
 
 test("外接键盘 Enter 发送、软键盘换行与 Safari 30ms 中文 IME 保护", async (t) => {
@@ -6172,19 +6328,25 @@ test("会话进度：单步隐藏卡片、多步默认折叠、错误高亮与�
   await flush();
   const liveTurn = findByClass(env.root, "live-turn");
   const details = findByClass(liveTurn, "progress-details");
-  let earBar = findByClass(env.root, "activity-earbar");
+  let thinkingRow = findByClass(liveTurn, "thinking-row");
   assert.equal(details.hidden, true);
   assert.equal(details.open, false);
-  assert.match(details.textContent, /执行过程 · 1 步/);
-  assert.equal(earBar.hidden, false);
-  assert.match(earBar.textContent, /步骤一/);
-  assert.equal(hasClass(earBar, "has-error"), false);
+  assert.match(details.textContent, /步骤一/);
+  assert.match(details.textContent, /1 步/);
+  assert.equal(thinkingRow.hidden, false);
+  assert.match(thinkingRow.textContent, /步骤一/);
+  assert.equal(findByClass(thinkingRow, "thinking-timer").textContent, "0:00");
+  assert.equal(hasClass(findByClass(liveTurn, "progress-summary"), "has-error"), false);
+  assert.equal(findByClass(env.root, "activity-earbar"), null);
 
   stream.emit("turn.progress", { text: "步骤二", progress: ["步骤一", "步骤二"] });
   await flush();
   assert.equal(details.hidden, false);
   assert.equal(details.open, false);
-  assert.match(details.textContent, /执行过程 · 2 步/);
+  assert.match(details.textContent, /步骤二/);
+  assert.match(details.textContent, /2 步/);
+  assert.equal(findByClass(details, "progress-timer").textContent, "0:00");
+  assert.equal(thinkingRow.hidden, true);
   let items = findAll(
     findByClass(liveTurn, "progress-list"),
     (node) => node.tagName === "LI",
@@ -6203,7 +6365,8 @@ test("会话进度：单步隐藏卡片、多步默认折叠、错误高亮与�
   });
   await flush();
   assert.equal(details.open, true);
-  assert.match(details.textContent, /执行过程 · 3 步/);
+  assert.match(details.textContent, /步骤三/);
+  assert.match(details.textContent, /3 步/);
   items = findAll(
     findByClass(liveTurn, "progress-list"),
     (node) => node.tagName === "LI",
@@ -6226,18 +6389,124 @@ test("会话进度：单步隐藏卡片、多步默认折叠、错误高亮与�
     findByClass(env.root, "live-turn"),
     "progress-details",
   );
-  earBar = findByClass(env.root, "activity-earbar");
+  const errorLiveTurn = findByClass(env.root, "live-turn");
   assert.equal(errorDetails.hidden, false);
   assert.equal(errorDetails.open, false);
-  assert.match(errorDetails.textContent, /执行过程 · 1 步/);
+  assert.match(errorDetails.textContent, /桌面端连接波动，正在自动重试（第 1 次）…/);
+  assert.match(errorDetails.textContent, /1 步/);
+  assert.equal(findByClass(errorDetails, "progress-timer").textContent, "0:00");
+  assert.equal(hasClass(findByClass(errorLiveTurn, "progress-summary"), "has-error"), true);
+  assert.equal(hasClass(errorDetails, "has-error"), true);
+  assert.equal(findByClass(errorLiveTurn, "thinking-row").hidden, true);
   items = findAll(
     findByClass(findByClass(env.root, "live-turn"), "progress-list"),
     (node) => node.tagName === "LI",
   );
   assert.equal(items.length, 1);
   assert.ok(hasClass(items[0], "progress-error"));
-  assert.equal(hasClass(earBar, "has-error"), true);
-  assert.match(earBar.textContent, /桌面端连接波动，正在自动重试（第 1 次）…/);
+  assert.equal(findByClass(env.root, "activity-earbar"), null);
+});
+
+test("消息流实时计时：每秒刷新、终态与离开会话清理", async (t) => {
+  const env = mountApp({
+    fetchHandler: chatSessionFetch(async (request) =>
+      jsonResponse(500, { error: { code: "unexpected", message: request.url } }),
+    ),
+  });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  env.EventSource.latest().emit("snapshot", {
+    sources: {},
+    items: [
+      { kind: "codex", id: "thread-1", title: "Chat Thread 1", state: "idle", attention: "none" },
+      { kind: "codex", id: "thread-2", title: "Chat Thread 2", state: "idle", attention: "none" },
+    ],
+  });
+  await flush();
+  find(
+    env.root,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === "thread-1",
+  ).click();
+  await flush();
+  const stream = env.EventSource.latest();
+  stream.emit("snapshot", {
+    kind: "codex",
+    id: "thread-1",
+    title: "Chat Thread 1",
+    state: "idle",
+    attention: "none",
+    capabilities: { send: true, interrupt: true, respond: true },
+  });
+  await flush();
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  t.after(() => {
+    Date.now = realNow;
+  });
+  const runTimer = (delay) => {
+    const timer = env.scheduler.pending().find((item) => item.delay === delay);
+    assert.ok(timer, `missing ${delay}ms timer`);
+    env.scheduler.timers.delete(timer.id);
+    timer.callback();
+  };
+
+  stream.emit("turn.started", { turnId: "turn-timer-1", text: "计时" });
+  await flush();
+  const liveTurn = findByClass(env.root, "live-turn");
+  assert.equal(findByClass(liveTurn, "thinking-timer").textContent, "0:00");
+  assert.ok(env.scheduler.pending().some((timer) => timer.delay === 1000));
+
+  now += 13000;
+  runTimer(1000);
+  assert.equal(findByClass(liveTurn, "thinking-timer").textContent, "0:13");
+
+  stream.emit("turn.progress", {
+    text: "步骤二",
+    progress: ["步骤一", "步骤二"],
+  });
+  await flush();
+  const details = findByClass(liveTurn, "progress-details");
+  assert.equal(details.hidden, false);
+  assert.equal(findByClass(liveTurn, "thinking-row").hidden, true);
+  assert.equal(findByClass(details, "progress-timer").textContent, "0:13");
+
+  now += 11000;
+  runTimer(1000);
+  assert.equal(findByClass(details, "progress-timer").textContent, "0:24");
+
+  stream.emit("turn.terminal", {
+    turnId: "turn-timer-1",
+    state: "idle",
+    reply: "计时完成",
+  });
+  await flush();
+  assert.equal(liveTurn.hidden, true);
+  assert.equal(
+    env.scheduler.pending().some((timer) => timer.delay === 1000),
+    false,
+  );
+  const settledDetails = findByClass(
+    findByClass(env.root, "assistant-turn"),
+    "progress-details",
+  );
+  assert.match(settledDetails.textContent, /已完成 · 2 个步骤/);
+
+  stream.emit("turn.started", { turnId: "turn-timer-2", text: "再次计时" });
+  await flush();
+  assert.ok(env.scheduler.pending().some((timer) => timer.delay === 1000));
+  findAction(env.root, "open-sidebar").click();
+  find(
+    env.root,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === "thread-2",
+  ).click();
+  await flush();
+  assert.equal(env.app.getState().sessionKey, "codex/thread-2");
+  assert.equal(
+    env.scheduler.pending().some((timer) => timer.delay === 1000),
+    false,
+  );
 });
 
 test("三来源切换、localStorage 记忆与首次优先 AG CLI", async (t) => {
@@ -6583,11 +6852,16 @@ test("AG CLI 会话：发送、并发审批提交与运行中一键停止", asyn
   assert.equal(runningStopButton.getAttribute("data-action"), "interrupt");
   assert.equal(runningStopButton.getAttribute("aria-label"), "停止");
   assert.equal(hasClass(runningStopButton, "is-steer"), false);
+  assert.equal(runningStopButton.disabled, false);
+  assert.equal(textarea.disabled, true);
+  assert.match(textarea.placeholder, /^任务运行中，点击右侧停止$/);
+  assert.ok(hasClass(findByClass(env.root, "composer"), "is-locked"));
   textarea.value = "运行中的草稿";
   fire(textarea, "input");
   await flush();
+  assert.equal(textarea.disabled, true);
   assert.equal(findByClass(env.root, "composer-send").getAttribute("data-action"), "interrupt");
-  assert.match(textarea.placeholder, /先停止后再发送/);
+  assert.match(textarea.placeholder, /任务运行中，点击右侧停止/);
 
   sessionStream.emit("interaction.pending", {
     id: "int-a",
@@ -6683,6 +6957,7 @@ test("AG CLI 更多菜单参数：加载、逐项更新、失败回滚、运行�
     modeOptions: [
       { id: "default", value: "default", label: "Default" },
       { id: "plan", value: "plan", label: "Plan" },
+      { id: "accept-edits", value: "accept-edits", label: "Accept Edits" },
       { id: "auto", value: "auto", label: "Auto" },
     ],
   };
@@ -6792,6 +7067,15 @@ test("AG CLI 更多菜单参数：加载、逐项更新、失败回滚、运行�
       (option) => option.value === "gemini-4-pro" && /Gemini 4 Pro/.test(option.textContent),
     ),
   );
+  const optionText = (select, value) => {
+    const option = findAll(select, (node) => node.tagName === "OPTION").find(
+      (node) => node.value === value,
+    );
+    return option ? option.textContent : "";
+  };
+  assert.equal(optionText(modeSelect, "plan"), "仅规划（不改代码）");
+  assert.equal(optionText(modeSelect, "accept-edits"), "自动同意文件编辑");
+  assert.equal(optionText(effortSelect, "high"), "深度");
 
   modelSelect.value = "gemini-4-pro";
   fire(modelSelect, "change");
@@ -6818,6 +7102,11 @@ test("AG CLI 更多菜单参数：加载、逐项更新、失败回滚、运行�
   assert.equal(statusNode.hidden, false);
   assert.match(statusNode.textContent, /请求参数无效/);
   failModePatch = false;
+  modeSelect.value = "accept-edits";
+  fire(modeSelect, "change");
+  await flush();
+  assert.deepEqual(patchBodies[4], { mode: "accept-edits" });
+  assert.equal(modeSelect.value, "accept-edits");
 
   sessionStream.emit("snapshot", {
     kind: "agy",

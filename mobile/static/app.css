@@ -448,9 +448,8 @@ a {
   justify-content: space-between;
   gap: 12px;
   padding: calc(12px + env(safe-area-inset-top)) 16px 10px;
-  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  background: var(--bg);
   border-bottom: 1px solid var(--hairline);
-  backdrop-filter: blur(16px) saturate(170%);
 }
 
 .app-heading {
@@ -769,6 +768,12 @@ a {
   text-overflow: ellipsis;
 }
 
+.filter-pill {
+  min-height: 36px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
 .filter-pill.active,
 .runs-toggle button.active {
   background: var(--surface);
@@ -804,6 +809,11 @@ a {
   background: var(--surface);
 }
 
+.search-field:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-soft);
+}
+
 .search-icon {
   flex-shrink: 0;
   color: var(--text-muted);
@@ -818,6 +828,11 @@ a {
   padding: 8px 0;
   color: var(--text);
   font-size: 14px;
+}
+
+.search-field input:focus,
+.search-field input:focus-visible {
+  outline: none;
 }
 
 .search-field input::placeholder {
@@ -1243,8 +1258,7 @@ a {
   .pulse-dot,
   .send-spinner,
   .project-chevron,
-  .activity-earbar-text,
-  .activity-pulse,
+  .thinking-text,
   .progress-step-active::before {
     animation: none;
     transition: none;
@@ -1295,9 +1309,8 @@ a {
   align-items: center;
   gap: 8px;
   padding: calc(8px + env(safe-area-inset-top)) 14px 8px;
-  background: color-mix(in srgb, var(--bg) 88%, transparent);
-  border-bottom: 0.5px solid var(--hairline);
-  backdrop-filter: blur(16px) saturate(170%);
+  background: var(--bg);
+  border-bottom: 1px solid var(--hairline);
 }
 
 .session-top .sidebar-toggle {
@@ -1445,6 +1458,13 @@ a {
 
 .live-turn .progress-details {
   margin-bottom: 2px;
+  border-color: color-mix(in srgb, var(--warning-border) 55%, var(--hairline));
+  background: color-mix(in srgb, var(--warning-bg) 72%, var(--surface));
+}
+
+.live-turn .progress-details.has-error {
+  border-color: color-mix(in srgb, var(--danger) 34%, var(--border));
+  background: color-mix(in srgb, var(--danger-soft) 34%, var(--surface));
 }
 
 .thinking-indicator {
@@ -1457,8 +1477,15 @@ a {
   line-height: 1.5;
 }
 
+.thinking-row {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+}
+
 .thinking-row .thinking-dot,
 .thinking-indicator .pulse-dot {
+  flex-shrink: 0;
   width: 7px;
   height: 7px;
   background: var(--accent);
@@ -1466,7 +1493,34 @@ a {
 }
 
 .thinking-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: transparent;
+  background-image:
+    linear-gradient(
+      100deg,
+      transparent 20%,
+      color-mix(in srgb, var(--accent) 35%, transparent) 50%,
+      transparent 80%
+    ),
+    linear-gradient(90deg, var(--text-muted), var(--text), var(--text-muted));
+  background-size: 220% 100%, 100% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.4;
+  animation: thinking-shimmer 2.2s ease-in-out infinite;
+}
+
+.thinking-timer {
+  flex-shrink: 0;
   color: var(--text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .progress-details > summary {
@@ -1479,6 +1533,52 @@ a {
   color: var(--text-muted);
   font-size: 14px;
   font-weight: 600;
+}
+
+.progress-summary {
+  min-width: 0;
+}
+
+.progress-summary-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+}
+
+.progress-summary-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.progress-summary.has-error .progress-summary-dot {
+  background: var(--danger);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 18%, transparent);
+}
+
+.progress-summary.has-error .progress-summary-label {
+  color: var(--danger);
+}
+
+.progress-count-badge {
+  flex-shrink: 0;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.progress-timer {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .progress-summary-icon {
@@ -1964,108 +2064,13 @@ a {
   background: var(--surface-2);
 }
 
-.activity-earbar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 38px;
-  padding: 8px 12px;
-  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
-  border-radius: 14px;
-  background: var(--surface);
-  box-shadow: var(--shadow-soft);
-  overflow: hidden;
-}
-
-.activity-earbar.has-error {
-  border-color: color-mix(in srgb, var(--danger) 34%, var(--border));
-  background: color-mix(in srgb, var(--danger-soft) 34%, var(--surface));
-}
-
-.activity-earbar.has-error .activity-pulse {
-  background: var(--warning);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 18%, transparent);
-}
-
-.activity-earbar.has-error .activity-earbar-text {
-  background-image:
-    linear-gradient(
-      100deg,
-      transparent 20%,
-      color-mix(in srgb, var(--danger) 25%, transparent) 50%,
-      transparent 80%
-    ),
-    linear-gradient(
-      90deg,
-      var(--danger),
-      color-mix(in srgb, var(--warning) 72%, var(--danger)),
-      var(--danger)
-    );
-}
-
-.activity-earbar-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.activity-pulse {
-  width: 6px;
-  height: 6px;
-  flex-shrink: 0;
-}
-
-.activity-earbar-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: transparent;
-  background-image:
-    linear-gradient(
-      100deg,
-      transparent 20%,
-      color-mix(in srgb, var(--accent) 35%, transparent) 50%,
-      transparent 80%
-    ),
-    linear-gradient(90deg, var(--text-muted), var(--text), var(--text-muted));
-  background-size: 220% 100%, 100% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  font-size: 13px;
-  font-weight: 650;
-  line-height: 1.4;
-  animation: activity-shimmer 2.2s ease-in-out infinite;
-}
-
-@keyframes activity-shimmer {
+@keyframes thinking-shimmer {
   from {
     background-position: 120% 0, 0 0;
   }
   to {
     background-position: -120% 0, 0 0;
   }
-}
-
-.activity-earbar-timer {
-  flex-shrink: 0;
-  color: var(--text-muted);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-}
-
-.activity-stop-button {
-  flex-shrink: 0;
-  min-height: 28px;
-  padding: 3px 10px;
-  border: 0.5px solid color-mix(in srgb, var(--danger) 40%, transparent);
-  border-radius: 999px;
-  background: var(--danger-soft);
-  color: var(--danger);
-  font-size: 12.5px;
-  font-weight: 650;
 }
 
 .composer {
@@ -2078,6 +2083,21 @@ a {
   border-radius: 24px;
   background: var(--surface);
   box-shadow: var(--shadow-soft);
+}
+
+.composer:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-soft);
+}
+
+.composer.is-locked {
+  border-color: var(--hairline);
+  background: color-mix(in srgb, var(--surface-2) 58%, var(--surface));
+  box-shadow: none;
+}
+
+.composer.is-locked textarea {
+  opacity: 0.7;
 }
 
 .composer textarea {
@@ -2093,6 +2113,11 @@ a {
   border-radius: 0;
   background: transparent;
   font-size: 16px;
+}
+
+.composer textarea:focus,
+.composer textarea:focus-visible {
+  outline: none;
 }
 
 .composer-send {
@@ -2159,14 +2184,13 @@ a {
   width: auto;
   height: 34px;
   padding: 0 12px;
-  border: 1px solid color-mix(in srgb, var(--hairline) 80%, transparent);
+  border: 1px solid var(--border);
   border-radius: 999px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  background: color-mix(in srgb, var(--surface) 88%, transparent);
-  backdrop-filter: blur(14px) saturate(160%);
+  background: var(--surface);
   color: var(--accent-strong);
   box-shadow: var(--shadow-soft);
   font-size: 12px;
@@ -2301,7 +2325,7 @@ dialog.sheet-dialog {
   inset: auto 0 0 0;
   width: 100%;
   max-width: 720px;
-  max-height: 88dvh;
+  max-height: min(88dvh, calc(var(--vvh, 100dvh) - 16px));
   margin: 0 auto;
   padding: 0;
   border: 1px solid var(--border);
@@ -2793,14 +2817,14 @@ dialog.confirm-dialog {
 
 .sidebar-new-agy {
   width: 100%;
-  min-height: 34px;
+  min-height: 44px;
   margin: 0 0 8px;
   padding: 6px 10px;
   border: 1px dashed color-mix(in srgb, var(--accent) 42%, var(--border));
   border-radius: 12px;
   background: color-mix(in srgb, var(--accent-soft) 65%, var(--surface));
   color: var(--accent-strong);
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 700;
   text-align: center;
 }
@@ -2826,7 +2850,8 @@ dialog.confirm-dialog {
   flex-direction: column;
   gap: 3px;
   width: 100%;
-  padding: 10px 12px;
+  min-height: 52px;
+  padding: 12px 14px;
   border: 1px solid var(--hairline);
   border-radius: 12px;
   background: var(--surface);
@@ -2840,12 +2865,12 @@ dialog.confirm-dialog {
 }
 
 .agy-workspace-name {
-  font-size: 13.5px;
+  font-size: 15px;
   font-weight: 700;
 }
 
 .agy-workspace-path {
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.4;
   color: var(--text-muted);
   overflow-wrap: anywhere;
@@ -2864,17 +2889,27 @@ dialog.confirm-dialog {
 
 .agy-session-path-input {
   width: 100%;
-  min-height: 38px;
+  min-height: 44px;
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface);
   color: var(--text);
-  font-size: 13px;
+  font-size: 16px;
+}
+
+.agy-session-path-input:focus,
+.agy-session-path-input:focus-visible {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
 .agy-session-submit {
   align-self: flex-start;
+  width: 100%;
+  min-height: 44px;
+  font-size: 15px;
 }
 
 .menu-agy-config {
@@ -2888,19 +2923,19 @@ dialog.confirm-dialog {
 }
 
 .menu-agy-title {
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 700;
   color: var(--text);
 }
 
 .menu-agy-hint {
-  font-size: 11.5px;
+  font-size: 13px;
   line-height: 1.4;
   color: var(--warning);
 }
 
 .menu-agy-status {
-  font-size: 11.5px;
+  font-size: 13px;
   line-height: 1.4;
   color: var(--text-muted);
 }
@@ -2917,7 +2952,7 @@ dialog.confirm-dialog {
 }
 
 .menu-agy-label {
-  font-size: 12px;
+  font-size: 13.5px;
   font-weight: 600;
   color: var(--text-muted);
 }
@@ -2925,13 +2960,13 @@ dialog.confirm-dialog {
 .menu-agy-select {
   width: 100%;
   min-width: 0;
-  min-height: 34px;
+  min-height: 42px;
   padding: 5px 8px;
   border: 1px solid var(--border);
   border-radius: 9px;
   background: var(--surface);
   color: var(--text);
-  font-size: 12.5px;
+  font-size: 14.5px;
 }
 
 .menu-agy-select:disabled {

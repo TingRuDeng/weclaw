@@ -558,6 +558,9 @@ export function createMobileApp(options = {}) {
   let sidebarInboxSeq = 0;
   let sidebarMediaQuery = null;
   let sidebarMediaListener = null;
+  let sidebarSwipeTarget = null;
+  let sidebarSwipeHandlers = null;
+  let sidebarSwipe = null;
   let disposed = false;
   let resumeInFlight = false;
   let mobileBackHandler = null;
@@ -572,9 +575,9 @@ export function createMobileApp(options = {}) {
   let programmaticScrollTimer = null;
   let lastUserScrollIntentAt = 0;
   let scrollBottomRevealTimer = null;
-  let activityTimer = null;
-  let activityTimerLiveKey = "";
-  let activityTimerStartedAt = 0;
+  let liveTimer = null;
+  let liveTimerLiveKey = "";
+  let liveTimerStartedAt = 0;
   let lastCompositionEndAt = 0;
   let viewportBaselineHeight = 0;
   let viewportOrientation = "";
@@ -734,6 +737,52 @@ export function createMobileApp(options = {}) {
     );
   }
 
+  function formatAgyConfigOptionLabel(field, option) {
+    const rawValue = agyConfigOptionValue(option);
+    const candidates = [];
+    if (typeof option === "string") {
+      candidates.push(option.trim().toLowerCase());
+    } else if (option && typeof option === "object") {
+      for (const key of ["value", "id"]) {
+        const value = option[key];
+        if (value !== undefined && value !== null && String(value).trim()) {
+          candidates.push(String(value).trim().toLowerCase());
+        }
+      }
+    }
+    if (candidates.length === 0 && rawValue) {
+      candidates.push(rawValue.toLowerCase());
+    }
+    const labels = field === "mode"
+      ? {
+          default: "默认（按需审批）",
+          plan: "仅规划（不改代码）",
+          "accept-edits": "自动同意文件编辑",
+          accept_edits: "自动同意文件编辑",
+          auto: "自动执行",
+          execute: "自动执行",
+        }
+      : field === "thoughtLevel"
+        ? {
+            none: "关闭思考",
+            low: "轻量",
+            medium: "均衡",
+            balanced: "均衡",
+            high: "深度",
+            xhigh: "超深度",
+            max: "最高",
+          }
+        : null;
+    if (labels) {
+      for (const candidate of candidates) {
+        if (Object.prototype.hasOwnProperty.call(labels, candidate)) {
+          return labels[candidate];
+        }
+      }
+    }
+    return agyConfigOptionLabel(option) || rawValue;
+  }
+
   function renderMenuAgyConfig() {
     const menu = refs.dialogs && refs.dialogs.menu;
     if (!menu || !menu.agySection) {
@@ -780,7 +829,7 @@ export function createMobileApp(options = {}) {
         seen.add(value);
         nodes.push(
           el(doc, "option", {
-            text: agyConfigOptionLabel(option) || value,
+            text: formatAgyConfigOptionLabel(field, option) || value,
             props: { value },
           }),
         );
@@ -1429,17 +1478,6 @@ export function createMobileApp(options = {}) {
       attrs: { id: "app-sidebar", "aria-label": "会话侧边栏" },
       props: { hidden: !state.paired },
     });
-    if (typeof refs.sidebar.addEventListener === "function") {
-      refs.sidebar.addEventListener(
-        "touchstart",
-        (event) => {
-          if (event && typeof event.stopPropagation === "function") {
-            event.stopPropagation();
-          }
-        },
-        { passive: true },
-      );
-    }
 
     const head = el(doc, "div", { class: "sidebar-head" });
     const brandRow = el(doc, "div", { class: "sidebar-brand-row" });
@@ -1627,6 +1665,7 @@ export function createMobileApp(options = {}) {
 
   function buildShell() {
     replaceChildren(doc, root, []);
+    attachSidebarSwipeListeners();
     root.className = "app-root";
     refs.header = el(doc, "header", { class: "app-header" });
     refs.headerToggle = createSidebarToggle();
@@ -2788,13 +2827,271 @@ export function createMobileApp(options = {}) {
     updateSidebarUI();
   }
 
+  function setSidebarOpen(open) {
+    if (disposed) {
+      return;
+    }
+    if (open) {
+      if (!state.paired || state.screen === "unpaired" || !refs.sidebar) {
+        return;
+      }
+      openSidebar();
+      return;
+    }
+    closeSidebar();
+  }
+
   function hasOpenDialog() {
     for (const entry of Object.values(refs.dialogs || {})) {
       if (entry && entry.dialog && entry.dialog.open) {
         return true;
       }
     }
+    const stack = [];
+    if (root && root.childNodes && typeof root.childNodes.length === "number") {
+      for (let index = 0; index < root.childNodes.length; index += 1) {
+        stack.push(root.childNodes[index]);
+      }
+    }
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node) {
+        continue;
+      }
+      if (node.tagName === "DIALOG" && node.open === true) {
+        return true;
+      }
+      if (node.childNodes && typeof node.childNodes.length === "number") {
+        for (let index = 0; index < node.childNodes.length; index += 1) {
+          stack.push(node.childNodes[index]);
+        }
+      }
+    }
     return false;
+  }
+
+  function sidebarSwipeClassName(node) {
+    if (!node) {
+      return "";
+    }
+    const raw = node.className;
+    if (typeof raw === "string") {
+      return raw;
+    }
+    if (raw && typeof raw.baseVal === "string") {
+      return raw.baseVal;
+    }
+    return "";
+  }
+
+  function sidebarSwipeNodeHasClass(node, name) {
+    return sidebarSwipeClassName(node)
+      .split(/\s+/)
+      .filter(Boolean)
+      .includes(name);
+  }
+
+  function sidebarSwipeWalkTarget(target, predicate) {
+    let node = target || null;
+    let depth = 0;
+    while (node && depth < 100) {
+      if (predicate(node)) {
+        return true;
+      }
+      node = node.parentNode || null;
+      depth += 1;
+    }
+    return false;
+  }
+
+  function sidebarSwipeIsTextControl(node) {
+    if (!node) {
+      return false;
+    }
+    const tag = String(node.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+      return true;
+    }
+    let editable = "";
+    if (typeof node.getAttribute === "function") {
+      editable = node.getAttribute("contenteditable");
+    }
+    if (editable === null || editable === undefined) {
+      editable = node.contentEditable;
+    }
+    return String(editable || "").toLowerCase() === "true";
+  }
+
+  function sidebarSwipeBlockedOpenTarget(target) {
+    const blockedClasses = ["md-table-wrap", "code-scroll", "diff-patch", "run-tabs"];
+    return sidebarSwipeWalkTarget(target, (node) => {
+      const tag = String(node.tagName || "").toUpperCase();
+      if (tag === "DIALOG" || sidebarSwipeIsTextControl(node)) {
+        return true;
+      }
+      return blockedClasses.some((name) => sidebarSwipeNodeHasClass(node, name));
+    });
+  }
+
+  function sidebarSwipeBlockedCloseTarget(target) {
+    return sidebarSwipeWalkTarget(target, (node) => sidebarSwipeIsTextControl(node));
+  }
+
+  function sidebarSwipeAllowed() {
+    if (
+      disposed ||
+      !state.paired ||
+      state.screen === "unpaired" ||
+      !refs.sidebar ||
+      isDesktopSidebar()
+    ) {
+      return false;
+    }
+    return !hasOpenDialog();
+  }
+
+  function sidebarSwipeIsMultiTouch(event) {
+    const touches = event && event.touches;
+    if (touches && typeof touches.length === "number" && touches.length > 1) {
+      return true;
+    }
+    const changed = event && event.changedTouches;
+    return Boolean(changed && typeof changed.length === "number" && changed.length > 1);
+  }
+
+  function sidebarSwipeTouchPoint(event) {
+    const lists = [event && event.touches, event && event.changedTouches];
+    for (const list of lists) {
+      if (!list || typeof list.length !== "number" || list.length === 0) {
+        continue;
+      }
+      const touch = list[0];
+      if (!touch) {
+        continue;
+      }
+      const rawX = touch.clientX !== undefined ? touch.clientX : touch.pageX;
+      const rawY = touch.clientY !== undefined ? touch.clientY : touch.pageY;
+      const x = Number(rawX);
+      const y = Number(rawY);
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        return { x, y };
+      }
+    }
+    return null;
+  }
+
+  function resetSidebarSwipe() {
+    sidebarSwipe = null;
+  }
+
+  function handleSidebarSwipeStart(event) {
+    resetSidebarSwipe();
+    if (sidebarSwipeIsMultiTouch(event) || !sidebarSwipeAllowed()) {
+      return;
+    }
+    const point = sidebarSwipeTouchPoint(event);
+    if (!point) {
+      return;
+    }
+    const target = event && event.target ? event.target : null;
+    if (state.sidebarOpen) {
+      if (sidebarSwipeBlockedCloseTarget(target)) {
+        return;
+      }
+    } else if (sidebarSwipeBlockedOpenTarget(target)) {
+      return;
+    }
+    sidebarSwipe = {
+      startX: point.x,
+      startY: point.y,
+      lastX: point.x,
+      lastY: point.y,
+    };
+  }
+
+  function handleSidebarSwipeMove(event) {
+    if (!sidebarSwipe) {
+      return;
+    }
+    if (sidebarSwipeIsMultiTouch(event)) {
+      resetSidebarSwipe();
+      return;
+    }
+    const point = sidebarSwipeTouchPoint(event);
+    if (point) {
+      sidebarSwipe.lastX = point.x;
+      sidebarSwipe.lastY = point.y;
+    }
+  }
+
+  function handleSidebarSwipeEnd(event) {
+    const gesture = sidebarSwipe;
+    if (!gesture) {
+      return;
+    }
+    if (sidebarSwipeIsMultiTouch(event)) {
+      resetSidebarSwipe();
+      return;
+    }
+    const point = sidebarSwipeTouchPoint(event);
+    const endX = point ? point.x : gesture.lastX;
+    const endY = point ? point.y : gesture.lastY;
+    resetSidebarSwipe();
+    if (!sidebarSwipeAllowed()) {
+      return;
+    }
+    const deltaX = endX - gesture.startX;
+    const deltaY = endY - gesture.startY;
+    if (
+      Math.abs(deltaX) <= Math.abs(deltaY) * 1.5 ||
+      Math.abs(deltaY) >= 48
+    ) {
+      return;
+    }
+    if (state.sidebarOpen) {
+      if (deltaX <= -50) {
+        setSidebarOpen(false);
+      }
+      return;
+    }
+    if (deltaX >= 56) {
+      setSidebarOpen(true);
+    }
+  }
+
+  function handleSidebarSwipeCancel() {
+    resetSidebarSwipe();
+  }
+
+  function attachSidebarSwipeListeners() {
+    detachSidebarSwipeListeners();
+    if (!root || typeof root.addEventListener !== "function") {
+      return;
+    }
+    const handlers = {
+      touchstart: handleSidebarSwipeStart,
+      touchmove: handleSidebarSwipeMove,
+      touchend: handleSidebarSwipeEnd,
+      touchcancel: handleSidebarSwipeCancel,
+    };
+    for (const [type, handler] of Object.entries(handlers)) {
+      root.addEventListener(type, handler, { passive: true });
+    }
+    sidebarSwipeTarget = root;
+    sidebarSwipeHandlers = handlers;
+  }
+
+  function detachSidebarSwipeListeners() {
+    if (sidebarSwipeTarget && sidebarSwipeHandlers) {
+      for (const [type, handler] of Object.entries(sidebarSwipeHandlers)) {
+        if (typeof sidebarSwipeTarget.removeEventListener === "function") {
+          sidebarSwipeTarget.removeEventListener(type, handler);
+        }
+      }
+    }
+    sidebarSwipeTarget = null;
+    sidebarSwipeHandlers = null;
+    resetSidebarSwipe();
   }
 
   function handleKeyDown(event) {
@@ -3104,14 +3401,23 @@ export function createMobileApp(options = {}) {
     const liveTurn = el(doc, "section", { class: "live-turn", props: { hidden: true } });
     const liveProgressBlock = el(doc, "details", { class: "progress-details", props: { hidden: true } });
     const liveProgressSummary = el(doc, "summary", { class: "progress-summary" });
-    liveProgressSummary.appendChild(
-      el(doc, "span", { class: "progress-summary-icon" }, [svgIcon(doc, "spark", { size: 15 })]),
-    );
+    const liveProgressDot = el(doc, "span", { class: "progress-summary-dot pulse-dot" });
+    liveProgressSummary.appendChild(liveProgressDot);
     const liveProgressLabel = el(doc, "span", {
       class: "progress-summary-label",
-      text: "执行过程 · 0 步",
+      text: "执行过程",
     });
     liveProgressSummary.appendChild(liveProgressLabel);
+    const liveProgressCount = el(doc, "span", {
+      class: "progress-count-badge",
+      text: "0 步",
+    });
+    liveProgressSummary.appendChild(liveProgressCount);
+    const liveProgressTimer = el(doc, "span", {
+      class: "progress-timer",
+      text: "0:00",
+    });
+    liveProgressSummary.appendChild(liveProgressTimer);
     const liveProgressList = el(doc, "ul", { class: "progress-list" });
     liveProgressBlock.appendChild(liveProgressSummary);
     liveProgressBlock.appendChild(liveProgressList);
@@ -3119,6 +3425,8 @@ export function createMobileApp(options = {}) {
     thinkingRow.appendChild(el(doc, "span", { class: "thinking-dot pulse-dot" }));
     const thinkingText = el(doc, "span", { class: "thinking-text", text: "等待响应…" });
     thinkingRow.appendChild(thinkingText);
+    const thinkingTimer = el(doc, "span", { class: "thinking-timer", text: "0:00" });
+    thinkingRow.appendChild(thinkingTimer);
     const liveReplyBody = el(doc, "div", { class: "live-reply-body reply-body", props: { hidden: true } });
     liveTurn.appendChild(liveProgressBlock);
     liveTurn.appendChild(thinkingRow);
@@ -3165,36 +3473,6 @@ export function createMobileApp(options = {}) {
 
     const dock = el(doc, "div", { class: "session-dock" });
     const interactionsArea = el(doc, "div", { class: "interactions-area" });
-    const activityEarBar = el(doc, "div", {
-      class: "activity-earbar",
-      props: { hidden: true },
-    });
-    const activityEarMain = el(doc, "span", { class: "activity-earbar-main" });
-    activityEarMain.appendChild(el(doc, "span", { class: "activity-pulse pulse-dot" }));
-    const activityEarText = el(doc, "span", {
-      class: "activity-earbar-text",
-      text: "等待响应…",
-    });
-    activityEarMain.appendChild(activityEarText);
-    const activityEarTimer = el(doc, "span", {
-      class: "activity-earbar-timer",
-      text: "0:00",
-    });
-    const activityEarStop = el(doc, "button", {
-      class: "activity-stop-button",
-      text: "停止",
-      attrs: {
-        type: "button",
-        "data-action": "interrupt-earbar",
-        "aria-label": "停止当前任务",
-      },
-      props: { hidden: true },
-      on: { click: () => openInterruptDialog() },
-    });
-    preventPointerBlur(activityEarStop);
-    activityEarBar.appendChild(activityEarMain);
-    activityEarBar.appendChild(activityEarTimer);
-    activityEarBar.appendChild(activityEarStop);
     const composer = el(doc, "div", { class: "composer" });
     const composerInput = el(doc, "textarea", {
       props: {
@@ -3229,7 +3507,6 @@ export function createMobileApp(options = {}) {
     composer.appendChild(sendButton);
     dock.appendChild(scrollBottomButton);
     dock.appendChild(interactionsArea);
-    dock.appendChild(activityEarBar);
     dock.appendChild(composer);
     section.appendChild(top);
     section.appendChild(stream);
@@ -3257,6 +3534,8 @@ export function createMobileApp(options = {}) {
       liveProgressBlock,
       liveProgressSummary,
       liveProgressLabel,
+      liveProgressCount,
+      liveProgressTimer,
       liveProgressSignature: "",
       liveProgressProgrammaticOpen: null,
       liveProgressList,
@@ -3264,14 +3543,12 @@ export function createMobileApp(options = {}) {
       liveReplySignature: "",
       thinkingRow,
       thinkingText,
+      thinkingTimer,
       scrollBottomButton,
       scrollBottomLabel,
       interactionsArea,
-      activityEarBar,
-      activityEarText,
-      activityEarTimer,
-      activityEarStop,
       dock,
+      composer,
       composerInput,
       sendButton,
       sendIconWrap,
@@ -3925,16 +4202,89 @@ export function createMobileApp(options = {}) {
     syncFeedChildren(desired);
   }
 
-  function liveProgressLabelText(live) {
-    const progress = Array.isArray(live.progress) ? live.progress : [];
-    if (progress.length === 0) {
-      return "执行过程 · 0 步";
+  function liveProgressSummaryText(live) {
+    const progress = Array.isArray(live.progress)
+      ? live.progress.map((item) => String(item || ""))
+      : [];
+    for (let index = progress.length - 1; index >= 0; index -= 1) {
+      if (progress[index].trim()) {
+        return progress[index];
+      }
     }
-    return `执行过程 · ${progress.length} 步`;
+    return "执行过程";
+  }
+
+  function liveThinkingStatusText(live) {
+    if (live.phase === "cancelling") {
+      return "正在停止…";
+    }
+    const progress = Array.isArray(live.progress)
+      ? live.progress.map((item) => String(item || ""))
+      : [];
+    for (let index = progress.length - 1; index >= 0; index -= 1) {
+      if (progress[index].trim()) {
+        return progress[index];
+      }
+    }
+    return live.phase === "accepted" ? "等待响应…" : "正在思考…";
+  }
+
+  function clearLiveTimer() {
+    if (liveTimer !== null) {
+      scheduler.clearTimeout(liveTimer);
+      liveTimer = null;
+    }
+  }
+
+  function resetLiveTimer() {
+    clearLiveTimer();
+    liveTimerLiveKey = "";
+    liveTimerStartedAt = 0;
+  }
+
+  function updateLiveTimerLabels() {
+    if (!screenRefs) {
+      return;
+    }
+    const elapsedSeconds = liveTimerStartedAt
+      ? Math.max(0, Math.floor((Date.now() - liveTimerStartedAt) / 1000))
+      : 0;
+    const minutes = Math.floor(elapsedSeconds / 60);
+    const seconds = String(elapsedSeconds % 60).padStart(2, "0");
+    const label = `${minutes}:${seconds}`;
+    if (screenRefs.thinkingTimer && screenRefs.thinkingTimer.textContent !== label) {
+      screenRefs.thinkingTimer.textContent = label;
+    }
+    if (screenRefs.liveProgressTimer && screenRefs.liveProgressTimer.textContent !== label) {
+      screenRefs.liveProgressTimer.textContent = label;
+    }
+  }
+
+  function syncLiveTimer(live) {
+    if (!live || !live.active || state.screen !== "session") {
+      resetLiveTimer();
+      return;
+    }
+    if (liveTimerLiveKey !== live.key) {
+      liveTimerLiveKey = live.key;
+      liveTimerStartedAt = Date.now();
+      clearLiveTimer();
+    }
+    updateLiveTimerLabels();
+    if (liveTimer === null) {
+      liveTimer = scheduler.setTimeout(() => {
+        liveTimer = null;
+        if (disposed || state.screen !== "session") {
+          return;
+        }
+        updateLiveTurnUI();
+      }, 1000);
+    }
   }
 
   function updateLiveTurnUI() {
     if (!screenRefs || !screenRefs.liveTurn) {
+      resetLiveTimer();
       return;
     }
     const live = state.sessionLiveTurn;
@@ -3943,24 +4293,28 @@ export function createMobileApp(options = {}) {
       screenRefs.liveProgressBlock.hidden = true;
       screenRefs.liveReplyBody.hidden = true;
       screenRefs.thinkingRow.hidden = true;
+      resetLiveTimer();
       return;
     }
     screenRefs.liveTurn.hidden = false;
     const progress = Array.isArray(live.progress) ? live.progress.map(String) : [];
     const errors = Array.isArray(live.progressErrors) ? live.progressErrors : [];
     const hasProgress = progress.length > 0;
-    const earBarVisible = state.sessionInteractions.length === 0;
+    const latestError = hasProgress && Boolean(errors[progress.length - 1]);
     const showProgressBlock =
-      hasProgress &&
-      (progress.length >= 2 || Boolean(errors[0]) || !earBarVisible);
+      progress.length >= 2 || (progress.length === 1 && latestError);
     screenRefs.liveProgressBlock.hidden = !showProgressBlock;
+    screenRefs.thinkingRow.hidden = showProgressBlock;
+    screenRefs.liveProgressBlock.className = `progress-details${latestError ? " has-error" : ""}`;
+    screenRefs.liveProgressSummary.className = `progress-summary${latestError ? " has-error" : ""}`;
     if (hasProgress) {
       const signature = `${live.phase}\n${progress.length}\n${progress
         .map((text, index) => `${errors[index] ? "1" : "0"}:${text}`)
         .join("\n")}`;
       if (screenRefs.liveProgressSignature !== signature) {
         screenRefs.liveProgressSignature = signature;
-        screenRefs.liveProgressLabel.textContent = liveProgressLabelText(live);
+        screenRefs.liveProgressLabel.textContent = liveProgressSummaryText(live);
+        screenRefs.liveProgressCount.textContent = `${progress.length} 步`;
         replaceChildren(
           doc,
           screenRefs.liveProgressList,
@@ -3984,7 +4338,8 @@ export function createMobileApp(options = {}) {
     } else {
       if (screenRefs.liveProgressSignature !== "") {
         screenRefs.liveProgressSignature = "";
-        screenRefs.liveProgressLabel.textContent = liveProgressLabelText(live);
+        screenRefs.liveProgressLabel.textContent = "执行过程";
+        screenRefs.liveProgressCount.textContent = "0 步";
         replaceChildren(doc, screenRefs.liveProgressList, []);
       }
     }
@@ -4010,90 +4365,11 @@ export function createMobileApp(options = {}) {
         replaceChildren(doc, screenRefs.liveReplyBody, []);
       }
     }
-    const showThinking = !hasProgress && !reply.trim();
-    screenRefs.thinkingRow.hidden = !showThinking;
-    if (showThinking) {
-      screenRefs.thinkingText.textContent = live.phase === "accepted" ? "等待响应…" : "正在思考…";
+    const thinkingStatus = liveThinkingStatusText(live);
+    if (screenRefs.thinkingText.textContent !== thinkingStatus) {
+      screenRefs.thinkingText.textContent = thinkingStatus;
     }
-  }
-
-  function clearActivityTimer() {
-    if (activityTimer !== null) {
-      scheduler.clearTimeout(activityTimer);
-      activityTimer = null;
-    }
-  }
-
-  function updateActivityTimerLabel() {
-    if (!screenRefs || !screenRefs.activityEarTimer) {
-      return;
-    }
-    const elapsedSeconds = activityTimerStartedAt
-      ? Math.max(0, Math.floor((Date.now() - activityTimerStartedAt) / 1000))
-      : 0;
-    const minutes = Math.floor(elapsedSeconds / 60);
-    const seconds = String(elapsedSeconds % 60).padStart(2, "0");
-    screenRefs.activityEarTimer.textContent = `${minutes}:${seconds}`;
-  }
-
-  function updateActivityEarBar() {
-    if (!screenRefs || screenRefs.screen !== "session" || !screenRefs.activityEarBar) {
-      return;
-    }
-    const live = state.sessionLiveTurn;
-    const visible = Boolean(
-      live && live.active && state.sessionInteractions.length === 0,
-    );
-    if (!visible) {
-      screenRefs.activityEarBar.hidden = true;
-      screenRefs.activityEarBar.className = "activity-earbar";
-      clearActivityTimer();
-      activityTimerLiveKey = "";
-      activityTimerStartedAt = 0;
-      return;
-    }
-    screenRefs.activityEarBar.hidden = false;
-    let text = live.phase === "accepted" ? "等待响应…" : "正在思考…";
-    let hasError = false;
-    if (live.phase === "cancelling") {
-      text = "正在停止…";
-    } else if (Array.isArray(live.progress)) {
-      const progress = live.progress.map((item) => String(item || ""));
-      const errors = Array.isArray(live.progressErrors) ? live.progressErrors : [];
-      for (let index = progress.length - 1; index >= 0; index -= 1) {
-        if (progress[index]) {
-          text = progress[index];
-          hasError = Boolean(errors[index]);
-          break;
-        }
-      }
-    }
-    screenRefs.activityEarBar.className = `activity-earbar${hasError ? " has-error" : ""}`;
-    if (screenRefs.activityEarText.textContent !== text) {
-      screenRefs.activityEarText.textContent = text;
-    }
-    if (activityTimerLiveKey !== live.key) {
-      activityTimerLiveKey = live.key;
-      activityTimerStartedAt = Date.now();
-      clearActivityTimer();
-    }
-    const canInterrupt = interactionCanInterrupt(state.session);
-    screenRefs.activityEarStop.hidden = !canInterrupt;
-    screenRefs.activityEarStop.disabled = !canInterrupt;
-    screenRefs.activityEarStop.setAttribute(
-      "aria-label",
-      state.interruptBusy ? "正在停止" : "停止",
-    );
-    updateActivityTimerLabel();
-    if (activityTimer === null) {
-      activityTimer = scheduler.setTimeout(() => {
-        activityTimer = null;
-        if (disposed || state.screen !== "session") {
-          return;
-        }
-        updateActivityEarBar();
-      }, 1000);
-    }
+    syncLiveTimer(live);
   }
 
   function updateComposerControls() {
@@ -4112,14 +4388,16 @@ export function createMobileApp(options = {}) {
     const agyRunning = isAgy && running;
     const canStopCodex = isCodex && Boolean(caps.interrupt) && Boolean(session.activeTurnId);
     const canStopAgy = agyRunning && Boolean(caps.interrupt);
-    screenRefs.composerInput.disabled = locked || (agyRunning && !caps.interrupt);
+    const composerInputDisabled = locked || agyRunning;
+    screenRefs.composerInput.disabled = composerInputDisabled;
     screenRefs.composerInput.placeholder = locked
       ? "等待桌面端处理，输入已锁定"
       : agyRunning
         ? caps.interrupt
-          ? "任务运行中，请先停止后再发送"
+          ? "任务运行中，点击右侧停止"
           : "任务运行中，请稍后"
         : "输入消息…";
+    screenRefs.composer.className = `composer${composerInputDisabled ? " is-locked" : ""}`;
     let mode = "send";
     if (isCodex && running && hasText) {
       mode = "steer";
@@ -4524,7 +4802,6 @@ export function createMobileApp(options = {}) {
 
     updateChatFeed();
     updateLiveTurnUI();
-    updateActivityEarBar();
     updateComposerControls();
     updateScrollBottomButton();
     if (
@@ -5223,9 +5500,7 @@ export function createMobileApp(options = {}) {
     };
     state.confirmInterrupt = { open: false, busy: false, error: "" };
     expandedUserMessages.clear();
-    clearActivityTimer();
-    activityTimerLiveKey = "";
-    activityTimerStartedAt = 0;
+    resetLiveTimer();
     lastCompositionEndAt = 0;
     resetScrollFollowState();
     sessionFirstSnapshot = true;
@@ -7084,7 +7359,7 @@ export function createMobileApp(options = {}) {
   function leaveScreen() {
     closeActiveStream();
     detachSessionScrollListener();
-    clearActivityTimer();
+    resetLiveTimer();
     resetSessionControllers();
     stopRunsPolling();
     abortDiff();
@@ -7299,9 +7574,10 @@ export function createMobileApp(options = {}) {
   function dispose() {
     disposed = true;
     detachSessionScrollListener();
-    clearActivityTimer();
+    resetLiveTimer();
     detachVisualViewportListener();
     detachSidebarMediaListener();
+    detachSidebarSwipeListeners();
     abortSidebarInbox();
     closeActiveStream();
     resetSessionControllers();
