@@ -1,6 +1,7 @@
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { common } from '@kit.AbilityKit';
-import { normalizeCanonicalOrigin, originOfUrl, PairPayload, parsePairPayload } from '../model/HostConfig';
+import { isPlaintextHttp, normalizeCanonicalOrigin, originOfUrl, PairPayload, parsePairPayload } from '../model/HostConfig';
+import { probeReachableOrigin } from '../model/OriginProbe';
 import { TokenVault } from '../security/TokenVault';
 
 export const NATIVE_BRIDGE_NAME = 'WeClawNative';
@@ -24,7 +25,9 @@ export class NativeBridgeHost {
   contextProvider: () => common.UIAbilityContext | null = () => null;
   activeOriginProvider: () => string = () => '';
   currentWebOriginProvider: () => string = () => '';
-  switchHostHandler: (origin: string, secret: string) => Promise<void> = async () => {};
+  switchHostHandler: (origin: string, secret: string, origins: string[], skipPlaintextConfirm: boolean) => Promise<void> = async () => {};
+  candidateStoreHandler: (origins: string[], selectedOrigin: string) => void = () => {};
+  noticeHandler: (message: string) => void = () => {};
   hostSwitcherHandler: () => void = () => {};
   statusBarHandler: (style: string) => void = () => {};
   networkStateHandler: (state: string, baseUrl: string) => void = () => {};
@@ -180,23 +183,61 @@ export class NativeBridge {
       throw new Error('二维码内容无效');
     }
     const activeOrigin = this.host.activeOriginProvider();
-    if (payload.origin === '' || activeOrigin === '' || payload.origin === activeOrigin) {
+    const candidates = payload.origins.length > 0
+      ? payload.origins
+      : (payload.origin !== '' ? [payload.origin] : []);
+    if (candidates.length === 0) {
       const text = this.pairPayloadText(payload);
       if (text === '') {
         throw new Error('二维码内容无效');
       }
       return text;
     }
-    const confirmed = await this.host.confirmHandler(
-      '切换主机？',
-      `二维码属于 ${payload.origin}。确认后原生壳会切换主机并重新加载页面，当前页面不会收到新主机的配对密钥。`,
-    );
-    if (!confirmed) {
-      throw new Error('已取消跨主机切换');
+    let selectedOrigin = payload.origin !== '' ? payload.origin : candidates[0];
+    if (candidates.length > 1) {
+      this.scanPending = true;
+      try {
+        selectedOrigin = await probeReachableOrigin(candidates);
+      } finally {
+        this.scanPending = false;
+      }
+      if (selectedOrigin === '') {
+        throw new Error('未探测到可用的 WeClaw 服务，请检查网络后重试');
+      }
+    }
+    if (payload.secret === '') {
+      if (selectedOrigin !== activeOrigin) {
+        throw new Error('该二维码缺少配对密钥，无法切换主机');
+      }
+      if (candidates.length > 1) {
+        this.host.candidateStoreHandler(candidates, selectedOrigin);
+      }
+      const text = this.pairPayloadText(payload);
+      if (text === '') {
+        throw new Error('二维码内容无效');
+      }
+      return text;
+    }
+    if (selectedOrigin !== activeOrigin) {
+      const plaintextNotice = isPlaintextHttp(selectedOrigin)
+        ? ` ${selectedOrigin} 使用明文 HTTP，链路内容可能被同网段设备读取，请仅在可信网络中使用。`
+        : '';
+      const confirmed = await this.host.confirmHandler(
+        '切换主机？',
+        `二维码属于 ${selectedOrigin}。确认后原生壳会切换主机并重新加载页面，当前页面不会收到新主机的配对密钥。${plaintextNotice}`,
+      );
+      if (!confirmed) {
+        throw new Error('已取消跨主机切换');
+      }
     }
     this.scanPending = true;
     try {
-      await this.host.switchHostHandler(payload.origin, payload.secret);
+      await this.host.switchHostHandler(
+        selectedOrigin,
+        payload.secret,
+        candidates,
+        selectedOrigin !== activeOrigin,
+      );
     } finally {
       this.scanPending = false;
     }

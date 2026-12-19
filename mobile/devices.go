@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -101,6 +102,7 @@ type DeviceManager struct {
 	mu           sync.Mutex
 	storePath    string
 	publicOrigin string
+	extraOrigins []string
 	now          func() time.Time
 	devices      map[string]*deviceRecord
 	pairs        map[string]*pairRecord
@@ -132,6 +134,7 @@ func NewDeviceManager(cfg config.MobileConfig, options ...DeviceManagerOption) (
 	}
 	m := &DeviceManager{
 		publicOrigin: normalized.PublicOrigin,
+		extraOrigins: append([]string(nil), normalized.ExtraOrigins...),
 		now:          time.Now,
 		devices:      make(map[string]*deviceRecord),
 		pairs:        make(map[string]*pairRecord),
@@ -246,9 +249,13 @@ func (m *DeviceManager) CreatePair() (PairOffer, error) {
 		ExpiresAt: now.Add(pairTTL),
 	}
 	m.pairs[id] = record
+	qrURL := m.publicOrigin + "/#pair=" + secret
+	if len(m.extraOrigins) > 0 {
+		qrURL += "&origins=" + url.QueryEscape(strings.Join(m.extraOrigins, ","))
+	}
 	return PairOffer{
 		PairID: id, Code: code, Secret: secret,
-		QRURL:     m.publicOrigin + "/#pair=" + secret,
+		QRURL:     qrURL,
 		ExpiresAt: record.ExpiresAt.UTC().Format(time.RFC3339),
 	}, nil
 }

@@ -35,7 +35,9 @@ type Config struct {
 type MobileConfig struct {
 	Enabled           bool               `json:"enabled,omitempty"`
 	Addr              string             `json:"addr,omitempty"`
+	ExtraAddrs        []string           `json:"extra_addrs,omitempty"`
 	PublicOrigin      string             `json:"public_origin,omitempty"`
+	ExtraOrigins      []string           `json:"extra_origins,omitempty"`
 	AllowInsecureHTTP bool               `json:"allow_insecure_http,omitempty"`
 	AIRuns            MobileAIRunsConfig `json:"ai_runs,omitempty"`
 }
@@ -458,48 +460,156 @@ func (c *Config) Validate() error {
 
 // normalize 返回传入规范化后的移动端配置副本。
 func (m MobileConfig) normalize() (MobileConfig, *url.URL, error) {
-	m.Addr = strings.TrimSpace(m.Addr)
-	if m.Addr == "" {
-		m.Addr = "127.0.0.1:18012"
+	addr, err := normalizeMobileAddr(m.Addr, "127.0.0.1:18012", m.AllowInsecureHTTP)
+	if err != nil {
+		return MobileConfig{}, nil, fmt.Errorf("mobile.addr %w", err)
 	}
-	host, port, err := net.SplitHostPort(m.Addr)
+	m.Addr = addr
+	seenAddrs := map[string]struct{}{addr: {}}
+	extraAddrs := make([]string, 0, len(m.ExtraAddrs))
+	for index, raw := range m.ExtraAddrs {
+		extraAddr, err := normalizeMobileAddr(raw, "", m.AllowInsecureHTTP)
+		if err != nil {
+			return MobileConfig{}, nil, fmt.Errorf("mobile.extra_addrs[%d] %w", index, err)
+		}
+		if _, exists := seenAddrs[extraAddr]; exists {
+			continue
+		}
+		seenAddrs[extraAddr] = struct{}{}
+		extraAddrs = append(extraAddrs, extraAddr)
+	}
+	if len(extraAddrs) == 0 {
+		m.ExtraAddrs = nil
+	} else {
+		m.ExtraAddrs = extraAddrs
+	}
+
+	publicOrigin, origin, err := normalizeMobileOrigin(m.PublicOrigin, m.AllowInsecureHTTP)
+	if err != nil {
+		return MobileConfig{}, nil, fmt.Errorf("mobile.public_origin %w", err)
+	}
+	if publicOrigin == "" {
+		return MobileConfig{}, nil, fmt.Errorf("mobile.public_origin is required when mobile is enabled")
+	}
+	m.PublicOrigin = publicOrigin
+	seenOrigins := map[string]struct{}{strings.ToLower(publicOrigin): {}}
+	extraOrigins := make([]string, 0, len(m.ExtraOrigins))
+	for index, raw := range m.ExtraOrigins {
+		extraOrigin, parsed, err := normalizeMobileOrigin(raw, m.AllowInsecureHTTP)
+		if err != nil {
+			return MobileConfig{}, nil, fmt.Errorf("mobile.extra_origins[%d] %w", index, err)
+		}
+		if extraOrigin == "" {
+			return MobileConfig{}, nil, fmt.Errorf("mobile.extra_origins[%d] must not be empty", index)
+		}
+		if !strings.EqualFold(parsed.Scheme, origin.Scheme) {
+			return MobileConfig{}, nil, fmt.Errorf("mobile.extra_origins[%d] scheme must match mobile.public_origin", index)
+		}
+		key := strings.ToLower(extraOrigin)
+		if _, exists := seenOrigins[key]; exists {
+			continue
+		}
+		seenOrigins[key] = struct{}{}
+		extraOrigins = append(extraOrigins, extraOrigin)
+	}
+	if len(extraOrigins) == 0 {
+		m.ExtraOrigins = nil
+	} else {
+		m.ExtraOrigins = extraOrigins
+	}
+	return m, origin, nil
+}
+
+// normalizeMobileAddr 校验单个监听地址并按 IP 字符串规范化。
+func normalizeMobileAddr(raw, defaultAddr string, allowInsecureHTTP bool) (string, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		value = defaultAddr
+	}
+	host, port, err := net.SplitHostPort(value)
 	if err != nil || strings.TrimSpace(port) == "" {
-		return MobileConfig{}, nil, fmt.Errorf("mobile.addr must be host:port; got %q", m.Addr)
+		return "", fmt.Errorf("must be host:port; got %q", value)
 	}
 	portNumber, portErr := strconv.Atoi(port)
 	if portErr != nil || portNumber < 0 || portNumber > 65535 {
-		return MobileConfig{}, nil, fmt.Errorf("mobile.addr has an invalid port")
+		return "", fmt.Errorf("has an invalid port")
 	}
 	host = strings.TrimSpace(host)
 	if host == "" {
-		return MobileConfig{}, nil, fmt.Errorf("mobile.addr must not use a wildcard host")
+		return "", fmt.Errorf("must not use a wildcard host")
 	}
 	if ip, parseErr := netip.ParseAddr(strings.Trim(host, "[]")); parseErr == nil {
 		if ip.IsUnspecified() {
-			return MobileConfig{}, nil, fmt.Errorf("mobile.addr must not use a wildcard host")
+			return "", fmt.Errorf("must not use a wildcard host")
 		}
 		host = ip.String()
 	}
-	if !isMobileLoopbackHost(host) && !m.AllowInsecureHTTP {
-		return MobileConfig{}, nil, fmt.Errorf("mobile non-loopback addr requires allow_insecure_http=true")
+	if !isMobileLoopbackHost(host) && !allowInsecureHTTP {
+		return "", fmt.Errorf("non-loopback addr requires allow_insecure_http=true")
 	}
-	m.PublicOrigin = strings.TrimRight(strings.TrimSpace(m.PublicOrigin), "/")
-	if m.PublicOrigin == "" {
-		return MobileConfig{}, nil, fmt.Errorf("mobile.public_origin is required when mobile is enabled")
+	return net.JoinHostPort(host, strconv.Itoa(portNumber)), nil
+}
+
+// normalizeMobileOrigin 校验单个 http(s) Origin；空值返回空字符串供调用方决定是否必填。
+func normalizeMobileOrigin(raw string, allowInsecureHTTP bool) (string, *url.URL, error) {
+	value := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if value == "" {
+		return "", nil, nil
 	}
-	origin, err := url.Parse(m.PublicOrigin)
+	origin, err := url.Parse(value)
 	if err != nil || origin.Opaque != "" || origin.User != nil || origin.Host == "" ||
 		origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" ||
 		(origin.Scheme != "http" && origin.Scheme != "https") {
-		return MobileConfig{}, nil, fmt.Errorf("mobile.public_origin must be an http(s) origin without path, query, fragment, or userinfo")
+		return "", nil, fmt.Errorf("must be an http(s) origin without path, query, fragment, or userinfo")
 	}
-	if strings.Contains(m.PublicOrigin, "?") || strings.Contains(m.PublicOrigin, "#") {
-		return MobileConfig{}, nil, fmt.Errorf("mobile.public_origin must not contain query or fragment")
+	if strings.Contains(value, "?") || strings.Contains(value, "#") {
+		return "", nil, fmt.Errorf("must not contain query or fragment")
 	}
-	if origin.Scheme == "http" && !m.AllowInsecureHTTP {
-		return MobileConfig{}, nil, fmt.Errorf("mobile http public_origin requires allow_insecure_http=true")
+	if origin.Scheme == "http" && !allowInsecureHTTP {
+		return "", nil, fmt.Errorf("requires allow_insecure_http=true")
 	}
-	return m, origin, nil
+	defaultPort := ""
+	switch origin.Scheme {
+	case "https":
+		defaultPort = "443"
+	case "http":
+		defaultPort = "80"
+	}
+	if defaultPort != "" && origin.Port() == defaultPort {
+		origin.Host = strings.TrimSuffix(origin.Host, ":"+defaultPort)
+	}
+	canonical := origin.Scheme + "://" + origin.Host
+	return canonical, origin, nil
+}
+
+// AllAddrs 返回主监听地址与全部附加地址，主地址始终在首位。
+func (m MobileConfig) AllAddrs() []string {
+	primary := strings.TrimSpace(m.Addr)
+	if primary == "" {
+		primary = "127.0.0.1:18012"
+	}
+	addrs := []string{primary}
+	for _, raw := range m.ExtraAddrs {
+		if addr := strings.TrimSpace(raw); addr != "" {
+			addrs = append(addrs, addr)
+		}
+	}
+	return addrs
+}
+
+// AllOrigins 返回主公网 Origin 与全部附加 Origin，主 Origin 始终在首位。
+func (m MobileConfig) AllOrigins() []string {
+	primary := strings.TrimRight(strings.TrimSpace(m.PublicOrigin), "/")
+	origins := make([]string, 0, 1+len(m.ExtraOrigins))
+	if primary != "" {
+		origins = append(origins, primary)
+	}
+	for _, raw := range m.ExtraOrigins {
+		if origin := strings.TrimRight(strings.TrimSpace(raw), "/"); origin != "" {
+			origins = append(origins, origin)
+		}
+	}
+	return origins
 }
 
 // Normalize 返回补全默认监听地址并规范化 Origin 的移动端配置。

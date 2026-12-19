@@ -523,13 +523,13 @@ func (runtime *startRuntime) startServices() error {
 		if err != nil {
 			return fmt.Errorf("prepare mobile server: %w", err)
 		}
-		ln, err := server.Listen()
+		listeners, err := server.ListenAll()
 		if err != nil {
 			return fmt.Errorf("listen mobile server: %w", err)
 		}
 		mobileServer = server
 		go func() {
-			if err := server.Serve(runtime.ctx, ln); err != nil {
+			if err := server.ServeAll(runtime.ctx, listeners); err != nil {
 				log.Printf("Mobile server error: %v", err)
 			}
 		}()

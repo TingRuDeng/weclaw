@@ -3,6 +3,7 @@ package mobile
 import (
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -202,5 +203,51 @@ func TestCreatePairKeepsOnlyOneActiveRecord(t *testing.T) {
 	}
 	if _, err := manager.ConsumePair(PairCredentials{Code: fourth.Code}, "web", "", ""); !errors.Is(err, ErrPairInvalid) {
 		t.Fatalf("fifth wrong attempt must invalidate current pair: %v", err)
+	}
+}
+
+func TestCreatePairQRURLIncludesExtraOrigins(t *testing.T) {
+	manager, err := NewDeviceManager(config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:18012",
+		PublicOrigin: "https://mobile.example.com",
+		ExtraOrigins: []string{"https://tail.example.com", "https://lan.example.com"},
+	}, WithDeviceStorePath(filepath.Join(t.TempDir(), "devices.json")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer, err := manager.CreatePair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := "https://mobile.example.com/#pair=" + offer.Secret
+	if !strings.HasPrefix(offer.QRURL, prefix) {
+		t.Fatalf("QRURL = %q, want prefix %q", offer.QRURL, prefix)
+	}
+	beforeFragment := strings.SplitN(offer.QRURL, "#", 2)[0]
+	if strings.Contains(beforeFragment, "?") || strings.Contains(beforeFragment, "&") {
+		t.Fatalf("QRURL query leaked outside fragment: %q", offer.QRURL)
+	}
+	fragment := strings.TrimPrefix(offer.QRURL, prefix)
+	values, err := url.ParseQuery(strings.TrimPrefix(fragment, "&"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if values.Get("origins") != "https://tail.example.com,https://lan.example.com" {
+		t.Fatalf("origins = %q", values.Get("origins"))
+	}
+}
+
+func TestCreatePairQRURLKeepsLegacyFormatWithoutExtraOrigins(t *testing.T) {
+	manager, err := NewDeviceManager(mobileTestConfig("https://mobile.example.com"),
+		WithDeviceStorePath(filepath.Join(t.TempDir(), "devices.json")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer, err := manager.CreatePair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "https://mobile.example.com/#pair=" + offer.Secret; offer.QRURL != want {
+		t.Fatalf("QRURL = %q, want %q", offer.QRURL, want)
 	}
 }

@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/TingRuDeng/weclaw/config"
@@ -67,15 +69,15 @@ func WithPairThrottle(throttle *auththrottle.Throttle) Option {
 
 // Server 是 /mobile/v1/* 独立监听服务，不持有本机高敏 API 控制器。
 type Server struct {
-	cfg          config.MobileConfig
-	manager      *DeviceManager
-	control      *messaging.ControlFacade
-	runs         RunsClient
-	originURL    *url.URL
-	publicOrigin string
-	secureOrigin bool
-	addr         string
-	pairThrottle *auththrottle.Throttle
+	cfg            config.MobileConfig
+	manager        *DeviceManager
+	control        *messaging.ControlFacade
+	runs           RunsClient
+	secureOrigin   bool
+	addr           string
+	addrs          []string
+	allowedOrigins []*url.URL
+	pairThrottle   *auththrottle.Throttle
 
 	hub             *sseHub
 	onRevokeCancel  func()
@@ -90,9 +92,17 @@ func NewServer(cfg config.MobileConfig, control *messaging.ControlFacade, option
 		return nil, err
 	}
 	s := &Server{
-		cfg: normalized, control: control, originURL: origin,
-		publicOrigin: normalized.PublicOrigin, secureOrigin: origin.Scheme == "https",
-		addr: normalized.Addr, pairThrottle: auththrottle.New(), hub: newSSEHub(),
+		cfg: normalized, control: control, secureOrigin: origin.Scheme == "https",
+		addr: normalized.Addr, addrs: normalized.AllAddrs(),
+		pairThrottle: auththrottle.New(), hub: newSSEHub(),
+	}
+	for _, rawOrigin := range normalized.AllOrigins() {
+		parsed, err := url.Parse(rawOrigin)
+		if err != nil || parsed.Host == "" {
+			return nil, fmt.Errorf("invalid mobile origin %q", rawOrigin)
+		}
+		parsed.Host = stripDefaultPort(parsed.Host, parsed.Scheme)
+		s.allowedOrigins = append(s.allowedOrigins, parsed)
 	}
 	for _, option := range options {
 		option(s)
@@ -132,16 +142,42 @@ func (s *Server) Listen() (net.Listener, error) {
 	return net.Listen("tcp", s.addr)
 }
 
+// ListenAll 绑定主监听地址与全部附加地址；附加地址不存在时仅警告跳过。
+func (s *Server) ListenAll() ([]net.Listener, error) {
+	if s == nil {
+		return nil, fmt.Errorf("mobile server is nil")
+	}
+	addrs := s.addrs
+	if len(addrs) == 0 {
+		addrs = []string{s.addr}
+	}
+	listeners := make([]net.Listener, 0, len(addrs))
+	for index, addr := range addrs {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			if index > 0 && errors.Is(err, syscall.EADDRNOTAVAIL) {
+				log.Printf("[mobile] skipping unavailable extra addr %s: %v", addr, err)
+				continue
+			}
+			for _, opened := range listeners {
+				_ = opened.Close()
+			}
+			if index == 0 {
+				return nil, err
+			}
+			return nil, fmt.Errorf("listen mobile extra addr %s: %w", addr, err)
+		}
+		listeners = append(listeners, ln)
+	}
+	return listeners, nil
+}
+
 // Serve 在 ln 上提供服务，并在 ctx 取消时关闭所有 SSE 连接后优雅退出。
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	if ln == nil {
 		return fmt.Errorf("mobile listener is nil")
 	}
-	srv := &http.Server{
-		Handler:           s.Handler(),
-		ReadHeaderTimeout: mobileReadHeaderTimeout,
-		IdleTimeout:       mobileIdleTimeout,
-	}
+	srv := s.newHTTPServer()
 	done := make(chan struct{})
 	go func() {
 		select {
@@ -160,6 +196,88 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		return nil
 	}
 	return err
+}
+
+// ServeAll 在每个 listener 上共享同一 Handler 提供服务，ctx 取消时并发优雅关闭全部 server。
+func (s *Server) ServeAll(ctx context.Context, listeners []net.Listener) error {
+	if s == nil {
+		return fmt.Errorf("mobile server is nil")
+	}
+	if len(listeners) == 0 {
+		return fmt.Errorf("mobile listeners are empty")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	servers := make([]*http.Server, 0, len(listeners))
+	for _, ln := range listeners {
+		if ln == nil {
+			return fmt.Errorf("mobile listener is nil")
+		}
+		servers = append(servers, s.newHTTPServer())
+	}
+	errCh := make(chan error, len(listeners))
+	var shutdownOnce sync.Once
+	var shutdown func()
+	shutdown = func() {
+		shutdownOnce.Do(func() {
+			if s.hub != nil {
+				s.hub.closeAll()
+			}
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var wg sync.WaitGroup
+			for _, srv := range servers {
+				wg.Add(1)
+				go func(srv *http.Server) {
+					defer wg.Done()
+					_ = srv.Shutdown(shutdownCtx)
+				}(srv)
+			}
+			wg.Wait()
+		})
+	}
+	var serveWG sync.WaitGroup
+	for index, ln := range listeners {
+		srv := servers[index]
+		serveWG.Add(1)
+		go func(srv *http.Server, ln net.Listener) {
+			defer serveWG.Done()
+			log.Printf("[mobile] listening on %s", ln.Addr().String())
+			err := srv.Serve(ln)
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+				shutdown()
+			}
+		}(srv, ln)
+	}
+	stop := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			shutdown()
+		case <-stop:
+		}
+	}()
+	serveWG.Wait()
+	close(stop)
+	shutdown()
+	close(errCh)
+	var firstErr error
+	for err := range errCh {
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (s *Server) newHTTPServer() *http.Server {
+	return &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: mobileReadHeaderTimeout,
+		IdleTimeout:       mobileIdleTimeout,
+	}
 }
 
 // Close 关闭活跃 SSE 并解除吊销监听。
@@ -278,10 +396,11 @@ func (s *Server) validateRequestBoundary(r *http.Request) error {
 	if hasQueryToken(r.URL.Query()) {
 		return newAPIError(http.StatusBadRequest, "invalid_request", "禁止在 URL 查询参数中携带 Token")
 	}
-	if !strings.EqualFold(strings.TrimSpace(r.Host), s.originURL.Host) {
+	matchedOrigin := s.matchedOriginForHost(r)
+	if matchedOrigin == nil {
 		return newAPIError(http.StatusForbidden, "origin_forbidden", "Host 与公网 Origin 不匹配")
 	}
-	if err := validateForwardedHeaders(r, s.originURL); err != nil {
+	if err := validateForwardedHeaders(r, matchedOrigin); err != nil {
 		return err
 	}
 	origins := r.Header.Values("Origin")
@@ -290,11 +409,65 @@ func (s *Server) validateRequestBoundary(r *http.Request) error {
 	}
 	if len(origins) == 1 {
 		origin := strings.TrimSpace(origins[0])
-		if !strings.EqualFold(origin, s.publicOrigin) {
+		if !strings.EqualFold(normalizeOriginHeaderValue(origin), canonicalOriginString(matchedOrigin)) {
 			return newAPIError(http.StatusForbidden, "origin_forbidden", "Origin 与公网 Origin 不匹配")
 		}
 	}
 	return nil
+}
+
+func (s *Server) matchedOriginForHost(r *http.Request) *url.URL {
+	host := strings.TrimSpace(r.Host)
+	for _, origin := range s.allowedOrigins {
+		if origin == nil {
+			continue
+		}
+		scheme := strings.ToLower(origin.Scheme)
+		if strings.EqualFold(stripDefaultPort(host, scheme), stripDefaultPort(origin.Host, scheme)) {
+			return origin
+		}
+	}
+	return nil
+}
+
+func stripDefaultPort(host, scheme string) string {
+	host = strings.TrimSpace(host)
+	defaultPort := ""
+	switch strings.ToLower(scheme) {
+	case "https":
+		defaultPort = "443"
+	case "http":
+		defaultPort = "80"
+	}
+	if defaultPort == "" {
+		return host
+	}
+	return strings.TrimSuffix(host, ":"+defaultPort)
+}
+
+func canonicalOriginString(origin *url.URL) string {
+	if origin == nil {
+		return ""
+	}
+	scheme := strings.ToLower(origin.Scheme)
+	return scheme + "://" + stripDefaultPort(origin.Host, scheme)
+}
+
+func normalizeOriginHeaderValue(raw string) string {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return ""
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Host == "" || parsed.User != nil ||
+		parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return value
+	}
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return value
+	}
+	return canonicalOriginString(parsed)
 }
 
 func hasQueryToken(values url.Values) bool {
@@ -310,7 +483,7 @@ func hasQueryToken(values url.Values) bool {
 
 func validateForwardedHeaders(r *http.Request, origin *url.URL) error {
 	if value := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); value != "" &&
-		!strings.EqualFold(value, origin.Host) {
+		!strings.EqualFold(stripDefaultPort(value, origin.Scheme), stripDefaultPort(origin.Host, origin.Scheme)) {
 		return newAPIError(http.StatusForbidden, "origin_forbidden", "转发 Host 头与公网 Origin 不匹配")
 	}
 	if value := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); value != "" &&
@@ -334,8 +507,12 @@ func validateForwardedHeaders(r *http.Request, origin *url.URL) error {
 }
 
 func (s *Server) hasExpectedOrigin(r *http.Request) bool {
+	matchedOrigin := s.matchedOriginForHost(r)
+	if matchedOrigin == nil {
+		return false
+	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	return origin != "" && strings.EqualFold(origin, s.publicOrigin)
+	return origin != "" && strings.EqualFold(normalizeOriginHeaderValue(origin), canonicalOriginString(matchedOrigin))
 }
 
 func (s *Server) nextRESTContext(r *http.Request) (context.Context, context.CancelFunc) {

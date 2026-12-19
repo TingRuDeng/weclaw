@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -120,10 +123,14 @@ type mobileFixture struct {
 
 func newMobileFixture(t *testing.T, origin string) *mobileFixture {
 	t.Helper()
-	cfg := config.MobileConfig{
+	return newMobileFixtureWithConfig(t, config.MobileConfig{
 		Enabled: true, Addr: "127.0.0.1:0", PublicOrigin: origin,
 		AllowInsecureHTTP: strings.HasPrefix(origin, "http://"),
-	}
+	})
+}
+
+func newMobileFixtureWithConfig(t *testing.T, cfg config.MobileConfig) *mobileFixture {
+	t.Helper()
 	normalized, _, err := cfg.Normalize()
 	if err != nil {
 		t.Fatal(err)
@@ -152,17 +159,22 @@ func newMobileFixture(t *testing.T, origin string) *mobileFixture {
 		server.Close()
 		facade.Close()
 	})
-	parsed, err := url.Parse(origin)
+	parsed, err := url.Parse(normalized.PublicOrigin)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return &mobileFixture{
 		server: server, ts: ts, manager: manager, facade: facade,
-		ag: ag, runs: runs, origin: origin, host: parsed.Host,
+		ag: ag, runs: runs, origin: normalized.PublicOrigin, host: parsed.Host,
 	}
 }
 
 func (f *mobileFixture) do(t *testing.T, method string, path string, headers map[string]string, body string) *http.Response {
+	t.Helper()
+	return f.doWithHost(t, method, path, f.host, headers, body)
+}
+
+func (f *mobileFixture) doWithHost(t *testing.T, method string, path string, host string, headers map[string]string, body string) *http.Response {
 	t.Helper()
 	var reader io.Reader
 	if body != "" {
@@ -172,7 +184,7 @@ func (f *mobileFixture) do(t *testing.T, method string, path string, headers map
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Host = f.host
+	req.Host = host
 	for key, value := range headers {
 		req.Header.Set(key, value)
 	}
@@ -786,5 +798,450 @@ func TestRunsEndpointsWhitelistErrorsAndDiffQueryGuard(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("ai_runs_unavailable status=%d", resp.StatusCode)
+	}
+}
+
+func newMobileListenServer(t *testing.T, cfg config.MobileConfig) *Server {
+	t.Helper()
+	normalized, _, err := cfg.Normalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := NewDeviceManager(normalized, WithDeviceStorePath(filepath.Join(t.TempDir(), "devices.json")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(normalized, nil, WithDeviceManager(manager))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	return server
+}
+
+func TestMobileMultiOriginRequestBoundary(t *testing.T) {
+	f := newMobileFixtureWithConfig(t, config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:0",
+		PublicOrigin: "https://mobile.example.com",
+		ExtraOrigins: []string{"https://tail.example.com"},
+	})
+	cases := []struct {
+		name    string
+		host    string
+		headers map[string]string
+		status  int
+	}{
+		{
+			name:   "extra host accepted",
+			host:   "tail.example.com",
+			status: http.StatusUnauthorized,
+		},
+		{
+			name:    "extra host with matching origin accepted",
+			host:    "tail.example.com",
+			headers: map[string]string{"Origin": "https://tail.example.com"},
+			status:  http.StatusUnauthorized,
+		},
+		{
+			name:    "primary origin cannot target extra host",
+			host:    "tail.example.com",
+			headers: map[string]string{"Origin": "https://mobile.example.com"},
+			status:  http.StatusForbidden,
+		},
+		{
+			name:    "extra origin cannot target primary host",
+			host:    "mobile.example.com",
+			headers: map[string]string{"Origin": "https://tail.example.com"},
+			status:  http.StatusForbidden,
+		},
+		{
+			name: "extra forwarded headers match extra host",
+			host: "tail.example.com",
+			headers: map[string]string{
+				"X-Forwarded-Host": "tail.example.com", "X-Forwarded-Proto": "https", "X-Forwarded-Port": "443",
+			},
+			status: http.StatusUnauthorized,
+		},
+		{
+			name:    "primary forwarded host rejected on extra host",
+			host:    "tail.example.com",
+			headers: map[string]string{"X-Forwarded-Host": "mobile.example.com"},
+			status:  http.StatusForbidden,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := f.doWithHost(t, http.MethodGet, "/mobile/v1/session", tc.host, tc.headers, "")
+			resp.Body.Close()
+			if resp.StatusCode != tc.status {
+				t.Fatalf("status=%d, want %d", resp.StatusCode, tc.status)
+			}
+		})
+	}
+}
+
+func TestHasExpectedOriginMatchesRequestHost(t *testing.T) {
+	f := newMobileFixtureWithConfig(t, config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:0",
+		PublicOrigin: "https://mobile.example.com",
+		ExtraOrigins: []string{"https://tail.example.com"},
+	})
+	req := httptest.NewRequest(http.MethodPost, "https://tail.example.com/mobile/v1/session", nil)
+	req.Host = "tail.example.com"
+	req.Header.Set("Origin", "https://tail.example.com")
+	if !f.server.hasExpectedOrigin(req) {
+		t.Fatal("hasExpectedOrigin() = false for matching extra host and origin")
+	}
+	req.Header.Set("Origin", "https://mobile.example.com")
+	if f.server.hasExpectedOrigin(req) {
+		t.Fatal("hasExpectedOrigin() = true for origin belonging to another host")
+	}
+	req.Host = "mobile.example.com"
+	req.Header.Set("Origin", "https://tail.example.com")
+	if f.server.hasExpectedOrigin(req) {
+		t.Fatal("hasExpectedOrigin() = true for mismatched extra origin")
+	}
+}
+
+func TestListenAllSkipsUnavailableExtraAddr(t *testing.T) {
+	probe, probeErr := net.Listen("tcp", "192.0.2.1:0")
+	if probeErr == nil {
+		_ = probe.Close()
+		t.Skip("environment allows binding TEST-NET address")
+	}
+	if !errors.Is(probeErr, syscall.EADDRNOTAVAIL) {
+		t.Skipf("environment returned non-EADDRNOTAVAIL error: %v", probeErr)
+	}
+	server := newMobileListenServer(t, config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:0",
+		ExtraAddrs:        []string{"192.0.2.1:0"},
+		PublicOrigin:      "https://mobile.example.com",
+		AllowInsecureHTTP: true,
+	})
+	listeners, err := server.ListenAll()
+	if err != nil {
+		t.Fatalf("ListenAll() error = %v", err)
+	}
+	defer func() {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+	}()
+	if len(listeners) != 1 {
+		t.Fatalf("len(listeners) = %d, want 1", len(listeners))
+	}
+}
+
+func TestListenAllClosesOpenedListenersOnExtraBindError(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	port := occupied.Addr().(*net.TCPAddr).Port
+	server := newMobileListenServer(t, config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:0",
+		ExtraAddrs:   []string{"127.0.0.1:" + strconv.Itoa(port)},
+		PublicOrigin: "https://mobile.example.com",
+	})
+	listeners, err := server.ListenAll()
+	if err == nil {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+		t.Fatal("ListenAll() error = nil, want extra bind error")
+	}
+	if !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("ListenAll() error = %v, want EADDRINUSE", err)
+	}
+	if len(listeners) != 0 {
+		t.Fatalf("listeners = %#v, want none", listeners)
+	}
+}
+
+func TestListenAllMainBindErrorFails(t *testing.T) {
+	server := newMobileListenServer(t, config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:0",
+		ExtraAddrs:   []string{"127.0.0.1:0"},
+		PublicOrigin: "https://mobile.example.com",
+	})
+	server.addrs = []string{"127.0.0.1:notaport", "127.0.0.1:0"}
+	listeners, err := server.ListenAll()
+	if err == nil {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+		t.Fatal("ListenAll() error = nil, want main bind error")
+	}
+	if len(listeners) != 0 {
+		t.Fatalf("listeners = %#v, want none", listeners)
+	}
+}
+
+func TestServeAllServesEveryListenerAndShutsDown(t *testing.T) {
+	server := newMobileListenServer(t, config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:0",
+		ExtraAddrs:   []string{"localhost:0"},
+		PublicOrigin: "https://mobile.example.com",
+		ExtraOrigins: []string{"https://tail.example.com"},
+	})
+	listeners, err := server.ListenAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listeners) != 2 {
+		t.Fatalf("len(listeners) = %d, want 2", len(listeners))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- server.ServeAll(ctx, listeners) }()
+	for index, host := range []string{"mobile.example.com", "tail.example.com"} {
+		req, err := http.NewRequest(http.MethodGet, "http://"+listeners[index].Addr().String()+"/mobile/v1/session", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = host
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("listener %d request error = %v", index, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("listener %d status = %d, want 401", index, resp.StatusCode)
+		}
+	}
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("ServeAll() error = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServeAll() did not exit after context cancellation")
+	}
+}
+
+func TestServeAllReturnsListenerErrorAndShutsDownPeers(t *testing.T) {
+	server := newMobileListenServer(t, config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:0",
+		ExtraAddrs:   []string{"localhost:0"},
+		PublicOrigin: "https://mobile.example.com",
+	})
+	listeners, err := server.ListenAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listeners) != 2 {
+		t.Fatalf("len(listeners) = %d, want 2", len(listeners))
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- server.ServeAll(context.Background(), listeners) }()
+	_ = listeners[0].Close()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("ServeAll() error = nil, want listener error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServeAll() did not exit after listener error")
+	}
+	conn, dialErr := net.DialTimeout("tcp", listeners[1].Addr().String(), time.Second)
+	if dialErr == nil {
+		_ = conn.Close()
+		t.Fatal("peer listener still accepting after ServeAll error shutdown")
+	}
+}
+
+func TestMobileStaticUIRootProbeMarkerOnHeadAndGet(t *testing.T) {
+	f := newMobileFixture(t, "https://mobile.example.com")
+	resp := f.do(t, http.MethodHead, "/", nil, "")
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(body) != 0 {
+		t.Fatalf("HEAD / status=%d bodyLen=%d", resp.StatusCode, len(body))
+	}
+	if got := resp.Header.Get("X-WeClaw-Mobile"); got != "1" {
+		t.Fatalf("HEAD / X-WeClaw-Mobile = %q, want 1", got)
+	}
+	resp = f.do(t, http.MethodGet, "/", nil, "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / status=%d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("X-WeClaw-Mobile"); got != "1" {
+		t.Fatalf("GET / X-WeClaw-Mobile = %q, want 1", got)
+	}
+}
+
+func TestMobileRequestBoundaryAcceptsDefaultPorts(t *testing.T) {
+	f := newMobileFixtureWithConfig(t, config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:0",
+		PublicOrigin: "https://mobile.example.com:443",
+		ExtraOrigins: []string{"https://tail.example.com:443"},
+	})
+	cases := []struct {
+		name    string
+		host    string
+		headers map[string]string
+		status  int
+	}{
+		{
+			name:   "primary host without port",
+			host:   "mobile.example.com",
+			status: http.StatusUnauthorized,
+		},
+		{
+			name:   "primary host with default port",
+			host:   "mobile.example.com:443",
+			status: http.StatusUnauthorized,
+		},
+		{
+			name:    "host explicit default port origin without port",
+			host:    "mobile.example.com:443",
+			headers: map[string]string{"Origin": "https://mobile.example.com"},
+			status:  http.StatusUnauthorized,
+		},
+		{
+			name:    "host without port origin explicit default port",
+			host:    "mobile.example.com",
+			headers: map[string]string{"Origin": "https://mobile.example.com:443"},
+			status:  http.StatusUnauthorized,
+		},
+		{
+			name:    "extra host explicit default port with matching origin",
+			host:    "tail.example.com:443",
+			headers: map[string]string{"Origin": "https://tail.example.com:443"},
+			status:  http.StatusUnauthorized,
+		},
+		{
+			name:    "cross origin extra host with primary origin",
+			host:    "tail.example.com:443",
+			headers: map[string]string{"Origin": "https://mobile.example.com:443"},
+			status:  http.StatusForbidden,
+		},
+		{
+			name:    "cross origin primary host with extra origin",
+			host:    "mobile.example.com",
+			headers: map[string]string{"Origin": "https://tail.example.com"},
+			status:  http.StatusForbidden,
+		},
+		{
+			name: "forwarded host explicit default port accepted",
+			host: "mobile.example.com:443",
+			headers: map[string]string{
+				"X-Forwarded-Host": "mobile.example.com:443", "X-Forwarded-Proto": "https", "X-Forwarded-Port": "443",
+			},
+			status: http.StatusUnauthorized,
+		},
+		{
+			name: "forwarded port mismatch rejected",
+			host: "mobile.example.com:443",
+			headers: map[string]string{
+				"X-Forwarded-Host": "mobile.example.com", "X-Forwarded-Proto": "https", "X-Forwarded-Port": "80",
+			},
+			status: http.StatusForbidden,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := f.doWithHost(t, http.MethodGet, "/mobile/v1/session", tc.host, tc.headers, "")
+			resp.Body.Close()
+			if resp.StatusCode != tc.status {
+				t.Fatalf("status=%d, want %d", resp.StatusCode, tc.status)
+			}
+		})
+	}
+}
+
+func TestMobileRequestBoundaryAcceptsHTTPDefaultPort(t *testing.T) {
+	f := newMobileFixtureWithConfig(t, config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:0",
+		AllowInsecureHTTP: true,
+		PublicOrigin:      "http://192.168.1.10:80",
+	})
+	cases := []struct {
+		name    string
+		host    string
+		headers map[string]string
+		status  int
+	}{
+		{
+			name:   "host without port",
+			host:   "192.168.1.10",
+			status: http.StatusUnauthorized,
+		},
+		{
+			name:   "host explicit port 80",
+			host:   "192.168.1.10:80",
+			status: http.StatusUnauthorized,
+		},
+		{
+			name:    "origin explicit port 80",
+			host:    "192.168.1.10:80",
+			headers: map[string]string{"Origin": "http://192.168.1.10:80"},
+			status:  http.StatusUnauthorized,
+		},
+		{
+			name:    "origin without port",
+			host:    "192.168.1.10",
+			headers: map[string]string{"Origin": "http://192.168.1.10"},
+			status:  http.StatusUnauthorized,
+		},
+		{
+			name:    "https origin rejected for http host",
+			host:    "192.168.1.10:80",
+			headers: map[string]string{"Origin": "https://192.168.1.10"},
+			status:  http.StatusForbidden,
+		},
+		{
+			name: "forwarded port 80 accepted",
+			host: "192.168.1.10:80",
+			headers: map[string]string{
+				"X-Forwarded-Host": "192.168.1.10:80", "X-Forwarded-Proto": "http", "X-Forwarded-Port": "80",
+			},
+			status: http.StatusUnauthorized,
+		},
+		{
+			name: "forwarded port 443 rejected",
+			host: "192.168.1.10:80",
+			headers: map[string]string{
+				"X-Forwarded-Host": "192.168.1.10", "X-Forwarded-Proto": "http", "X-Forwarded-Port": "443",
+			},
+			status: http.StatusForbidden,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := f.doWithHost(t, http.MethodGet, "/mobile/v1/session", tc.host, tc.headers, "")
+			resp.Body.Close()
+			if resp.StatusCode != tc.status {
+				t.Fatalf("status=%d, want %d", resp.StatusCode, tc.status)
+			}
+		})
+	}
+}
+
+func TestHasExpectedOriginNormalizesDefaultPorts(t *testing.T) {
+	f := newMobileFixtureWithConfig(t, config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:0",
+		PublicOrigin: "https://mobile.example.com:443",
+		ExtraOrigins: []string{"https://tail.example.com:443"},
+	})
+	req := httptest.NewRequest(http.MethodPost, "https://tail.example.com/mobile/v1/session", nil)
+	req.Host = "tail.example.com:443"
+	req.Header.Set("Origin", "https://tail.example.com:443")
+	if !f.server.hasExpectedOrigin(req) {
+		t.Fatal("hasExpectedOrigin() = false for explicit default ports")
+	}
+	req.Host = "tail.example.com"
+	req.Header.Set("Origin", "https://tail.example.com")
+	if !f.server.hasExpectedOrigin(req) {
+		t.Fatal("hasExpectedOrigin() = false for normalized default ports")
+	}
+	req.Host = "tail.example.com:443"
+	req.Header.Set("Origin", "https://mobile.example.com:443")
+	if f.server.hasExpectedOrigin(req) {
+		t.Fatal("hasExpectedOrigin() = true for cross-origin default port header")
 	}
 }

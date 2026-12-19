@@ -4,6 +4,7 @@ import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { HostEntry, HostStore, isPlaintextHttp, normalizeCanonicalOrigin, originOfUrl, parsePairPayload } from '../model/HostConfig';
+import { probeReachableOrigin } from '../model/OriginProbe';
 import { TokenVault } from '../security/TokenVault';
 import {
   NATIVE_ASYNC_METHODS,
@@ -35,6 +36,7 @@ struct Index {
   @State private hosts: HostEntry[] = [];
   @State private currentOrigin: string = '';
   @State private panelVisible: boolean = true;
+  @State private hasLoadedWeb: boolean = false;
   @State private offlineVisible: boolean = false;
   @State private offlineOrigin: string = '';
   @State private manualOrigin: string = '';
@@ -74,12 +76,12 @@ struct Index {
     AppContextHolder.set(context);
     try {
       this.hostStore = new HostStore(context);
-      this.hosts = this.hostStore.hosts();
       this.currentOrigin = this.hostStore.currentOrigin();
+      this.refreshHosts();
       if (this.hostStore.isCorrupt()) {
         this.notice = '本地主机配置已损坏，已重置为空列表';
       }
-      this.panelVisible = this.currentOrigin === '';
+      this.panelVisible = true;
     } catch {
       this.hostStore = null;
       this.hosts = [];
@@ -112,11 +114,11 @@ struct Index {
   }
 
   onBackPress(): boolean {
-    if (this.panelVisible && this.currentOrigin !== '') {
+    if (this.panelVisible && this.hasLoadedWeb && this.currentOrigin !== '') {
       this.panelVisible = false;
       return true;
     }
-    if (this.currentOrigin === '') {
+    if (!this.hasLoadedWeb || this.currentOrigin === '') {
       return false;
     }
     if (this.backInFlight) {
@@ -236,11 +238,29 @@ struct Index {
         return '';
       }
     };
-    host.switchHostHandler = async (origin: string, secret: string): Promise<void> => {
-      const loaded = await this.loadHost(origin, secret, false);
+    host.switchHostHandler = async (
+      origin: string,
+      secret: string,
+      origins: string[],
+      skipPlaintextConfirm: boolean,
+    ): Promise<void> => {
+      const candidates = origins.length > 0 ? origins : [origin];
+      if (!skipPlaintextConfirm && !(await this.confirmPlaintext(origin))) {
+        throw new Error('已取消明文 HTTP 主机加载');
+      }
+      if (!this.saveCandidateHosts(candidates, origin)) {
+        throw new Error(this.notice || '主机保存失败');
+      }
+      const loaded = await this.loadHost(origin, secret, true);
       if (!loaded) {
         throw new Error('已取消切换主机');
       }
+    };
+    host.candidateStoreHandler = (origins: string[], selectedOrigin: string) => {
+      this.saveCandidateHosts(origins, selectedOrigin);
+    };
+    host.noticeHandler = (message: string) => {
+      this.notify(message);
     };
     host.hostSwitcherHandler = () => {
       this.openHostPanel();
@@ -287,6 +307,15 @@ struct Index {
     this.panelVisible = false;
   }
 
+  private notify(message: string): void {
+    this.notice = message;
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: message });
+    } catch {
+      // Toast 展示失败不影响主流程。
+    }
+  }
+
   private openHostPanel(): void {
     this.clearBackExitHint();
     this.panelVisible = true;
@@ -297,8 +326,36 @@ struct Index {
     if (this.hostStore === null) {
       return;
     }
-    this.hosts = this.hostStore.hosts();
     this.currentOrigin = this.hostStore.currentOrigin();
+    const list = this.hostStore.hosts();
+    list.sort((left: HostEntry, right: HostEntry) => {
+      if (left.origin === this.currentOrigin && right.origin !== this.currentOrigin) {
+        return -1;
+      }
+      if (right.origin === this.currentOrigin && left.origin !== this.currentOrigin) {
+        return 1;
+      }
+      if (right.lastUsedAt !== left.lastUsedAt) {
+        return right.lastUsedAt - left.lastUsedAt;
+      }
+      return left.origin.localeCompare(right.origin);
+    });
+    this.hosts = list;
+  }
+
+  private saveCandidateHosts(origins: string[], selectedOrigin: string): boolean {
+    if (this.hostStore === null) {
+      this.notice = '本地主机配置不可用';
+      return false;
+    }
+    try {
+      this.hostStore.addCandidateHosts(origins, selectedOrigin);
+    } catch {
+      this.notice = '主机保存失败';
+      return false;
+    }
+    this.refreshHosts();
+    return true;
   }
 
   private async confirm(title: string, message: string): Promise<boolean> {
@@ -378,6 +435,7 @@ struct Index {
     this.offlineVisible = false;
     this.panelVisible = false;
     this.loadFailed = false;
+    this.hasLoadedWeb = true;
     const target = secret === '' ? `${normalized}/` : `${normalized}/#pair=${encodeURIComponent(secret)}`;
     if (!this.controllerAttached) {
       this.pendingLoadUrl = target;
@@ -391,7 +449,15 @@ struct Index {
     return true;
   }
 
-  private switchToHost(host: HostEntry): void {
+  private connectHost(host: HostEntry): void {
+    if (this.busy) {
+      return;
+    }
+    if (this.hasLoadedWeb && host.origin === this.currentOrigin) {
+      this.offlineVisible = false;
+      this.panelVisible = false;
+      return;
+    }
     void this.loadHost(host.origin, '');
   }
 
@@ -522,11 +588,28 @@ struct Index {
       this.notice = '该二维码不含主机地址，请在网页中输入配对短码';
       return;
     }
-    if (!(await this.confirmPlaintext(payload.origin))) {
+    const candidates = payload.origins.length > 0 ? payload.origins : [payload.origin];
+    let selectedOrigin = payload.origin;
+    if (candidates.length > 1) {
+      this.busy = true;
+      try {
+        selectedOrigin = await probeReachableOrigin(candidates);
+      } finally {
+        this.busy = false;
+      }
+      if (selectedOrigin === '') {
+        this.notice = '未探测到可用的 WeClaw 服务，请确认 Wi-Fi 或 MeshArc / Tailscale 已连接';
+        return;
+      }
+    }
+    if (!(await this.confirmPlaintext(selectedOrigin))) {
       this.notice = '已取消明文 HTTP 主机加载';
       return;
     }
-    await this.loadHost(payload.origin, payload.secret, true);
+    if (!this.saveCandidateHosts(candidates, selectedOrigin)) {
+      return;
+    }
+    await this.loadHost(selectedOrigin, payload.secret, true);
   }
 
   private registerBridge(): void {
@@ -563,10 +646,14 @@ struct Index {
       this.offlineVisible = false;
       return;
     }
+    if (!this.hasLoadedWeb && pending === '') {
+      return;
+    }
     const target = pending !== '' ? pending : (this.currentOrigin !== '' ? `${this.currentOrigin}/` : '');
     if (target === '') {
       return;
     }
+    this.hasLoadedWeb = true;
     try {
       this.controller.loadUrl(target);
     } catch {
@@ -697,41 +784,45 @@ struct Index {
   @Builder
   private hostRow(host: HostEntry) {
     Column({ space: 6 }) {
-      Row() {
-        Text(this.hostName(host))
-          .fontSize(16)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.ink())
-          .layoutWeight(1)
+      Column({ space: 6 }) {
+        Row() {
+          Text(this.hostName(host))
+            .fontSize(16)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.ink())
+            .layoutWeight(1)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (host.lastUsedAt > 0 && this.hosts.length > 0 && host.origin === this.hosts[0].origin) {
+            this.chip('上次使用', 'quiet')
+          }
+          this.chip(this.hostTokenLabel(host), host.origin === this.currentOrigin ? 'accent' : 'quiet')
+        }
+        .width('100%')
+
+        Text(host.origin)
+          .fontSize(12)
+          .fontColor(MUTED)
+          .width('100%')
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        this.chip(this.hostTokenLabel(host), host.origin === this.currentOrigin ? 'accent' : 'quiet')
-      }
-      .width('100%')
 
-      Text(host.origin)
-        .fontSize(12)
-        .fontColor(MUTED)
-        .width('100%')
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-
-      Row() {
         Text(`最近使用 ${this.hostTimeLabel(host)}`)
           .fontSize(12)
           .fontColor(MUTED)
-          .layoutWeight(1)
+          .width('100%')
+      }
+      .width('100%')
+      .onClick(() => this.connectHost(host))
+
+      Row() {
         if (host.origin === this.currentOrigin) {
           Text('当前主机')
             .fontSize(12)
             .fontColor(ACCENT)
+            .layoutWeight(1)
         } else {
-          Button('切换')
-            .fontSize(13)
-            .height(32)
-            .backgroundColor('#00000000')
-            .fontColor(ACCENT)
-            .onClick(() => this.switchToHost(host))
+          Blank()
         }
         Button('删除')
           .fontSize(13)
@@ -763,9 +854,27 @@ struct Index {
             .fontColor(MUTED)
             .width('100%')
 
+          if (this.hosts.length > 0) {
+            Text('已保存主机')
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.ink())
+              .width('100%')
+            ForEach(this.hosts, (host: HostEntry) => {
+              this.hostRow(host)
+            }, (host: HostEntry) => host.origin)
+          }
+
           this.primaryButton(this.busy ? '正在扫码…' : '扫码直接连接', () => {
             void this.scanDirect();
           })
+
+          if (this.notice !== '') {
+            Text(this.notice)
+              .fontSize(12)
+              .fontColor(ACCENT)
+              .width('100%')
+          }
 
           Column({ space: 8 }) {
             Text('手动添加主机')
@@ -802,25 +911,7 @@ struct Index {
           }
           .width('100%')
 
-          if (this.notice !== '') {
-            Text(this.notice)
-              .fontSize(12)
-              .fontColor(ACCENT)
-              .width('100%')
-          }
-
-          if (this.hosts.length > 0) {
-            Text('已保存主机')
-              .fontSize(14)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.ink())
-              .width('100%')
-            ForEach(this.hosts, (host: HostEntry) => {
-              this.hostRow(host)
-            }, (host: HostEntry) => host.origin)
-          }
-
-          if (this.currentOrigin !== '') {
+          if (this.hasLoadedWeb && this.currentOrigin !== '') {
             Button('返回当前网页')
               .height(40)
               .width('100%')
@@ -866,15 +957,36 @@ struct Index {
           .width('100%')
           .maxLines(3)
       }
-      this.primaryButton('重试', () => this.retryCurrentHost())
-      Button('切换主机')
-        .height(42)
-        .width('100%')
-        .fontColor(this.ink())
-        .backgroundColor(this.cardColor())
-        .borderRadius(10)
-        .border({ width: 1, color: this.lineColor() })
-        .onClick(() => this.openHostPanel())
+      if (this.notice !== '') {
+        Text(this.notice)
+          .fontSize(12)
+          .fontColor(ACCENT)
+          .width('100%')
+          .maxLines(3)
+      }
+      this.primaryButton('重新尝试', () => this.retryCurrentHost())
+      Row({ space: 10 }) {
+        Button('扫码连接')
+          .height(42)
+          .layoutWeight(1)
+          .fontColor(this.ink())
+          .backgroundColor(this.cardColor())
+          .borderRadius(10)
+          .border({ width: 1, color: this.lineColor() })
+          .enabled(!this.busy)
+          .onClick(() => {
+            void this.scanDirect();
+          })
+        Button('切换主机')
+          .height(42)
+          .layoutWeight(1)
+          .fontColor(this.ink())
+          .backgroundColor(this.cardColor())
+          .borderRadius(10)
+          .border({ width: 1, color: this.lineColor() })
+          .onClick(() => this.openHostPanel())
+      }
+      .width('100%')
     }
     .width('86%')
     .padding(20)

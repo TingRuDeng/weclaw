@@ -12,6 +12,7 @@ export interface PairPayload {
   secret: string;
   pairId: string;
   code: string;
+  origins: string[];
 }
 
 export interface HostEntry {
@@ -123,7 +124,26 @@ function parsePairParams(raw: string): PairPayload | null {
   if (origin === '') {
     return null;
   }
-  return { origin, secret, pairId, code: '' };
+  const origins: string[] = [];
+  const appendOrigin = (value: string): void => {
+    const normalized = normalizeCanonicalOrigin(value);
+    if (normalized === '') {
+      return;
+    }
+    const key = normalized.toLowerCase();
+    if (origins.some((candidate) => candidate.toLowerCase() === key)) {
+      return;
+    }
+    origins.push(normalized);
+  };
+  appendOrigin(origin);
+  const rawOrigins = String(params.get('origins') || '');
+  if (rawOrigins !== '') {
+    for (const item of rawOrigins.split(',')) {
+      appendOrigin(item);
+    }
+  }
+  return { origin, secret, pairId, code: '', origins };
 }
 
 export function parsePairPayload(raw: string): PairPayload | null {
@@ -136,10 +156,10 @@ export function parsePairPayload(raw: string): PairPayload | null {
     return parsePairParams(text);
   }
   if (/^\d{8}$/.test(text)) {
-    return { origin: '', secret: '', pairId: '', code: text };
+    return { origin: '', secret: '', pairId: '', code: text, origins: [] };
   }
   if (/^[A-Za-z0-9_-]{16,}$/.test(text)) {
-    return { origin: '', secret: text, pairId: '', code: '' };
+    return { origin: '', secret: text, pairId: '', code: '', origins: [] };
   }
   return null;
 }
@@ -311,6 +331,34 @@ export class HostStore {
     }
     this.persist({ version: STORE_VERSION, currentOrigin: normalized, hosts });
     return { origin: normalized, displayName: name, lastUsedAt: now };
+  }
+
+  // addCandidateHosts 批量保存扫码候选地址；保留已有自定义备注名，仅选中地址更新最近使用时间。
+  addCandidateHosts(origins: string[], selectedOrigin: string): void {
+    const selected = normalizeCanonicalOrigin(selectedOrigin);
+    if (selected === '') {
+      throw new Error('主机地址无效');
+    }
+    const ordered: string[] = [selected];
+    for (const raw of origins) {
+      const normalized = normalizeCanonicalOrigin(raw);
+      if (normalized !== '' && !ordered.includes(normalized)) {
+        ordered.push(normalized);
+      }
+    }
+    const now = Date.now();
+    const hosts = this.state.hosts.map((host) => copyHost(host));
+    for (const origin of ordered) {
+      const existing = hosts.find((host) => host.origin === origin);
+      if (existing) {
+        if (origin === selected) {
+          existing.lastUsedAt = now;
+        }
+      } else {
+        hosts.push({ origin, displayName: '', lastUsedAt: origin === selected ? now : 0 });
+      }
+    }
+    this.persist({ version: STORE_VERSION, currentOrigin: selected, hosts });
   }
 
   setCurrent(origin: string): void {

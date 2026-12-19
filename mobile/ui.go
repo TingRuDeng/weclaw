@@ -79,6 +79,7 @@ func serveMobileAsset(w http.ResponseWriter, r *http.Request, name, contentType,
 	headers.Set("Content-Security-Policy", mobileContentSecurityPolicy)
 	headers.Set("Referrer-Policy", "no-referrer")
 	headers.Set("X-Content-Type-Options", "nosniff")
+	headers.Set("X-WeClaw-Mobile", "1")
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
 		return
