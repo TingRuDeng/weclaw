@@ -333,18 +333,6 @@ func (a *controlAgyTestAgent) setChatFn(fn func(context.Context, string, string,
 	a.mu.Unlock()
 }
 
-func (a *controlAgyTestAgent) setHistory(history agent.AgyLoadedHistory) {
-	a.mu.Lock()
-	a.history = history
-	a.mu.Unlock()
-}
-
-func (a *controlAgyTestAgent) setHistoryHook(hook func()) {
-	a.mu.Lock()
-	a.historyHook = hook
-	a.mu.Unlock()
-}
-
 func (a *controlAgyTestAgent) setRefreshHook(hook func()) {
 	a.mu.Lock()
 	a.refreshHook = hook

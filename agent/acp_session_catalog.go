@@ -480,14 +480,6 @@ func (a *ACPAgent) RefreshAgySession(ctx context.Context, conversationID string,
 	return a.loadRefreshedAgySessionLocked(ctx, conversationID, sessionID)
 }
 
-// acpRuntimeHasActiveWork reports whether any legacy prompt, interaction
-// channel, or load replay is still active on the shared ACP subprocess.
-func (a *ACPAgent) acpRuntimeHasActiveWork() bool {
-	a.notifyMu.Lock()
-	defer a.notifyMu.Unlock()
-	return a.acpRuntimeHasActiveWorkLocked()
-}
-
 func (a *ACPAgent) acpRuntimeHasActiveWorkLocked() bool {
 	return len(a.notifyCh) > 0 || len(a.turnCh) > 0 ||
 		len(a.loadReplayObservers) > 0 || len(a.turnObservers) > 0 ||
