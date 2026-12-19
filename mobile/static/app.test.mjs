@@ -14,12 +14,18 @@ import {
   extractInboxProjects,
   extractRunsPayload,
   filterInboxItems,
+  formatElapsedDuration,
   formatRelativeTime,
   formatUpdatedAt,
   groupInboxByProject,
   inboxSections,
   pendingCountByKind,
+  pickCollabBannerRun,
   pickInitialSession,
+  relatedRunsSummary,
+  runActorLabel,
+  runElapsedSeconds,
+  runStatusInfo,
   shortProjectName,
   validatePairCode,
 } from "./state.js";
@@ -895,20 +901,42 @@ test("web 配对、收件箱分组、会话往返与 Antigravity 关联协作抽
     (node) => node.tagName === "BUTTON" && node.getAttribute("data-action") === "ag-runs",
   );
   assert.ok(capsule);
-  assert.match(capsule.textContent, /协作 1/);
+  assert.equal(capsule.textContent.trim(), "协作");
   assert.ok(find(capsule, (node) => hasClass(node, "pulse-dot")));
+  const collabStrip = findByClass(env.root, "collab-strip");
+  assert.ok(collabStrip);
+  assert.equal(collabStrip.hidden, false);
+  assert.match(collabStrip.textContent, /协作/);
+  assert.match(collabStrip.textContent, /执行中/);
+  assert.match(collabStrip.textContent, /0s/);
   capsule.click();
   await flush();
   const agDialog = find(env.root, (node) => node.tagName === "DIALOG" && node.getAttribute("id") === "ag-dialog");
   assert.equal(agDialog.open, true);
   assert.equal(agDialog.getAttribute("closedby"), "any");
   assert.equal(agStream.closed, false);
+  assert.equal(env.app.getState().agDrawer.view, "list");
   assert.match(agDialog.textContent, /关联子任务/);
-  assert.match(agDialog.textContent, /共 1 条/);
-  assert.match(agDialog.textContent, /分析/);
-  findButton(agDialog, "简报").click();
+  assert.doesNotMatch(agDialog.textContent, /共 1 条/);
+  assert.equal(
+    env.fetch.calls.some((call) =>
+      call.url.includes("selectedRunKey=run-1"),
+    ),
+    false,
+  );
+  find(
+    agDialog,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-run-key") === "run-1",
+  ).click();
   await flush();
-  assert.match(agDialog.textContent, /子任务简报/);
+  assert.equal(env.app.getState().agDrawer.view, "detail");
+  assert.match(agDialog.textContent, /分析/);
+  assert.match(agDialog.textContent, /子任务结论/);
+  assert.equal(findButton(agDialog, "简报"), null);
+  assert.equal(findButton(agDialog, "Diff"), null);
+  fire(agDialog, "cancel");
+  assert.equal(agDialog.open, true);
+  assert.equal(env.app.getState().agDrawer.view, "list");
   fire(agDialog, "cancel");
   assert.equal(agDialog.open, false);
   assert.equal(agStream.closed, false);
@@ -1672,361 +1700,6 @@ test("交互解决后重算会话 attention 并清除待审批/待回答徽标",
   assert.doesNotMatch(stateBadgeText(), /待审批|待回答/);
 });
 
-test("协作大盘：筛选、Diff 按需加载、抽屉关闭重开与切 run 防残留", async (t) => {
-  const runBDiff = deferred();
-  let runsCalls = 0;
-  let runADiffCalls = 0;
-  let runBDiffCalls = 0;
-  const fetchHandler = async (request) => {
-    if (request.url === "/mobile/v1/session" && request.method === "GET") {
-      return jsonResponse(200, {
-        device: { id: "dev-1", name: "iPhone", client_type: "web" },
-        csrfToken: "csrf-session",
-        capabilities: { send: true, interrupt: true, respond: true },
-        features: { aiRuns: true },
-      });
-    }
-    if (request.url === "/mobile/v1/runs?scope=global" && request.method === "GET") {
-      runsCalls += 1;
-      if (runsCalls === 1) {
-        return jsonResponse(200, {
-          activeCount: 1,
-          runs: [
-            {
-              runId: "run-a",
-              title: "修复构建",
-              status: "running",
-              project: "weclaw",
-              repo: "weclaw",
-              worktree: "feature-x",
-              briefing: "## 简报 A",
-              conclusion: "结论 A",
-              activity: [{ text: "步骤 A", time: "2026-12-16T00:00:00Z" }],
-            },
-            {
-              runId: "run-b",
-              title: "整理文档",
-              status: "completed",
-              project: "weclaw",
-              repo: "weclaw",
-              repoRoot: "/path/to/weclaw",
-              briefing: "简报 B",
-              conclusion: "结论 B",
-            },
-            {
-              runId: "run-c",
-              title: "另一项目",
-              status: "idle",
-              project: "other",
-              repo: "other",
-            },
-          ],
-        });
-      }
-      return jsonResponse(200, {
-        activeCount: 0,
-        runs: [
-          {
-            runId: "run-b",
-            title: "整理文档",
-            status: "completed",
-            project: "weclaw",
-            repo: "weclaw",
-            repoRoot: "/path/to/weclaw",
-            briefing: "简报 B",
-            conclusion: "结论 B",
-          },
-        ],
-      });
-    }
-    if (
-      request.url === "/mobile/v1/runs?scope=global&selectedRunKey=run-a" &&
-      request.method === "GET"
-    ) {
-      return jsonResponse(200, {
-        selected: {
-          key: "run-a",
-          summaryTitle: "修复构建",
-          status: "running",
-          project: "weclaw",
-          repo: "weclaw",
-          worktree: "feature-x",
-          stages: [{ name: "步骤 A", time: "2026-12-16T00:00:00Z" }],
-          briefText: "## 简报 A",
-          completion: { title: "完成 A", summary: "完成摘要 A" },
-          outputText: "结论 A",
-        },
-      });
-    }
-    if (
-      request.url === "/mobile/v1/runs?scope=global&selectedRunKey=run-b" &&
-      request.method === "GET"
-    ) {
-      return jsonResponse(200, {
-        selected: {
-          key: "run-b",
-          summaryTitle: "整理文档",
-          status: "completed",
-          project: "weclaw",
-          repo: "weclaw",
-          repoRoot: "/path/to/weclaw",
-          briefText: "简报 B",
-          outputText: "结论 B",
-        },
-      });
-    }
-    if (request.url === "/mobile/v1/runs/run-a/diff" && request.method === "GET") {
-      runADiffCalls += 1;
-      return jsonResponse(200, {
-        diffMode: "working-tree",
-        truncated: true,
-        files: [
-          {
-            path: "src/app.js",
-            status: "modified",
-            patch: "@@ -1 +1 @@\n-old\n+new\n+more",
-          },
-          {
-            path: "secret.env",
-            status: "??",
-            untracked: true,
-            patch: "SHOULD_NOT_LEAK",
-          },
-        ],
-      });
-    }
-    if (request.url === "/mobile/v1/runs/run-b/diff" && request.method === "GET") {
-      runBDiffCalls += 1;
-      if (runBDiffCalls === 1) {
-        return runBDiff.promise;
-      }
-      return jsonResponse(404, { error: { code: "run_not_found", message: "任务记录不存在" } });
-    }
-    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
-  };
-  const env = mountApp({ fetchHandler });
-  t.after(() => env.app.dispose());
-  await env.ready;
-  await flush();
-  find(env.root, (node) => node.tagName === "BUTTON" && node.getAttribute("data-tab") === "runs").click();
-  await flush();
-  assert.equal(env.app.getState().screen, "runs");
-  assert.equal(runsCalls, 1);
-  assert.deepEqual(
-    env.scheduler.pending().map((timer) => timer.delay),
-    [2000],
-  );
-  assert.match(env.root.textContent, /修复构建/);
-  assert.match(env.root.textContent, /wt:feature-x/);
-  assert.match(env.root.textContent, /主仓/);
-  assert.equal(findAll(env.root, (node) => node.tagName === "BUTTON" && hasClass(node, "run-card")).length, 3);
-
-  const projectSelect = find(
-    env.root,
-    (node) => node.tagName === "SELECT" && node.getAttribute("aria-label") === "按项目筛选",
-  );
-  projectSelect.value = "weclaw";
-  fire(projectSelect, "change");
-  assert.equal(findAll(env.root, (node) => node.tagName === "BUTTON" && hasClass(node, "run-card")).length, 2);
-  projectSelect.value = "";
-  fire(projectSelect, "change");
-  findButton(env.root, "运行中").click();
-  assert.equal(findAll(env.root, (node) => node.tagName === "BUTTON" && hasClass(node, "run-card")).length, 1);
-  find(
-    env.root,
-    (node) => node.tagName === "BUTTON" && node.getAttribute("data-filter") === "all",
-  ).click();
-  assert.equal(findAll(env.root, (node) => node.tagName === "BUTTON" && hasClass(node, "run-card")).length, 3);
-
-  const findRunCard = (key) =>
-    find(
-      env.root,
-      (node) => node.tagName === "BUTTON" && hasClass(node, "run-card") && node.getAttribute("data-run-key") === key,
-    );
-  const runDialog = find(env.root, (node) => node.tagName === "DIALOG" && node.getAttribute("id") === "run-dialog");
-  assert.equal(runDialog.getAttribute("closedby"), "any");
-  assert.equal(runDialog.getAttribute("role"), null);
-  assert.equal(runDialog.getAttribute("aria-modal"), null);
-
-  findRunCard("run-a").click();
-  assert.equal(runDialog.open, true);
-  assert.match(runDialog.textContent, /步骤 A/);
-  assert.equal(runADiffCalls, 0);
-  findButton(runDialog, "简报").click();
-  assert.match(runDialog.textContent, /简报 A/);
-  assert.equal(runADiffCalls, 0);
-  findButton(runDialog, "结论").click();
-  assert.match(runDialog.textContent, /结论 A/);
-  assert.equal(runADiffCalls, 0);
-  findButton(runDialog, "改动").click();
-  await flush();
-  assert.equal(runADiffCalls, 1);
-  assert.match(runDialog.textContent, /当前工作树变更/);
-  assert.match(runDialog.textContent, /Diff 已截断/);
-  assert.match(runDialog.textContent, /src\/app\.js/);
-  assert.match(runDialog.textContent, /\+2/);
-  assert.match(runDialog.textContent, /-1/);
-  assert.match(runDialog.textContent, /未跟踪文件（安全策略不展示正文）/);
-  assert.doesNotMatch(runDialog.textContent, /SHOULD_NOT_LEAK/);
-  findButton(runDialog, "刷新").click();
-  await flush();
-  assert.equal(runADiffCalls, 2);
-
-  assert.equal("closedBy" in FakeDialog.prototype, false);
-  runDialog.dispatchEvent(new FakeEvent("click", { target: runDialog }));
-  assert.equal(runDialog.open, false);
-  findRunCard("run-a").click();
-  assert.equal(runDialog.open, true);
-  assert.match(runDialog.textContent, /步骤 A/);
-  assert.doesNotMatch(runDialog.textContent, /当前工作树变更/);
-  assert.equal(runADiffCalls, 2);
-  fire(runDialog, "cancel");
-  assert.equal(runDialog.open, false);
-
-  findRunCard("run-b").click();
-  findButton(runDialog, "改动").click();
-  await flush();
-  assert.equal(runBDiffCalls, 1);
-  const runBRequest = env.fetch.calls.filter((call) => call.url === "/mobile/v1/runs/run-b/diff")[0];
-  assert.equal(runBRequest.signal.aborted, false);
-  fire(runDialog, "cancel");
-  assert.equal(runDialog.open, false);
-  assert.equal(runBRequest.signal.aborted, true);
-  runBDiff.resolve(
-    jsonResponse(200, {
-      diffMode: "committed",
-      truncated: false,
-      files: [{ path: "late.txt", status: "modified", patch: "+late" }],
-    }),
-  );
-  await flush();
-  assert.equal(env.app.getState().runDrawer.diff, null);
-  assert.equal(env.app.getState().runDrawer.tab, "activity");
-
-  findRunCard("run-b").click();
-  assert.match(runDialog.textContent, /暂无动态/);
-  assert.doesNotMatch(runDialog.textContent, /late\.txt/);
-  assert.equal(runBDiffCalls, 1);
-  findButton(runDialog, "简报").click();
-  assert.match(runDialog.textContent, /简报 B/);
-  findButton(runDialog, "改动").click();
-  await flush();
-  assert.equal(runBDiffCalls, 2);
-  assert.match(runDialog.textContent, /任务已失效，请刷新列表/);
-  assert.equal(runsCalls, 2);
-});
-
-test("协作大盘轮询按可视性与 activeCount 节流，并中止在途请求", async (t) => {
-  const secondRuns = deferred();
-  let runsCalls = 0;
-  const fetchHandler = async (request) => {
-    if (request.url === "/mobile/v1/session" && request.method === "GET") {
-      return jsonResponse(200, {
-        device: { id: "dev-1", name: "iPhone", client_type: "web" },
-        csrfToken: "csrf-session",
-        capabilities: { send: true, interrupt: true, respond: true },
-        features: { aiRuns: true },
-      });
-    }
-    if (request.url === "/mobile/v1/runs?scope=global" && request.method === "GET") {
-      runsCalls += 1;
-      if (runsCalls === 1) {
-        return jsonResponse(200, {
-          activeCount: 1,
-          runs: [{ runId: "run-a", title: "运行中任务", status: "running", project: "weclaw" }],
-        });
-      }
-      if (runsCalls === 2) {
-        return secondRuns.promise;
-      }
-      return jsonResponse(200, {
-        activeCount: 0,
-        runs: [{ runId: "run-b", title: "刷新后任务", status: "idle", project: "weclaw" }],
-      });
-    }
-    if (request.url === "/mobile/v1/inbox" && request.method === "GET") {
-      return jsonResponse(200, {
-        sources: {},
-        items: [
-          { kind: "codex", id: "thread-x", title: "线程 X", state: "idle", attention: "none" },
-        ],
-      });
-    }
-    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
-  };
-  const env = mountApp({ fetchHandler });
-  t.after(() => env.app.dispose());
-  await env.ready;
-  await flush();
-  const inboxStream = env.EventSource.latest();
-  assert.equal(inboxStream.url, "/mobile/v1/inbox/events");
-  inboxStream.emit("snapshot", { sources: {}, items: [] });
-  await flush();
-  inboxStream.emit("inbox.updated", {
-    sources: {},
-    items: [
-      { kind: "codex", id: "thread-x", title: "线程 X", state: "idle", attention: "none" },
-    ],
-  });
-  await flush();
-  find(env.root, (node) => node.tagName === "BUTTON" && node.getAttribute("data-tab") === "runs").click();
-  await flush();
-  assert.equal(runsCalls, 1);
-  assert.deepEqual(
-    env.scheduler.pending().map((timer) => timer.delay),
-    [2000],
-  );
-
-  assert.equal(env.scheduler.runNext(), true);
-  await flush();
-  assert.equal(runsCalls, 2);
-  const secondCall = env.fetch.calls.filter((call) => call.url === "/mobile/v1/runs?scope=global")[1];
-  assert.equal(secondCall.signal.aborted, false);
-  env.document.hidden = true;
-  fire(env.document, "visibilitychange");
-  await flush();
-  assert.equal(secondCall.signal.aborted, true);
-  assert.equal(env.scheduler.pending().length, 0);
-  secondRuns.resolve(
-    jsonResponse(200, {
-      activeCount: 1,
-      runs: [{ runId: "late-run", title: "迟到任务", status: "running", project: "weclaw" }],
-    }),
-  );
-  await flush();
-  assert.equal(env.app.getState().runs.all[0].key, "run-a");
-  assert.equal(env.scheduler.pending().length, 0);
-
-  env.document.hidden = false;
-  fire(env.document, "visibilitychange");
-  await flush();
-  assert.equal(runsCalls, 3);
-  assert.equal(env.app.getState().runs.all[0].key, "run-b");
-  assert.deepEqual(
-    env.scheduler.pending().map((timer) => timer.delay),
-    [6000],
-  );
-  const sidebarToggle = find(
-    findByClass(env.root, "app-header"),
-    (node) => node.getAttribute("data-action") === "open-sidebar",
-  );
-  assert.ok(sidebarToggle);
-  sidebarToggle.click();
-  await flush();
-  findFilterButton(env.root, "codex").click();
-  const threadItem = find(
-    env.root,
-    (node) => node.tagName === "BUTTON" && node.getAttribute("data-id") === "thread-x",
-  );
-  assert.ok(threadItem);
-  threadItem.click();
-  await flush();
-  assert.equal(env.app.getState().screen, "session");
-  assert.equal(env.app.getState().sessionKey, "codex/thread-x");
-  assert.equal(env.scheduler.pending().length, 0);
-  assert.equal(runsCalls, 3);
-});
-
 test("桥接解析、状态纯函数与 XSS 安全渲染回归", () => {
   assert.equal(validatePairCode("12345678"), true);
   assert.equal(validatePairCode("1234"), false);
@@ -2568,194 +2241,7 @@ test("会话页：隐藏外层顶栏、空进度隐藏、Antigravity 隐藏停�
   assert.doesNotMatch(env.root.textContent, /\/Users\/alice|codex-thread-uuid-9999/);
 });
 
-test("协作大盘：按 selectedRunKey 拉取真实详情、切换/关闭取消在途详情并保留按需 Diff", async (t) => {
-  const detailA = deferred();
-  const detailB = deferred();
-  const closeDetail = deferred();
-  let detailACalls = 0;
-  let diffCalls = 0;
-  const fetchHandler = async (request) => {
-    if (request.url === "/mobile/v1/session" && request.method === "GET") {
-      return jsonResponse(200, {
-        device: { id: "dev-1", name: "iPhone", client_type: "web" },
-        csrfToken: "csrf-session",
-        capabilities: { send: true, interrupt: true, respond: true },
-        features: { aiRuns: true },
-      });
-    }
-    if (request.url === "/mobile/v1/runs?scope=global" && request.method === "GET") {
-      return jsonResponse(200, {
-        activeCount: 1,
-        projects: [
-          { workspace: "/Users/alice/workspace/weclaw", name: "weclaw" },
-          { workspace: "/Users/alice/other", name: "" },
-          { name: "weclaw" },
-        ],
-        runs: [
-          {
-            runId: "run-a",
-            summaryTitle: "上游标题 A",
-            task: "原始任务 A",
-            status: "running",
-            project: "/Users/alice/workspace/weclaw",
-            repo: "/Users/alice/workspace/weclaw",
-            worktree: "/Users/alice/.worktrees/feat-x",
-            worker: "worker",
-            model: "gpt-5",
-            updatedAt: Math.floor((Date.now() - 2 * 60 * 1000) / 1000),
-          },
-          {
-            runId: "run-b",
-            summaryTitle: "上游标题 B",
-            task: "原始任务 B",
-            status: "idle",
-            project: "/Users/alice/other",
-            repo: "/Users/alice/other",
-            updatedAt: new Date().toISOString(),
-          },
-        ],
-      });
-    }
-    if (
-      request.url === "/mobile/v1/runs?scope=global&selectedRunKey=run-a" &&
-      request.method === "GET"
-    ) {
-      detailACalls += 1;
-      return detailACalls === 1 ? detailA.promise : closeDetail.promise;
-    }
-    if (
-      request.url === "/mobile/v1/runs?scope=global&selectedRunKey=run-b" &&
-      request.method === "GET"
-    ) {
-      return detailB.promise;
-    }
-    if (request.url === "/mobile/v1/runs/run-b/diff" && request.method === "GET") {
-      diffCalls += 1;
-      return jsonResponse(200, { diffMode: "working-tree", truncated: false, files: [] });
-    }
-    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
-  };
-  const env = mountApp({ fetchHandler });
-  t.after(() => env.app.dispose());
-  await env.ready;
-  await flush();
-  find(env.root, (node) => node.tagName === "BUTTON" && node.getAttribute("data-tab") === "runs").click();
-  await flush();
-  assert.equal(env.app.getState().screen, "runs");
-  assert.match(env.root.textContent, /上游标题 A/);
-  assert.doesNotMatch(env.root.textContent, /原始任务 A|\/Users\/alice/);
-  assert.match(env.root.textContent, /weclaw/);
-  assert.match(env.root.textContent, /wt:feat-x/);
-  assert.match(env.root.textContent, /worker/);
-  assert.match(env.root.textContent, /gpt-5/);
-  assert.ok(find(env.root, (node) => hasClass(node, "run-pulse")));
-  assert.match(env.root.textContent, /刚刚/);
-
-  const projectSelect = find(
-    env.root,
-    (node) => node.tagName === "SELECT" && node.getAttribute("aria-label") === "按项目筛选",
-  );
-  assert.deepEqual(
-    findAll(projectSelect, (node) => node.tagName === "OPTION").map((node) => node.textContent),
-    ["全部项目", "other", "weclaw"],
-  );
-
-  const findRunCard = (key) =>
-    find(
-      env.root,
-      (node) =>
-        node.tagName === "BUTTON" && hasClass(node, "run-card") && node.getAttribute("data-run-key") === key,
-    );
-  const runDialog = find(env.root, (node) => node.tagName === "DIALOG" && node.getAttribute("id") === "run-dialog");
-  findRunCard("run-a").click();
-  await flush();
-  const detailACall = env.fetch.calls.find(
-    (call) => call.url === "/mobile/v1/runs?scope=global&selectedRunKey=run-a",
-  );
-  assert.ok(detailACall);
-  assert.equal(detailACall.signal.aborted, false);
-  assert.match(runDialog.textContent, /正在加载详情/);
-  assert.equal(diffCalls, 0);
-
-  findRunCard("run-b").click();
-  await flush();
-  assert.equal(detailACall.signal.aborted, true);
-  assert.equal(env.app.getState().runDrawer.runKey, "run-b");
-  const detailBCall = env.fetch.calls.find(
-    (call) => call.url === "/mobile/v1/runs?scope=global&selectedRunKey=run-b",
-  );
-  assert.ok(detailBCall);
-  assert.equal(detailBCall.signal.aborted, false);
-  assert.equal(diffCalls, 0);
-
-  detailA.resolve(
-    jsonResponse(200, {
-      selected: {
-        key: "run-a",
-        summaryTitle: "迟到 A",
-        stages: [{ name: "迟到步骤 A" }],
-        outputText: "迟到输出 A",
-      },
-    }),
-  );
-  await flush();
-  assert.equal(env.app.getState().runDrawer.runKey, "run-b");
-  assert.doesNotMatch(runDialog.textContent, /迟到步骤 A|迟到输出 A/);
-  assert.equal(env.app.getState().runDrawer.detailLoading, true);
-
-  detailB.resolve(
-    jsonResponse(200, {
-      selected: {
-        key: "run-b",
-        summaryTitle: "真实标题 B",
-        task: "原始任务 B",
-        status: "idle",
-        project: "/Users/alice/other",
-        repo: "/Users/alice/other",
-        stages: [{ name: "真实步骤 B", status: "running" }],
-        briefText: "真实简报 B",
-        completion: { title: "完成标题 B", summary: "完成摘要 B" },
-        outputText: "完整输出 B",
-        updatedAt: Math.floor(Date.now() / 1000),
-      },
-    }),
-  );
-  await flush();
-  assert.doesNotMatch(runDialog.textContent, /\/Users\/alice/);
-  assert.match(runDialog.textContent, /真实步骤 B/);
-  findButton(runDialog, "简报").click();
-  assert.match(runDialog.textContent, /真实简报 B/);
-  findButton(runDialog, "结论").click();
-  assert.match(runDialog.textContent, /完成标题 B/);
-  assert.match(runDialog.textContent, /完成摘要 B/);
-  assert.match(runDialog.textContent, /完整输出 B/);
-  assert.equal(diffCalls, 0);
-  findButton(runDialog, "改动").click();
-  await flush();
-  assert.equal(diffCalls, 1);
-
-  findRunCard("run-a").click();
-  await flush();
-  const closeDetailCall = env.fetch.calls.filter(
-    (call) => call.url === "/mobile/v1/runs?scope=global&selectedRunKey=run-a",
-  )[1];
-  assert.ok(closeDetailCall);
-  assert.equal(closeDetailCall.signal.aborted, false);
-  fire(runDialog, "cancel");
-  assert.equal(runDialog.open, false);
-  assert.equal(closeDetailCall.signal.aborted, true);
-  closeDetail.resolve(
-    jsonResponse(200, {
-      selected: { key: "run-a", outputText: "关闭迟到" },
-    }),
-  );
-  await flush();
-  assert.equal(env.app.getState().runDrawer.open, false);
-  assert.equal(env.app.getState().runDrawer.run, null);
-  assert.doesNotMatch(runDialog.textContent, /关闭迟到/);
-});
-
-test("AG 关联协作抽屉按 conversationId+selectedRunKey 拉取详情并切换/关闭取消", async (t) => {
+test("AG 关联协作抽屉默认列表并按需拉取详情，切换/关闭会取消在途请求", async (t) => {
   const detail1 = deferred();
   const detail2 = deferred();
   const detail3 = deferred();
@@ -2774,13 +2260,13 @@ test("AG 关联协作抽屉按 conversationId+selectedRunKey 拉取详情并切�
         activeCount: 0,
         runs: [
           {
-            runId: "run-1",
+            key: "run-1",
             summaryTitle: "关联一",
             status: "running",
             project: "/Users/alice/workspace/weclaw",
           },
           {
-            runId: "run-2",
+            key: "run-2",
             summaryTitle: "关联二",
             status: "idle",
             project: "/Users/alice/workspace/weclaw",
@@ -2838,6 +2324,24 @@ test("AG 关联协作抽屉按 conversationId+selectedRunKey 拉取详情并切�
   await flush();
   const agDialog = find(env.root, (node) => node.tagName === "DIALOG" && node.getAttribute("id") === "ag-dialog");
   assert.equal(agDialog.open, true);
+  assert.equal(env.app.getState().agDrawer.view, "list");
+  assert.equal(findAll(agDialog, (node) => hasClass(node, "ag-run-card")).length, 2);
+  assert.equal(
+    env.fetch.calls.some((call) => call.url.includes("selectedRunKey=run-1")),
+    false,
+  );
+
+  const findAgRunCard = (key) =>
+    find(
+      agDialog,
+      (node) =>
+        node.tagName === "BUTTON" &&
+        hasClass(node, "ag-run-card") &&
+        node.getAttribute("data-run-key") === key,
+    );
+  findAgRunCard("run-1").click();
+  await flush();
+  assert.equal(env.app.getState().agDrawer.view, "detail");
   const detail1Call = env.fetch.calls.find(
     (call) =>
       call.url === "/mobile/v1/runs?conversationId=conv-a&selectedRunKey=run-1",
@@ -2845,22 +2349,11 @@ test("AG 关联协作抽屉按 conversationId+selectedRunKey 拉取详情并切�
   assert.ok(detail1Call);
   assert.equal(detail1Call.signal.aborted, false);
 
-  const findAgRunButton = (key) =>
-    find(
-      agDialog,
-      (node) => node.tagName === "BUTTON" && node.getAttribute("data-run-key") === key,
-    );
-  const openRunPicker = () =>
-    find(
-      agDialog,
-      (node) =>
-        node.tagName === "BUTTON" &&
-        node.getAttribute("data-action") === "toggle-ag-run-picker",
-    ).click();
-  openRunPicker();
-  findAgRunButton("run-2").click();
-  await flush();
+  findAction(agDialog, "ag-detail-back").click();
+  assert.equal(env.app.getState().agDrawer.view, "list");
   assert.equal(detail1Call.signal.aborted, true);
+  findAgRunCard("run-2").click();
+  await flush();
   assert.equal(env.app.getState().agDrawer.selectedKey, "run-2");
   const detail2Call = env.fetch.calls.find(
     (call) =>
@@ -2886,9 +2379,7 @@ test("AG 关联协作抽屉按 conversationId+selectedRunKey 拉取详情并切�
         key: "run-2",
         summaryTitle: "关联二详情",
         status: "idle",
-        project: "/Users/alice/workspace/weclaw",
         stages: [{ name: "AG 步骤", status: "completed" }],
-        briefText: "AG 简报",
         completion: { title: "AG 完成", summary: "AG 摘要" },
         outputText: "AG 完整输出",
       },
@@ -2896,16 +2387,13 @@ test("AG 关联协作抽屉按 conversationId+selectedRunKey 拉取详情并切�
   );
   await flush();
   assert.match(agDialog.textContent, /AG 步骤/);
-  findButton(agDialog, "简报").click();
-  assert.match(agDialog.textContent, /AG 简报/);
-  findButton(agDialog, "结论").click();
   assert.match(agDialog.textContent, /AG 完成/);
   assert.match(agDialog.textContent, /AG 摘要/);
   assert.match(agDialog.textContent, /AG 完整输出/);
   assert.doesNotMatch(agDialog.textContent, /\/Users\/alice/);
 
-  openRunPicker();
-  findAgRunButton("run-1").click();
+  findAction(agDialog, "ag-detail-back").click();
+  findAgRunCard("run-1").click();
   await flush();
   const detail3Call = env.fetch.calls.filter(
     (call) =>
@@ -2914,18 +2402,222 @@ test("AG 关联协作抽屉按 conversationId+selectedRunKey 拉取详情并切�
   assert.ok(detail3Call);
   assert.equal(detail3Call.signal.aborted, false);
   fire(agDialog, "cancel");
-  assert.equal(agDialog.open, false);
+  assert.equal(agDialog.open, true);
+  assert.equal(env.app.getState().agDrawer.view, "list");
   assert.equal(detail3Call.signal.aborted, true);
   detail3.resolve(
     jsonResponse(200, { selected: { key: "run-1", outputText: "关闭迟到" } }),
   );
   await flush();
-  assert.equal(env.app.getState().agDrawer.open, false);
+  assert.equal(env.app.getState().agDrawer.open, true);
   assert.doesNotMatch(agDialog.textContent, /关闭迟到/);
+  fire(agDialog, "cancel");
+  assert.equal(agDialog.open, false);
+  assert.equal(env.app.getState().agDrawer.open, false);
   assert.equal(env.EventSource.active().length, 1);
 });
 
-test("AG 关联协作抽屉刷新列表后选中任务消失时取消旧详情并加载新任务", async (t) => {
+test("协作抽屉详情切后台中止请求并清理加载态，迟到响应不回写", async (t) => {
+  const detailFirst = deferred();
+  let detailCalls = 0;
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: true },
+      });
+    }
+    if (request.url === "/mobile/v1/runs?conversationId=conv-hidden" && request.method === "GET") {
+      return jsonResponse(200, {
+        activeCount: 0,
+        runs: [
+          {
+            key: "run-1",
+            summaryTitle: "后台任务",
+            status: "running",
+            worker: "deepseek",
+            model: "deepseek-headless",
+          },
+        ],
+      });
+    }
+    if (
+      request.url === "/mobile/v1/runs?conversationId=conv-hidden&selectedRunKey=run-1" &&
+      request.method === "GET"
+    ) {
+      detailCalls += 1;
+      if (detailCalls === 1) {
+        return detailFirst.promise;
+      }
+      return jsonResponse(200, {
+        selected: {
+          key: "run-1",
+          summaryTitle: "后台任务",
+          status: "running",
+          stages: [{ headline: "恢复步骤", status: "running" }],
+        },
+      });
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  env.EventSource.latest().emit("snapshot", {
+    sources: {},
+    items: [{ kind: "antigravity", id: "conv-hidden", title: "AG 会话", state: "idle", attention: "none" }],
+  });
+  await flush();
+  env.EventSource.latest().emit("snapshot", {
+    kind: "antigravity",
+    id: "conv-hidden",
+    title: "AG 任务",
+    state: "idle",
+    attention: "none",
+    capabilities: { send: true, interrupt: false, respond: false },
+  });
+  await flush();
+  findAction(env.root, "ag-runs").click();
+  await flush();
+  const agDialog = env.document.getElementById("ag-dialog");
+  assert.equal(agDialog.open, true);
+  find(
+    agDialog,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-run-key") === "run-1",
+  ).click();
+  await flush();
+  const detailCall = env.fetch.calls.find(
+    (call) =>
+      call.url === "/mobile/v1/runs?conversationId=conv-hidden&selectedRunKey=run-1",
+  );
+  assert.ok(detailCall);
+  assert.equal(detailCall.signal.aborted, false);
+  assert.equal(env.app.getState().agDrawer.detailLoading, true);
+  assert.match(agDialog.textContent, /正在加载详情/);
+
+  env.document.hidden = true;
+  fire(env.document, "visibilitychange");
+  assert.equal(detailCall.signal.aborted, true);
+  assert.equal(env.app.getState().agDrawer.view, "detail");
+  assert.equal(env.app.getState().agDrawer.detailLoading, false);
+  assert.doesNotMatch(agDialog.textContent, /正在加载详情/);
+
+  detailFirst.resolve(
+    jsonResponse(200, {
+      selected: {
+        key: "run-1",
+        stages: [{ headline: "迟到步骤", status: "running" }],
+      },
+    }),
+  );
+  await flush();
+  assert.equal(env.app.getState().agDrawer.detail, null);
+  assert.equal(env.app.getState().agDrawer.detailKey, "");
+  assert.doesNotMatch(agDialog.textContent, /迟到步骤/);
+
+  env.document.hidden = false;
+  fire(env.document, "visibilitychange");
+  await flush(32);
+  assert.equal(detailCalls, 2);
+  assert.equal(env.app.getState().agDrawer.detailLoading, false);
+  assert.match(agDialog.textContent, /恢复步骤/);
+  assert.doesNotMatch(agDialog.textContent, /正在加载详情/);
+});
+
+test("协作抽屉详情按 Escape 与 cancel 都先回列表，再触发才关闭", async (t) => {
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: true },
+      });
+    }
+    if (request.url === "/mobile/v1/runs?conversationId=conv-esc" && request.method === "GET") {
+      return jsonResponse(200, {
+        activeCount: 0,
+        runs: [
+          {
+            key: "run-1",
+            summaryTitle: "取消任务",
+            status: "completed",
+            worker: "deepseek",
+            model: "deepseek-headless",
+          },
+        ],
+      });
+    }
+    if (
+      request.url === "/mobile/v1/runs?conversationId=conv-esc&selectedRunKey=run-1" &&
+      request.method === "GET"
+    ) {
+      return jsonResponse(200, {
+        selected: {
+          key: "run-1",
+          summaryTitle: "取消任务",
+          status: "completed",
+          stages: [{ headline: "详情步骤", status: "completed" }],
+        },
+      });
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  env.EventSource.latest().emit("snapshot", {
+    sources: {},
+    items: [{ kind: "antigravity", id: "conv-esc", title: "AG 会话", state: "idle", attention: "none" }],
+  });
+  await flush();
+  env.EventSource.latest().emit("snapshot", {
+    kind: "antigravity",
+    id: "conv-esc",
+    title: "AG 任务",
+    state: "idle",
+    attention: "none",
+    capabilities: { send: true, interrupt: false, respond: false },
+  });
+  await flush();
+  const openDetail = async () => {
+    findAction(env.root, "ag-runs").click();
+    await flush();
+    const dialog = env.document.getElementById("ag-dialog");
+    find(
+      dialog,
+      (node) => node.tagName === "BUTTON" && node.getAttribute("data-run-key") === "run-1",
+    ).click();
+    await flush();
+    assert.equal(env.app.getState().agDrawer.view, "detail");
+    assert.match(dialog.textContent, /详情步骤/);
+    return dialog;
+  };
+
+  let agDialog = await openDetail();
+  fire(env.document, "keydown", { key: "Escape" });
+  assert.equal(agDialog.open, true);
+  assert.equal(env.app.getState().agDrawer.open, true);
+  assert.equal(env.app.getState().agDrawer.view, "list");
+  fire(env.document, "keydown", { key: "Escape" });
+  assert.equal(agDialog.open, false);
+  assert.equal(env.app.getState().agDrawer.open, false);
+
+  agDialog = await openDetail();
+  fire(agDialog, "cancel");
+  assert.equal(agDialog.open, true);
+  assert.equal(env.app.getState().agDrawer.open, true);
+  assert.equal(env.app.getState().agDrawer.view, "list");
+  fire(agDialog, "cancel");
+  assert.equal(agDialog.open, false);
+  assert.equal(env.app.getState().agDrawer.open, false);
+});
+
+test("AG 关联协作抽屉刷新列表后选中任务消失时取消旧详情并回到列表", async (t) => {
   const detailOld = deferred();
   const detailNew = deferred();
   let listCalls = 0;
@@ -2945,7 +2637,7 @@ test("AG 关联协作抽屉刷新列表后选中任务消失时取消旧详情�
           activeCount: 0,
           runs: [
             {
-              runId: "run-old",
+              key: "run-old",
               summaryTitle: "旧任务",
               status: "running",
               project: "/Users/alice/workspace/weclaw",
@@ -2958,7 +2650,7 @@ test("AG 关联协作抽屉刷新列表后选中任务消失时取消旧详情�
           activeCount: 1,
           runs: [
             {
-              runId: "run-new",
+              key: "run-new",
               summaryTitle: "新任务",
               status: "running",
               project: "/Users/alice/workspace/weclaw",
@@ -3012,6 +2704,11 @@ test("AG 关联协作抽屉刷新列表后选中任务消失时取消旧详情�
   await flush();
   const agDialog = find(env.root, (node) => node.tagName === "DIALOG" && node.getAttribute("id") === "ag-dialog");
   assert.equal(agDialog.open, true);
+  find(
+    agDialog,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-run-key") === "run-old",
+  ).click();
+  await flush();
   const detailOldCall = env.fetch.calls.find(
     (call) =>
       call.url === "/mobile/v1/runs?conversationId=conv-a&selectedRunKey=run-old",
@@ -3023,17 +2720,28 @@ test("AG 关联协作抽屉刷新列表后选中任务消失时取消旧详情�
 
   findButton(agDialog, "刷新").click();
   await flush();
+  assert.equal(env.app.getState().agDrawer.view, "list");
   assert.equal(env.app.getState().agDrawer.selectedKey, "run-new");
   assert.equal(detailOldCall.signal.aborted, true);
+  assert.equal(
+    env.fetch.calls.some((call) =>
+      call.url.includes("selectedRunKey=run-new"),
+    ),
+    false,
+  );
+  assert.match(agDialog.textContent, /新任务/);
+
+  find(
+    agDialog,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-run-key") === "run-new",
+  ).click();
+  await flush();
   const detailNewCall = env.fetch.calls.find(
     (call) =>
       call.url === "/mobile/v1/runs?conversationId=conv-a&selectedRunKey=run-new",
   );
   assert.ok(detailNewCall);
   assert.equal(detailNewCall.signal.aborted, false);
-  assert.equal(env.app.getState().agDrawer.detailLoading, true);
-  assert.match(agDialog.textContent, /正在加载详情/);
-
   detailOld.resolve(
     jsonResponse(200, { selected: { key: "run-old", outputText: "旧详情迟到" } }),
   );
@@ -3045,14 +2753,11 @@ test("AG 关联协作抽屉刷新列表后选中任务消失时取消旧详情�
         key: "run-new",
         summaryTitle: "新任务详情",
         status: "running",
-        project: "/Users/alice/workspace/weclaw",
         outputText: "新详情输出",
       },
     }),
   );
   await flush();
-  assert.match(agDialog.textContent, /新任务详情/);
-  findButton(agDialog, "结论").click();
   assert.match(agDialog.textContent, /新详情输出/);
   assert.doesNotMatch(agDialog.textContent, /正在加载详情/);
   assert.equal(env.app.getState().agDrawer.detailLoading, false);
@@ -3082,7 +2787,7 @@ test("协作抽屉连续刷新时旧列表请求被中止且不会覆盖新结�
           activeCount: 0,
           runs: [
             {
-              runId: "run-old",
+              key: "run-old",
               summaryTitle: "旧任务",
               status: "idle",
               project: "/p/demo",
@@ -3167,6 +2872,12 @@ test("协作抽屉连续刷新时旧列表请求被中止且不会覆盖新结�
   );
   assert.equal(agDialog.open, true);
   assert.equal(listCalls, 1);
+  assert.equal(detailOldCalls, 0);
+  find(
+    agDialog,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-run-key") === "run-old",
+  ).click();
+  await flush();
   assert.equal(detailOldCalls, 1);
   assert.match(agDialog.textContent, /旧步骤/);
 
@@ -3186,7 +2897,7 @@ test("协作抽屉连续刷新时旧列表请求被中止且不会覆盖新结�
       activeCount: 1,
       runs: [
         {
-          runId: "run-stale",
+          key: "run-stale",
           summaryTitle: "过期任务",
           status: "running",
           project: "/p/demo",
@@ -3209,7 +2920,7 @@ test("协作抽屉连续刷新时旧列表请求被中止且不会覆盖新结�
       activeCount: 1,
       runs: [
         {
-          runId: "run-new",
+          key: "run-new",
           summaryTitle: "新任务",
           status: "running",
           project: "/p/demo",
@@ -3222,10 +2933,18 @@ test("协作抽屉连续刷新时旧列表请求被中止且不会覆盖新结�
     env.app.getState().agRuns.runs.map((run) => run.key),
     ["run-new"],
   );
+  assert.equal(env.app.getState().agDrawer.view, "list");
   assert.equal(env.app.getState().agDrawer.selectedKey, "run-new");
   assert.equal(detailOldCalls, 1);
-  assert.equal(detailNewCalls, 1);
+  assert.equal(detailNewCalls, 0);
   assert.equal(detailStaleCalls, 0);
+
+  find(
+    agDialog,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-run-key") === "run-new",
+  ).click();
+  await flush();
+  assert.equal(detailNewCalls, 1);
   assert.match(agDialog.textContent, /新步骤/);
 });
 
@@ -3267,6 +2986,7 @@ test("协作抽屉进度兼容 ai-runs-server 的 headline/subtext/alert/actions
   assert.equal(run.stages[0].text, "环境准备与上下文核查");
   assert.equal(run.stages[0].subtext, "已读取移动端状态归一化逻辑");
   assert.equal(run.stages[0].alert, "工作区存在未提交改动");
+  assert.equal(run.alert, "工作区存在未提交改动");
   assert.deepEqual(run.stages[0].actions, [
     "读取 mobile/static/state.js",
     "检索 normalizeActivity",
@@ -3291,7 +3011,7 @@ test("协作抽屉进度兼容 ai-runs-server 的 headline/subtext/alert/actions
         activeCount: 1,
         runs: [
           {
-            runId: "run-ai",
+            key: "run-ai",
             summaryTitle: "ai-runs 任务",
             status: "running",
             project: "/p/demo",
@@ -3347,6 +3067,12 @@ test("协作抽屉进度兼容 ai-runs-server 的 headline/subtext/alert/actions
     (node) => node.tagName === "DIALOG" && node.getAttribute("id") === "ag-dialog",
   );
   assert.equal(agDialog.open, true);
+  assert.equal(detailCalls, 0);
+  find(
+    agDialog,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-run-key") === "run-ai",
+  ).click();
+  await flush();
   assert.equal(detailCalls, 1);
   assert.match(agDialog.textContent, /环境准备与上下文核查/);
   assert.match(agDialog.textContent, /已读取移动端状态归一化逻辑/);
@@ -3458,6 +3184,190 @@ test("状态纯函数：短路径、相对时间与真实 AI Runs 字段映射",
   assert.equal(runZ.updatedAt, base);
   assert.deepEqual(extracted.projects, ["other", "weclaw"]);
   assert.equal(extracted.runs.find((run) => run.key === "run-y").project, "other");
+});
+
+test("状态纯函数：协作标签、状态、耗时、字段归一化与顶部实时条判定", () => {
+  assert.equal(runActorLabel({ model: "gpt-6.3-astra", worker: "deepseek" }), "Codex · Astra");
+  assert.equal(runActorLabel({ model: "gpt-6.2-sol" }), "Codex · Sol");
+  assert.equal(runActorLabel({ worker: "sol" }), "Codex · Sol");
+  assert.equal(runActorLabel({ worker: "deepseek", model: "deepseek-headless" }), "DeepSeek");
+  assert.equal(runActorLabel({ model: "gpt-6.2" }), "Codex");
+  assert.equal(runActorLabel({ role: "reviewer" }), "reviewer");
+  assert.equal(runActorLabel({}), "协作");
+
+  assert.deepEqual(runStatusInfo({ running: true, alert: "重试中" }), {
+    kind: "warning",
+    label: "卡住重试",
+    abnormal: true,
+    running: true,
+  });
+  assert.deepEqual(runStatusInfo({ running: true, worker: "sol" }), {
+    kind: "running",
+    label: "审查中",
+    abnormal: false,
+    running: true,
+  });
+  assert.deepEqual(runStatusInfo({ running: true, worker: "deepseek" }), {
+    kind: "running",
+    label: "执行中",
+    abnormal: false,
+    running: true,
+  });
+  assert.deepEqual(runStatusInfo({ status: "stalled" }), {
+    kind: "warning",
+    label: "已卡住",
+    abnormal: true,
+    running: false,
+  });
+  assert.deepEqual(runStatusInfo({ status: "timeout" }), {
+    kind: "warning",
+    label: "已卡住",
+    abnormal: true,
+    running: false,
+  });
+  assert.deepEqual(runStatusInfo({ status: "failed" }), {
+    kind: "error",
+    label: "异常退出",
+    abnormal: true,
+    running: false,
+  });
+  assert.deepEqual(runStatusInfo({ status: "cancelled" }), {
+    kind: "muted",
+    label: "已停止",
+    abnormal: false,
+    running: false,
+  });
+  assert.deepEqual(runStatusInfo({ status: "completed" }), {
+    kind: "done",
+    label: "已完成",
+    abnormal: false,
+    running: false,
+  });
+  assert.deepEqual(runStatusInfo({ status: "idle", completion: { ok: true } }), {
+    kind: "done",
+    label: "已完成",
+    abnormal: false,
+    running: false,
+  });
+  assert.deepEqual(runStatusInfo({ status: "weird" }), {
+    kind: "idle",
+    label: "weird",
+    abnormal: false,
+    running: false,
+  });
+  assert.deepEqual(runStatusInfo({}), {
+    kind: "idle",
+    label: "空闲",
+    abnormal: false,
+    running: false,
+  });
+
+  assert.equal(formatElapsedDuration(0), "0s");
+  assert.equal(formatElapsedDuration(59), "59s");
+  assert.equal(formatElapsedDuration(60), "01:00");
+  assert.equal(formatElapsedDuration(3599), "59:59");
+  assert.equal(formatElapsedDuration(3600), "1h 0m");
+  assert.equal(formatElapsedDuration(3661), "1h 1m");
+
+  const startedMs = 1_700_000_000_000;
+  assert.equal(
+    runElapsedSeconds({ running: true, startedAt: startedMs, elapsedSec: 999 }, startedMs + 65_000),
+    65,
+  );
+  assert.equal(runElapsedSeconds({ running: false, elapsedSec: 90, startedAt: startedMs }), 90);
+  assert.equal(
+    runElapsedSeconds({ running: false, elapsedSec: 0, startedAt: startedMs, finishedAt: startedMs + 12_000 }),
+    12,
+  );
+
+  const parsed = extractRunsPayload({
+    runs: [
+      {
+        key: "parse",
+        status: "running",
+        startedAt: "2026-12-16T00:00:00Z",
+        finishedAt: "2026-12-16T00:01:05Z",
+        duration_sec: "75",
+        stages: [
+          { headline: "一", alert: "" },
+          { headline: "二", alert: "最后告警" },
+        ],
+      },
+    ],
+  }).runs[0];
+  assert.equal(parsed.startedAt, Date.parse("2026-12-16T00:00:00Z"));
+  assert.equal(parsed.finishedAt, Date.parse("2026-12-16T00:01:05Z"));
+  assert.equal(parsed.elapsedSec, 75);
+  assert.equal(parsed.alert, "最后告警");
+
+  const summary = relatedRunsSummary({
+    runs: [
+      {
+        key: "old",
+        summaryTitle: "旧任务",
+        status: "completed",
+        startedAt: 1_700_000_000,
+        finishedAt: 1_700_000_010,
+      },
+      {
+        key: "live",
+        summaryTitle: "运行任务",
+        status: "running",
+        model: "gpt-6.2-sol",
+        startedAt: 1_700_000_020,
+      },
+      {
+        key: "new",
+        summaryTitle: "新任务",
+        status: "completed",
+        startedAt: 1_700_000_200,
+        finishedAt: 1_700_000_250,
+      },
+    ],
+    selected: {
+      key: "live",
+      stages: [{ headline: "步骤", alert: "重试中" }],
+      completion: { ok: false, title: "", summary: "" },
+      outputText: "结论",
+    },
+  });
+  assert.deepEqual(
+    summary.runs.map((run) => run.key),
+    ["live", "new", "old"],
+  );
+  const live = summary.runs[0];
+  assert.equal(live.title, "运行任务");
+  assert.equal(live.alert, "重试中");
+  assert.equal(live.conclusion, "结论");
+  assert.equal(live.stages[0].text, "步骤");
+  assert.equal(summary.activeCount, 1);
+  assert.equal(summary.count, 3);
+
+  const finished = [
+    { key: "done-1", status: "completed", running: false },
+    { key: "done-2", status: "completed", running: false },
+  ];
+  assert.equal(pickCollabBannerRun(finished), null);
+  const warned = pickCollabBannerRun([
+    { key: "run-1", status: "running", running: true },
+    { key: "run-2", status: "running", running: true, alert: "重试" },
+  ]);
+  assert.equal(warned.key, "run-2");
+  assert.equal(warned.runningCount, 2);
+  const running = pickCollabBannerRun([{ key: "run-1", status: "running", running: true }]);
+  assert.equal(running.key, "run-1");
+  assert.equal(running.runningCount, 1);
+  assert.equal(
+    pickCollabBannerRun([{ key: "bad", status: "failed", running: false }]).key,
+    "bad",
+  );
+  assert.equal(
+    pickCollabBannerRun([
+      { key: "ok", status: "completed", running: false },
+      { key: "bad", status: "failed", running: false },
+    ]),
+    null,
+  );
 });
 
 test("收件箱双源筛选、搜索过滤、项目消失与登出重进清空", async (t) => {
@@ -4332,9 +4242,8 @@ test("启动首个收件箱快照为空时停留在空态舞台并保持收件�
   const stage = findByClass(env.root, "inbox-stage");
   assert.ok(stage);
   assert.match(stage.textContent, /暂无活跃会话/);
-  const runsShortcut = findAction(env.root, "inbox-runs");
-  assert.ok(runsShortcut);
-  assert.equal(runsShortcut.hidden, false);
+  assert.equal(findAction(env.root, "inbox-runs"), null);
+  assert.doesNotMatch(stage.textContent, /协作大盘/);
 
   inboxStream.emit("inbox.updated", {
     sources: {},
@@ -4536,7 +4445,7 @@ test("侧边栏按需刷新、活跃高亮、当前会话原地收起与在途�
   assert.equal(env.app.getState().sidebarOpen, false);
 });
 
-test("Esc 与遮罩关闭侧边栏、侧边栏协作大盘入口与 dispose 移除键盘监听", async (t) => {
+test("Esc 与遮罩关闭侧边栏、侧边栏无协作大盘入口与 dispose 移除键盘监听", async (t) => {
   const sessionItem = {
     kind: "codex",
     id: "thread-1",
@@ -4556,9 +4465,6 @@ test("Esc 与遮罩关闭侧边栏、侧边栏协作大盘入口与 dispose 移�
     }
     if (request.url === "/mobile/v1/inbox" && request.method === "GET") {
       return jsonResponse(200, { sources: {}, items: [sessionItem] });
-    }
-    if (request.url === "/mobile/v1/runs?scope=global" && request.method === "GET") {
-      return jsonResponse(200, { activeCount: 0, runs: [] });
     }
     return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
   };
@@ -4604,19 +4510,15 @@ test("Esc 与遮罩关闭侧边栏、侧边栏协作大盘入口与 dispose 移�
   findSessionToggle().click();
   await flush();
   assert.equal(env.app.getState().sidebarOpen, true);
-  const runsButton = find(
-    sidebar,
-    (node) => node.tagName === "BUTTON" && node.getAttribute("data-tab") === "runs",
+  assert.equal(
+    find(
+      sidebar,
+      (node) => node.tagName === "BUTTON" && node.getAttribute("data-tab") === "runs",
+    ),
+    null,
   );
-  assert.ok(runsButton);
-  runsButton.click();
-  await flush();
-  assert.equal(env.app.getState().sidebarOpen, false);
-  assert.equal(env.app.getState().screen, "runs");
-  assert.equal(sessionStream.closed, true);
-  assert.equal(env.EventSource.active().length, 0);
-  assert.ok(hasClass(runsButton, "active"));
-  assert.ok(env.fetch.calls.find((call) => call.url === "/mobile/v1/runs?scope=global"));
+  assert.doesNotMatch(sidebar.textContent, /协作大盘/);
+  assert.equal(sessionStream.closed, false);
 
   const headerToggle = find(
     findByClass(env.root, "app-header"),
@@ -6229,7 +6131,7 @@ test("__WeClawMobileBack 优先关弹窗再关侧栏，dispose 只清理本实�
   assert.equal(env.window.__WeClawMobileBack, installedBack);
 });
 
-test("__WeClawMobileBack 在协作大盘返回会话而非退出，会话页无遮挡时仍返回 false", async (t) => {
+test("__WeClawMobileBack 在协作详情先退回列表，再次返回才关闭抽屉", async (t) => {
   const fetchHandler = async (request) => {
     if (request.url === "/mobile/v1/session" && request.method === "GET") {
       return jsonResponse(200, {
@@ -6239,8 +6141,31 @@ test("__WeClawMobileBack 在协作大盘返回会话而非退出，会话页无�
         features: { aiRuns: true },
       });
     }
-    if (request.url === "/mobile/v1/runs?scope=global" && request.method === "GET") {
-      return jsonResponse(200, { activeCount: 0, runs: [] });
+    if (request.url === "/mobile/v1/runs?conversationId=conv-a" && request.method === "GET") {
+      return jsonResponse(200, {
+        activeCount: 0,
+        runs: [
+          {
+            key: "run-1",
+            summaryTitle: "任务一",
+            status: "completed",
+            worker: "deepseek",
+          },
+        ],
+      });
+    }
+    if (
+      request.url === "/mobile/v1/runs?conversationId=conv-a&selectedRunKey=run-1" &&
+      request.method === "GET"
+    ) {
+      return jsonResponse(200, {
+        selected: {
+          key: "run-1",
+          summaryTitle: "任务一",
+          status: "completed",
+          stages: [{ headline: "完成步骤" }],
+        },
+      });
     }
     return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
   };
@@ -6248,72 +6173,41 @@ test("__WeClawMobileBack 在协作大盘返回会话而非退出，会话页无�
   t.after(() => env.app.dispose());
   await env.ready;
   await flush();
-  const inboxStream = env.EventSource.latest();
-  inboxStream.emit("snapshot", {
+  env.EventSource.latest().emit("snapshot", {
     sources: {},
-    items: [{ kind: "codex", id: "thread-1", title: "会话一", state: "idle", attention: "none" }],
+    items: [
+      { kind: "antigravity", id: "conv-a", title: "AG 会话", state: "idle", attention: "none" },
+    ],
   });
   await flush();
-  assert.equal(env.app.getState().screen, "session");
-  assert.equal(env.app.getState().sessionKey, "codex/thread-1");
-  assert.equal(env.window.__WeClawMobileBack(), false);
-
-  findAction(env.root, "open-sidebar").click();
-  assert.equal(env.app.getState().sidebarOpen, true);
+  env.EventSource.latest().emit("snapshot", {
+    kind: "antigravity",
+    id: "conv-a",
+    title: "AG 任务",
+    state: "idle",
+    attention: "none",
+    capabilities: { send: true, interrupt: false, respond: false },
+  });
+  await flush();
+  findAction(env.root, "ag-runs").click();
+  await flush();
+  const agDialog = env.document.getElementById("ag-dialog");
+  assert.equal(agDialog.open, true);
+  assert.equal(env.app.getState().agDrawer.view, "list");
   find(
-    env.root,
-    (node) => node.tagName === "BUTTON" && node.getAttribute("data-tab") === "runs",
+    agDialog,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-run-key") === "run-1",
   ).click();
   await flush();
-  assert.equal(env.app.getState().screen, "runs");
+  assert.equal(env.app.getState().agDrawer.view, "detail");
+  assert.match(agDialog.textContent, /完成步骤/);
 
   assert.equal(env.window.__WeClawMobileBack(), true);
-  assert.equal(env.app.getState().screen, "session");
-  assert.equal(env.app.getState().sessionKind, "codex");
-  assert.equal(env.app.getState().sessionId, "thread-1");
-  assert.equal(env.app.getState().sessionKey, "codex/thread-1");
-  assert.equal(env.EventSource.latest().url, "/mobile/v1/sessions/codex/thread-1/events");
+  assert.equal(env.app.getState().agDrawer.open, true);
+  assert.equal(env.app.getState().agDrawer.view, "list");
+  assert.equal(env.window.__WeClawMobileBack(), true);
+  assert.equal(env.app.getState().agDrawer.open, false);
   assert.equal(env.window.__WeClawMobileBack(), false);
-});
-
-test("__WeClawMobileBack 从收件箱进入协作大盘后返回收件箱而非旧会话", async (t) => {
-  const fetchHandler = async (request) => {
-    if (request.url === "/mobile/v1/session" && request.method === "GET") {
-      return jsonResponse(200, {
-        device: { id: "dev-1", name: "iPhone", client_type: "web" },
-        csrfToken: "csrf-session",
-        capabilities: { send: true, interrupt: true, respond: true },
-        features: { aiRuns: true },
-      });
-    }
-    if (request.url === "/mobile/v1/runs?scope=global" && request.method === "GET") {
-      return jsonResponse(200, { activeCount: 0, runs: [] });
-    }
-    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
-  };
-  const env = mountApp({ fetchHandler });
-  t.after(() => env.app.dispose());
-  await env.ready;
-  await flush();
-  env.EventSource.latest().emit("snapshot", { sources: {}, items: [] });
-  await flush();
-  const state = env.app.getState();
-  assert.equal(state.screen, "inbox");
-  state.sessionKind = "codex";
-  state.sessionId = "thread-old";
-  state.sessionKey = "codex/thread-old";
-
-  const runsShortcut = findAction(env.root, "inbox-runs");
-  assert.ok(runsShortcut);
-  assert.equal(runsShortcut.hidden, false);
-  runsShortcut.click();
-  await flush();
-  assert.equal(state.screen, "runs");
-
-  assert.equal(env.window.__WeClawMobileBack(), true);
-  assert.equal(state.screen, "inbox");
-  assert.equal(state.autoOpenSession, false);
-  assert.equal(env.EventSource.latest().url, "/mobile/v1/inbox/events");
 });
 
 function pairedWebFetch() {
@@ -7523,8 +7417,7 @@ test("AG CLI 更多菜单参数：加载、逐项更新、失败回滚、运行�
   assert.equal(menuDialog.open, false);
 });
 
-test("AG CLI 与 AG 桌面协作抽屉：无 scope=global、展开框切换、标签页与 Diff", async (t) => {
-  const diffDeferred = deferred();
+test("AG CLI 与 AG 桌面协作抽屉：列表卡片、单页进度结论与返回列表", async (t) => {
   const fetchHandler = async (request) => {
     if (request.url === "/mobile/v1/session" && request.method === "GET") {
       return jsonResponse(200, {
@@ -7542,16 +7435,22 @@ test("AG CLI 与 AG 桌面协作抽屉：无 scope=global、展开框切换、�
         activeCount: 1,
         runs: [
           {
-            runId: "run-running",
+            key: "run-running",
             summaryTitle: "运行中任务",
             status: "running",
+            worker: "sol",
+            model: "gpt-6.2-sol",
+            elapsedSec: 125,
             project: "/p/demo",
             updatedAt: "2026-12-15T00:00:00Z",
           },
           {
-            runId: "run-latest",
+            key: "run-latest",
             summaryTitle: "最新空闲任务",
-            status: "idle",
+            status: "completed",
+            worker: "deepseek",
+            model: "deepseek-headless",
+            elapsedSec: 45,
             project: "/p/demo",
             updatedAt: "2026-12-16T00:00:00Z",
           },
@@ -7568,8 +7467,11 @@ test("AG CLI 与 AG 桌面协作抽屉：无 scope=global、展开框切换、�
           key: "run-running",
           summaryTitle: "运行中任务",
           status: "running",
-          stages: [{ name: "执行中步骤", status: "running" }],
-          briefText: "运行中简报",
+          worker: "sol",
+          model: "gpt-6.2-sol",
+          stages: [
+            { headline: "执行中步骤", status: "running", alert: "等待重试" },
+          ],
           completion: { title: "运行中结论", summary: "运行中摘要" },
           outputText: "运行中完整输出",
         },
@@ -7584,15 +7486,12 @@ test("AG CLI 与 AG 桌面协作抽屉：无 scope=global、展开框切换、�
         selected: {
           key: "run-latest",
           summaryTitle: "最新空闲任务",
-          status: "idle",
+          status: "completed",
           stages: [{ name: "完成步骤", status: "completed" }],
-          briefText: "最新简报",
+          completion: { ok: true, title: "最新完成", summary: "最新摘要" },
           outputText: "最新结论",
         },
       });
-    }
-    if (request.url === "/mobile/v1/runs/run-latest/diff" && request.method === "GET") {
-      return diffDeferred.promise;
     }
     if (
       request.url ===
@@ -7603,9 +7502,12 @@ test("AG CLI 与 AG 桌面协作抽屉：无 scope=global、展开框切换、�
         activeCount: 0,
         runs: [
           {
-            runId: "run-desktop",
+            key: "run-desktop",
             summaryTitle: "桌面任务",
-            status: "idle",
+            status: "completed",
+            worker: "codex",
+            model: "gpt-6.2",
+            elapsedSec: 3,
             project: "/p/desktop",
           },
         ],
@@ -7620,7 +7522,7 @@ test("AG CLI 与 AG 桌面协作抽屉：无 scope=global、展开框切换、�
         selected: {
           key: "run-desktop",
           summaryTitle: "桌面任务",
-          status: "idle",
+          status: "completed",
           stages: [{ name: "桌面步骤", status: "completed" }],
         },
       });
@@ -7680,52 +7582,55 @@ test("AG CLI 与 AG 桌面协作抽屉：无 scope=global、展开框切换、�
     (node) => node.tagName === "BUTTON" && node.getAttribute("data-action") === "ag-runs",
   );
   assert.ok(capsule);
-  assert.match(capsule.textContent, /协作 2/);
+  assert.equal(capsule.textContent.trim(), "协作");
+  assert.ok(find(capsule, (node) => hasClass(node, "pulse-dot")));
+  const strip = findByClass(env.root, "collab-strip");
+  assert.equal(strip.hidden, false);
+  assert.match(strip.textContent, /Codex · Sol/);
+  assert.match(strip.textContent, /审查中/);
+  assert.match(strip.textContent, /02:05/);
   capsule.click();
   await flush();
   const agDialog = env.document.getElementById("ag-dialog");
   assert.equal(agDialog.open, true);
-  assert.equal(env.app.getState().agDrawer.expanded, false);
-  assert.equal(env.app.getState().agDrawer.selectedKey, "run-running");
-  const picker = find(
-    agDialog,
-    (node) =>
-      node.tagName === "BUTTON" &&
-      node.getAttribute("data-action") === "toggle-ag-run-picker",
-  );
-  assert.ok(picker);
-  assert.match(picker.textContent, /运行中任务/);
-  assert.match(picker.textContent, /共 2 条/);
+  assert.equal(env.app.getState().agDrawer.view, "list");
+  const cards = findAll(agDialog, (node) => hasClass(node, "ag-run-card"));
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].getAttribute("data-run-key"), "run-running");
+  assert.match(cards[0].textContent, /Codex · Sol/);
+  assert.match(cards[0].textContent, /审查中/);
+  assert.match(cards[0].textContent, /02:05/);
+  assert.match(cards[0].textContent, /运行中任务/);
+  assert.match(cards[1].textContent, /DeepSeek/);
+  assert.match(cards[1].textContent, /已完成/);
+  assert.match(cards[1].textContent, /45s/);
+  assert.equal(findButton(agDialog, "简报"), null);
+  assert.equal(findButton(agDialog, "Diff"), null);
   assert.equal(
-    findAll(agDialog, (node) => node.getAttribute("data-run-key")).length,
-    0,
+    find(agDialog, (node) => node.getAttribute("data-action") === "toggle-ag-run-picker"),
+    null,
   );
-  assert.match(agDialog.textContent, /执行中步骤/);
-  find(agDialog, (node) => node.getAttribute("data-ag-drawer-tab") === "briefing").click();
-  await flush();
-  assert.match(agDialog.textContent, /运行中简报/);
-  find(agDialog, (node) => node.getAttribute("data-ag-drawer-tab") === "conclusion").click();
-  await flush();
-  assert.match(agDialog.textContent, /运行中结论/);
-  assert.match(agDialog.textContent, /运行中完整输出/);
 
-  picker.click();
+  cards[0].click();
   await flush();
-  assert.equal(env.app.getState().agDrawer.expanded, true);
-  const latestOption = find(
+  assert.equal(env.app.getState().agDrawer.view, "detail");
+  assert.ok(findButton(agDialog, "返回列表"));
+  assert.match(agDialog.textContent, /执行中步骤/);
+  assert.match(agDialog.textContent, /等待重试/);
+  assert.match(agDialog.textContent, /运行中结论/);
+  assert.match(agDialog.textContent, /运行中摘要/);
+  assert.match(agDialog.textContent, /运行中完整输出/);
+  assert.equal(findButton(agDialog, "简报"), null);
+  assert.equal(findButton(agDialog, "Diff"), null);
+
+  findButton(agDialog, "返回列表").click();
+  await flush();
+  assert.equal(env.app.getState().agDrawer.view, "list");
+  find(
     agDialog,
-    (node) =>
-      node.tagName === "BUTTON" && node.getAttribute("data-run-key") === "run-latest",
-  );
-  assert.ok(latestOption);
-  latestOption.click();
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-run-key") === "run-latest",
+  ).click();
   await flush();
-  assert.equal(env.app.getState().agDrawer.selectedKey, "run-latest");
-  assert.equal(env.app.getState().agDrawer.expanded, false);
-  assert.equal(
-    findAll(agDialog, (node) => node.getAttribute("data-run-key")).length,
-    0,
-  );
   assert.ok(
     env.fetch.calls.some(
       (call) =>
@@ -7733,26 +7638,20 @@ test("AG CLI 与 AG 桌面协作抽屉：无 scope=global、展开框切换、�
         "/mobile/v1/runs?conversationId=agy-1&workspace=%2Fp%2Fdemo&selectedRunKey=run-latest",
     ),
   );
-  await flush();
+  assert.match(agDialog.textContent, /完成步骤/);
+  assert.match(agDialog.textContent, /最新完成/);
+  assert.match(agDialog.textContent, /最新摘要/);
   assert.match(agDialog.textContent, /最新结论/);
-  find(agDialog, (node) => node.getAttribute("data-ag-drawer-tab") === "diff").click();
-  await flush();
-  const diffCall = env.fetch.calls.find(
-    (call) => call.url === "/mobile/v1/runs/run-latest/diff",
+  assert.equal(
+    env.fetch.calls.some((call) => call.url.includes("/diff")),
+    false,
   );
-  assert.ok(diffCall);
-  diffDeferred.resolve(
-    jsonResponse(200, {
-      diffMode: "working-tree",
-      truncated: false,
-      files: [{ path: "src/agy.js", status: "modified", patch: "@@ -1 +1 @@\n-old\n+new" }],
-    }),
-  );
-  await flush();
-  assert.match(agDialog.textContent, /src\/agy\.js/);
+  fire(agDialog, "cancel");
+  assert.equal(agDialog.open, true);
+  assert.equal(env.app.getState().agDrawer.view, "list");
   fire(agDialog, "cancel");
   assert.equal(agDialog.open, false);
-  assert.equal(env.app.getState().agDrawer.expanded, false);
+  assert.equal(env.app.getState().agDrawer.view, "list");
 
   const sessionToggle = find(
     findByClass(env.root, "session-top"),
@@ -7783,6 +7682,7 @@ test("AG CLI 与 AG 桌面协作抽屉：无 scope=global、展开框切换、�
     (call) => call.url === "/mobile/v1/runs?conversationId=ag-1&workspace=%2Fp%2Fdesktop",
   );
   assert.ok(desktopListCall);
+  assert.equal(findByClass(env.root, "collab-strip").hidden, true);
   const desktopCapsule = find(
     env.root,
     (node) => node.tagName === "BUTTON" && node.getAttribute("data-action") === "ag-runs",
@@ -7790,6 +7690,18 @@ test("AG CLI 与 AG 桌面协作抽屉：无 scope=global、展开框切换、�
   desktopCapsule.click();
   await flush();
   assert.equal(env.app.getState().agDrawer.open, true);
+  assert.equal(env.app.getState().agDrawer.view, "list");
+  const desktopCard = find(
+    agDialog,
+    (node) => node.tagName === "BUTTON" && node.getAttribute("data-run-key") === "run-desktop",
+  );
+  assert.ok(desktopCard);
+  assert.match(desktopCard.textContent, /Codex/);
+  assert.match(desktopCard.textContent, /已完成/);
+  assert.match(desktopCard.textContent, /3s/);
+  assert.match(desktopCard.textContent, /桌面任务/);
+  desktopCard.click();
+  await flush();
   assert.ok(
     env.fetch.calls.some(
       (call) =>
@@ -7799,6 +7711,398 @@ test("AG CLI 与 AG 桌面协作抽屉：无 scope=global、展开框切换、�
   );
   assert.match(agDialog.textContent, /桌面步骤/);
   fire(agDialog, "cancel");
+  assert.equal(agDialog.open, true);
+  assert.equal(env.app.getState().agDrawer.view, "list");
+  fire(agDialog, "cancel");
+  assert.equal(agDialog.open, false);
+});
+
+test("协作实时条：运行与刚异常显示原因，完成后自动收起且旧异常不残留警示点", async (t) => {
+  let mode = "running";
+  const base = Math.floor(Date.now() / 1000);
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: true },
+      });
+    }
+    if (request.url === "/mobile/v1/runs?conversationId=conv-strip" && request.method === "GET") {
+      if (mode === "running") {
+        return jsonResponse(200, {
+          activeCount: 2,
+          runs: [
+            {
+              key: "run-warn",
+              summaryTitle: "重试任务",
+              status: "running",
+              worker: "deepseek",
+              model: "deepseek-headless",
+              startedAt: base,
+              elapsedSec: 0,
+              alert: "网络重试中",
+              updatedAt: base,
+            },
+            {
+              key: "run-sol",
+              summaryTitle: "审查任务",
+              status: "running",
+              worker: "sol",
+              model: "gpt-6.2-sol",
+              startedAt: base,
+              elapsedSec: 0,
+              updatedAt: base + 1,
+            },
+          ],
+        });
+      }
+      if (mode === "abnormal") {
+        return jsonResponse(200, {
+          activeCount: 0,
+          runs: [
+            {
+              key: "run-fail",
+              summaryTitle: "失败任务",
+              status: "failed",
+              worker: "deepseek",
+              model: "deepseek-headless",
+              elapsedSec: 8,
+              alert: "磁盘写入失败",
+              updatedAt: base + 2,
+            },
+          ],
+        });
+      }
+      return jsonResponse(200, {
+        activeCount: 0,
+        runs: [
+          {
+            key: "run-done",
+            summaryTitle: "完成",
+            status: "completed",
+            worker: "deepseek",
+            model: "deepseek-headless",
+            elapsedSec: 12,
+            updatedAt: base + 3,
+          },
+          {
+            key: "run-old-fail",
+            summaryTitle: "旧失败任务",
+            status: "failed",
+            worker: "deepseek",
+            model: "deepseek-headless",
+            elapsedSec: 8,
+            alert: "历史失败",
+            updatedAt: base - 10,
+          },
+        ],
+      });
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  const inboxStream = env.EventSource.latest();
+  inboxStream.emit("snapshot", { sources: {}, items: [] });
+  await flush();
+  inboxStream.emit("inbox.updated", {
+    sources: {},
+    items: [
+      { kind: "antigravity", id: "conv-strip", title: "AG 会话", state: "idle", attention: "none" },
+    ],
+  });
+  await flush();
+  find(
+    env.root,
+    (node) =>
+      node.tagName === "BUTTON" &&
+      node.getAttribute("data-kind") === "antigravity" &&
+      node.getAttribute("data-id") === "conv-strip",
+  ).click();
+  await flush();
+  env.EventSource.latest().emit("snapshot", {
+    kind: "antigravity",
+    id: "conv-strip",
+    title: "AG 会话",
+    state: "idle",
+    attention: "none",
+    capabilities: { send: true, interrupt: false, respond: false },
+  });
+  await flush();
+  const top = findByClass(env.root, "session-top");
+  const strip = findByClass(env.root, "collab-strip");
+  const stream = findByClass(env.root, "session-stream");
+  assert.ok(top && strip && stream);
+  assert.equal(top.parentNode, strip.parentNode);
+  assert.equal(strip.parentNode, stream.parentNode);
+  const siblings = top.parentNode.childNodes;
+  assert.ok(siblings.indexOf(top) < siblings.indexOf(strip));
+  assert.ok(siblings.indexOf(strip) < siblings.indexOf(stream));
+  const capsule = findAction(env.root, "ag-runs");
+  assert.ok(capsule);
+  assert.equal(capsule.textContent.trim(), "协作");
+  assert.ok(findByClass(capsule, "capsule-alert-dot"));
+  assert.equal(findByClass(capsule, "pulse-dot"), null);
+  assert.equal(strip.hidden, false);
+  assert.match(strip.textContent, /DeepSeek/);
+  assert.match(strip.textContent, /卡住重试/);
+  assert.match(strip.textContent, /网络重试中/);
+  assert.match(strip.textContent, /\+1/);
+  assert.ok(findByClass(strip, "collab-strip-elapsed").getAttribute("data-run-elapsed-key"));
+
+  capsule.click();
+  await flush();
+  const agDialog = env.document.getElementById("ag-dialog");
+  assert.equal(agDialog.open, true);
+  mode = "abnormal";
+  findButton(agDialog, "刷新").click();
+  await flush();
+  fire(agDialog, "cancel");
+  assert.equal(strip.hidden, false);
+  assert.match(strip.textContent, /DeepSeek/);
+  assert.match(strip.textContent, /异常退出/);
+  assert.match(strip.textContent, /磁盘写入失败/);
+  const abnormalCapsule = findAction(env.root, "ag-runs");
+  assert.equal(abnormalCapsule.textContent.trim(), "协作");
+  assert.ok(findByClass(abnormalCapsule, "capsule-alert-dot"));
+  assert.equal(findByClass(abnormalCapsule, "pulse-dot"), null);
+
+  abnormalCapsule.click();
+  await flush();
+  mode = "done";
+  findButton(agDialog, "刷新").click();
+  await flush();
+  fire(agDialog, "cancel");
+  assert.equal(strip.hidden, true);
+  const doneCapsule = findAction(env.root, "ag-runs");
+  assert.equal(doneCapsule.textContent.trim(), "协作");
+  assert.equal(findByClass(doneCapsule, "pulse-dot"), null);
+  assert.equal(findByClass(doneCapsule, "capsule-alert-dot"), null);
+});
+
+test("协作轮询与秒表：静默刷新、切后台/切会话/销毁清理计时器", async (t) => {
+  const realNow = Date.now;
+  let now = 1_800_000_000_000;
+  Date.now = () => now;
+  t.after(() => {
+    Date.now = realNow;
+  });
+  const baseSec = Math.floor(now / 1000);
+  let runsMode = "running";
+  let runsCalls = 0;
+  let holdNextRuns = null;
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: true },
+      });
+    }
+    if (request.url === "/mobile/v1/runs?conversationId=conv-poll" && request.method === "GET") {
+      runsCalls += 1;
+      if (holdNextRuns) {
+        const pending = holdNextRuns;
+        holdNextRuns = null;
+        await pending.promise;
+      }
+      if (runsMode === "running") {
+        return jsonResponse(200, {
+          activeCount: 1,
+          runs: [
+            {
+              key: "run-r1",
+              summaryTitle: "轮询任务",
+              status: "running",
+              worker: "deepseek",
+              model: "deepseek-headless",
+              startedAt: baseSec,
+              elapsedSec: 0,
+              project: "/p/poll",
+            },
+          ],
+        });
+      }
+      return jsonResponse(200, {
+        activeCount: 0,
+        runs: [
+          {
+            key: "run-r1",
+            summaryTitle: "轮询任务",
+            status: "completed",
+            worker: "deepseek",
+            model: "deepseek-headless",
+            elapsedSec: 7,
+            project: "/p/poll",
+          },
+        ],
+      });
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  const hasTimer = (delay) => env.scheduler.pending().some((timer) => timer.delay === delay);
+  const runTimer = (delay) => {
+    const timer = env.scheduler.pending().find((item) => item.delay === delay);
+    assert.ok(timer, `missing ${delay}ms timer`);
+    env.scheduler.timers.delete(timer.id);
+    timer.callback();
+  };
+  const inboxStream = env.EventSource.latest();
+  inboxStream.emit("snapshot", { sources: {}, items: [] });
+  await flush();
+  inboxStream.emit("inbox.updated", {
+    sources: {
+      agy: { status: "ok", available: true },
+      antigravity: { status: "ok", available: true },
+      codex: { status: "ok", available: true },
+    },
+    items: [
+      { kind: "antigravity", id: "conv-poll", title: "AG 轮询", state: "idle", attention: "none" },
+      { kind: "codex", id: "codex-1", title: "Codex 会话", state: "idle", attention: "none" },
+    ],
+  });
+  await flush();
+  find(
+    env.root,
+    (node) =>
+      node.tagName === "BUTTON" &&
+      node.getAttribute("data-kind") === "antigravity" &&
+      node.getAttribute("data-id") === "conv-poll",
+  ).click();
+  await flush();
+  env.EventSource.latest().emit("snapshot", {
+    kind: "antigravity",
+    id: "conv-poll",
+    title: "AG 轮询",
+    state: "idle",
+    attention: "none",
+    capabilities: { send: true, interrupt: false, respond: false },
+  });
+  await flush();
+  assert.equal(runsCalls, 1);
+  assert.equal(hasTimer(3000), true);
+  assert.equal(hasTimer(1000), true);
+  assert.equal(hasTimer(12000), false);
+  const initialElapsed = find(
+    env.root,
+    (node) =>
+      node.getAttribute &&
+      node.getAttribute("data-run-elapsed-key") === "run-r1" &&
+      hasClass(node, "collab-strip-elapsed"),
+  );
+  assert.ok(initialElapsed);
+  assert.equal(initialElapsed.textContent, "0s");
+
+  env.document.hidden = true;
+  fire(env.document, "visibilitychange");
+  assert.equal(hasTimer(3000), false);
+  assert.equal(hasTimer(1000), false);
+  env.document.hidden = false;
+  fire(env.document, "visibilitychange");
+  await flush();
+  assert.equal(runsCalls, 2);
+  assert.equal(hasTimer(3000), true);
+  assert.equal(hasTimer(1000), true);
+
+  const elapsedNode = find(
+    env.root,
+    (node) =>
+      node.getAttribute &&
+      node.getAttribute("data-run-elapsed-key") === "run-r1" &&
+      hasClass(node, "collab-strip-elapsed"),
+  );
+  assert.ok(elapsedNode);
+  assert.equal(elapsedNode.textContent, "0s");
+  now += 5000;
+  runTimer(1000);
+  const refreshedElapsed = find(
+    env.root,
+    (node) =>
+      node.getAttribute &&
+      node.getAttribute("data-run-elapsed-key") === "run-r1" &&
+      hasClass(node, "collab-strip-elapsed"),
+  );
+  assert.ok(refreshedElapsed === elapsedNode, "耗时节点应原地更新而非重建");
+  assert.equal(refreshedElapsed.textContent, "5s");
+  assert.equal(hasTimer(1000), true);
+
+  findAction(env.root, "ag-runs").click();
+  await flush();
+  const agDialog = env.document.getElementById("ag-dialog");
+  assert.equal(agDialog.open, true);
+  assert.match(agDialog.textContent, /轮询任务/);
+  const deferredPoll = deferred();
+  holdNextRuns = deferredPoll;
+  runsMode = "completed";
+  runTimer(3000);
+  await flush();
+  assert.equal(runsCalls, 3);
+  assert.match(agDialog.textContent, /轮询任务/);
+  assert.doesNotMatch(agDialog.textContent, /正在加载/);
+  assert.equal(findByClass(env.root, "collab-strip").hidden, false);
+  deferredPoll.resolve();
+  await flush();
+  assert.equal(findByClass(env.root, "collab-strip").hidden, true);
+  assert.equal(hasTimer(1000), false);
+  assert.equal(hasTimer(3000), false);
+  assert.equal(hasTimer(12000), true);
+  assert.match(agDialog.textContent, /已完成/);
+  assert.equal(findAction(env.root, "ag-runs").textContent.trim(), "协作");
+  fire(agDialog, "cancel");
+
+  const openSidebar = () =>
+    find(
+      findByClass(env.root, "session-top"),
+      (node) => node.getAttribute("data-action") === "open-sidebar",
+    );
+  openSidebar().click();
+  findFilterButton(env.root, "codex").click();
+  find(
+    env.root,
+    (node) =>
+      node.tagName === "BUTTON" &&
+      node.getAttribute("data-kind") === "codex" &&
+      node.getAttribute("data-id") === "codex-1",
+  ).click();
+  await flush();
+  assert.equal(env.app.getState().sessionKind, "codex");
+  assert.equal(hasTimer(12000), false);
+
+  runsMode = "running";
+  openSidebar().click();
+  findFilterButton(env.root, "antigravity").click();
+  find(
+    env.root,
+    (node) =>
+      node.tagName === "BUTTON" &&
+      node.getAttribute("data-kind") === "antigravity" &&
+      node.getAttribute("data-id") === "conv-poll",
+  ).click();
+  await flush();
+  env.EventSource.latest().emit("snapshot", {
+    kind: "antigravity",
+    id: "conv-poll",
+    title: "AG 轮询",
+    state: "idle",
+    attention: "none",
+    capabilities: { send: true, interrupt: false, respond: false },
+  });
+  await flush();
+  assert.equal(hasTimer(3000), true);
+  assert.equal(hasTimer(1000), true);
+  env.app.dispose();
+  assert.equal(hasTimer(3000), false);
+  assert.equal(hasTimer(1000), false);
+  assert.equal(hasTimer(12000), false);
 });
 
 test("退出或会话失效重新配对后保留 localStorage 来源记忆", async (t) => {

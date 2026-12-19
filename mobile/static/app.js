@@ -4,7 +4,6 @@ import {
   copyTextFallback,
   el,
   replaceChildren,
-  renderDiff,
   renderMarkdown,
   svgIcon,
 } from "./render.js";
@@ -12,7 +11,7 @@ import {
   RUNS_POLL_ACTIVE_MS,
   RUNS_POLL_IDLE_MS,
   extractRunsPayload,
-  filterRuns,
+  formatElapsedDuration,
   formatRelativeTime,
   formatUpdatedAt,
   groupInboxByProject,
@@ -21,8 +20,12 @@ import {
   normalizeFeatures,
   pendingCount,
   pendingCountByKind,
+  pickCollabBannerRun,
   pickInitialSession,
   relatedRunsSummary,
+  runActorLabel,
+  runElapsedSeconds,
+  runStatusInfo,
   sessionStateLabel,
   shortProjectName,
   sourceWarnings,
@@ -493,39 +496,12 @@ export function createMobileApp(options = {}) {
     agRuns: { loaded: false, loading: false, error: "", runs: [], activeCount: 0, count: 0 },
     agDrawer: {
       open: false,
-      expanded: false,
-      tab: "activity",
+      view: "list",
       selectedKey: "",
       detail: null,
       detailKey: "",
       detailLoading: false,
       detailError: "",
-      diff: null,
-      diffLoading: false,
-      diffError: "",
-      diffTruncated: false,
-    },
-    runs: {
-      all: [],
-      activeCount: 0,
-      projects: [],
-      loading: false,
-      loaded: false,
-      error: "",
-      filterProject: "",
-      runningOnly: false,
-    },
-    runDrawer: {
-      open: false,
-      runKey: "",
-      run: null,
-      tab: "activity",
-      detailLoading: false,
-      detailError: "",
-      diff: null,
-      diffLoading: false,
-      diffError: "",
-      diffTruncated: false,
     },
     confirmInterrupt: { open: false, busy: false, error: "" },
     theme: "system",
@@ -538,20 +514,13 @@ export function createMobileApp(options = {}) {
   let streamSeq = 0;
   let sessionGeneration = 0;
   const sessionControllers = new Set();
-  let runsPollTimer = null;
-  let runsPollController = null;
-  let runsSeq = 0;
-  let diffAbort = null;
-  let diffSeq = 0;
-  let runDrawerGeneration = 0;
-  let runDetailAbort = null;
-  let runDetailSeq = 0;
   let agRunsAbort = null;
   let agRunsSeq = 0;
+  let agRunsPollTimer = null;
+  let agElapsedTimer = null;
+  let agDrawerElapsedNodes = [];
   let agDetailAbort = null;
   let agDetailSeq = 0;
-  let agDiffAbort = null;
-  let agDiffSeq = 0;
   let agyNewSessionAbort = null;
   let agyNewSessionSeq = 0;
   let agyConfigAbort = null;
@@ -566,7 +535,6 @@ export function createMobileApp(options = {}) {
   let disposed = false;
   let resumeInFlight = false;
   let mobileBackHandler = null;
-  let runsReturnTarget = null;
   let sessionScrollAttached = false;
   let sessionScrollTarget = null;
   let sessionScrollHandlers = null;
@@ -1057,7 +1025,7 @@ export function createMobileApp(options = {}) {
     }
   }
 
-  function setupDialog(dialog, onClose) {
+  function setupDialog(dialog, onClose, { onCancel } = {}) {
     const prototype = win && win.HTMLDialogElement ? win.HTMLDialogElement.prototype : null;
     if (!(prototype && "closedBy" in prototype)) {
       dialog.addEventListener("click", (event) => {
@@ -1069,6 +1037,9 @@ export function createMobileApp(options = {}) {
     dialog.addEventListener("cancel", (event) => {
       if (event && typeof event.preventDefault === "function") {
         event.preventDefault();
+      }
+      if (typeof onCancel === "function" && onCancel(event) === true) {
+        return;
       }
       closeDialog(dialog);
     });
@@ -1354,51 +1325,6 @@ export function createMobileApp(options = {}) {
     agySessionDialog.appendChild(agySessionHead);
     agySessionDialog.appendChild(agySessionScroll);
 
-    const runDialog = el(doc, "dialog", {
-      class: "sheet-dialog",
-      attrs: { id: "run-dialog", closedby: "any" },
-    });
-    const runHead = el(doc, "div", { class: "sheet-head" });
-    runHead.appendChild(el(doc, "div", { class: "sheet-handle" }));
-    const runHeader = el(doc, "div", { class: "dialog-header" });
-    const runHeading = el(doc, "div", { class: "session-heading" });
-    const runTitle = el(doc, "h2", { class: "dialog-title", text: "协作任务" });
-    const runSubtitle = el(doc, "p", { class: "dialog-subtitle", text: "" });
-    runHeading.appendChild(runTitle);
-    runHeading.appendChild(runSubtitle);
-    const runClose = el(doc, "button", {
-      class: "ghost-button",
-      text: "关闭",
-      attrs: { type: "button" },
-      on: { click: () => closeDialog(runDialog) },
-    });
-    runHeader.appendChild(runHeading);
-    runHeader.appendChild(runClose);
-    const runTabs = el(doc, "div", { class: "run-tabs", attrs: { role: "tablist" } });
-    const tabButtons = {};
-    for (const [key, label] of [
-      ["activity", "动态"],
-      ["briefing", "简报"],
-      ["conclusion", "结论"],
-      ["diff", "改动"],
-    ]) {
-      const button = el(doc, "button", {
-        class: "run-tab",
-        text: label,
-        attrs: { type: "button", role: "tab", "data-tab": key },
-        on: { click: () => selectRunDrawerTab(key) },
-      });
-      tabButtons[key] = button;
-      runTabs.appendChild(button);
-    }
-    runHead.appendChild(runHeader);
-    runHead.appendChild(runTabs);
-    const runScroll = el(doc, "div", { class: "sheet-scroll" });
-    const runContent = el(doc, "div", { class: "run-drawer-content" });
-    runScroll.appendChild(runContent);
-    runDialog.appendChild(runHead);
-    runDialog.appendChild(runScroll);
-
     refs.dialogs = {
       interrupt: { dialog: interruptDialog, error: interruptError, confirmButton: interruptConfirm, cancelButton: interruptCancel },
       menu: {
@@ -1423,20 +1349,14 @@ export function createMobileApp(options = {}) {
         submitButton: agySessionSubmit,
         createError: agySessionCreateError,
       },
-      run: {
-        dialog: runDialog,
-        title: runTitle,
-        subtitle: runSubtitle,
-        tabs: tabButtons,
-        content: runContent,
-      },
     };
     setupDialog(interruptDialog, handleInterruptDialogClosed);
     setupDialog(menuDialog, handleMenuDialogClosed);
     setupDialog(agySessionDialog, handleAgyNewSessionDialogClosed);
-    setupDialog(agDialog, handleAgDialogClosed);
-    setupDialog(runDialog, handleRunDrawerClosed);
-    return [interruptDialog, menuDialog, agySessionDialog, agDialog, runDialog];
+    setupDialog(agDialog, handleAgDialogClosed, {
+      onCancel: () => handleAgDrawerCancel(),
+    });
+    return [interruptDialog, menuDialog, agySessionDialog, agDialog];
   }
 
   function createSidebarToggle() {
@@ -1616,28 +1536,6 @@ export function createMobileApp(options = {}) {
     refs.sidebar.appendChild(scroll);
 
     const foot = el(doc, "div", { class: "sidebar-foot" });
-    refs.sidebarRunsButton = el(doc, "button", {
-      class: "sidebar-runs-button",
-      attrs: { type: "button", "data-tab": "runs" },
-      props: { hidden: !state.features.aiRuns },
-      on: {
-        click: () => {
-          closeSidebar();
-          if (state.screen !== "runs") {
-            enterRuns();
-          }
-        },
-      },
-    });
-    refs.sidebarRunsButton.appendChild(svgIcon(doc, "runs", { size: 17 }));
-    refs.sidebarRunsButton.appendChild(el(doc, "span", { class: "sidebar-runs-label", text: "协作大盘" }));
-    refs.sidebarRunsDot = el(doc, "span", {
-      class: "sidebar-runs-dot",
-      props: { hidden: true },
-    });
-    refs.sidebarRunsButton.appendChild(refs.sidebarRunsDot);
-    foot.appendChild(refs.sidebarRunsButton);
-
     const footRow = el(doc, "div", { class: "sidebar-foot-row" });
     refs.sidebarDevice = el(doc, "span", { class: "sidebar-device", text: "本机遥控台" });
     const footActions = el(doc, "div", { class: "sidebar-foot-actions" });
@@ -1719,8 +1617,6 @@ export function createMobileApp(options = {}) {
       title = "配对手机端";
     } else if (state.screen === "inbox") {
       title = "收件箱";
-    } else if (state.screen === "runs") {
-      title = "协作大盘";
     } else if (state.screen === "session") {
       title = (state.session && state.session.title) || "会话接管";
     }
@@ -1893,9 +1789,7 @@ export function createMobileApp(options = {}) {
     }
     updateSidebarToggles();
 
-    const hasWarnings =
-      sourceWarnings(state.inbox).length > 0 ||
-      (state.screen === "runs" && Boolean(state.runs.error));
+    const hasWarnings = sourceWarnings(state.inbox).length > 0;
     if (refs.statusDot) {
       refs.statusDot.className = `status-dot${hasWarnings ? " warn" : ""}`;
       refs.statusDot.setAttribute("aria-label", hasWarnings ? "来源状态异常" : "来源状态正常");
@@ -2100,9 +1994,6 @@ export function createMobileApp(options = {}) {
     }
     replaceChildren(doc, refs.sidebarGroups, nodes);
 
-    refs.sidebarRunsButton.hidden = !state.features.aiRuns;
-    refs.sidebarRunsButton.className = `sidebar-runs-button${state.screen === "runs" ? " active" : ""}`;
-    refs.sidebarRunsDot.hidden = !(state.features.aiRuns && state.runs.activeCount > 0);
     refs.sidebarDevice.textContent = state.device && state.device.name
       ? String(state.device.name)
       : "本机遥控台";
@@ -2130,8 +2021,6 @@ export function createMobileApp(options = {}) {
         buildUnpairedScreen();
       } else if (state.screen === "inbox") {
         buildInboxScreen();
-      } else if (state.screen === "runs") {
-        buildRunsScreen();
       } else if (state.screen === "session") {
         buildSessionScreen();
       }
@@ -2144,8 +2033,6 @@ export function createMobileApp(options = {}) {
       updateUnpairedUI();
     } else if (state.screen === "inbox") {
       updateInboxStageUI();
-    } else if (state.screen === "runs") {
-      updateRunsUI();
     } else if (state.screen === "session") {
       updateSessionUI();
       updateInteractionsUI();
@@ -2358,16 +2245,8 @@ export function createMobileApp(options = {}) {
     const card = el(doc, "div", { class: "inbox-stage-card" });
     const statusText = el(doc, "p", { class: "inbox-stage-text", text: "正在加载会话…" });
     const hint = el(doc, "p", { class: "muted inbox-stage-hint", props: { hidden: true } });
-    const runsButton = el(doc, "button", {
-      class: "primary-button inbox-stage-runs",
-      text: "查看协作大盘",
-      attrs: { type: "button", "data-action": "inbox-runs" },
-      props: { hidden: true },
-      on: { click: () => enterRuns() },
-    });
     card.appendChild(statusText);
     card.appendChild(hint);
-    card.appendChild(runsButton);
     section.appendChild(card);
     refs.main.appendChild(section);
     screenRefs = {
@@ -2375,7 +2254,6 @@ export function createMobileApp(options = {}) {
       key: "inbox",
       statusText,
       hint,
-      runsButton,
     };
   }
 
@@ -2479,20 +2357,17 @@ export function createMobileApp(options = {}) {
     if (!state.inboxLoaded) {
       screenRefs.statusText.textContent = "正在加载会话…";
       screenRefs.hint.hidden = true;
-      screenRefs.runsButton.hidden = true;
       return;
     }
     if (items.length === 0) {
       screenRefs.statusText.textContent = "暂无活跃会话";
       screenRefs.hint.textContent = "新会话出现时会自动通知";
       screenRefs.hint.hidden = false;
-      screenRefs.runsButton.hidden = !state.features.aiRuns;
       return;
     }
     screenRefs.statusText.textContent = "在侧边栏选择会话";
     screenRefs.hint.textContent = "点击左上角按钮打开会话列表";
     screenRefs.hint.hidden = false;
-    screenRefs.runsButton.hidden = true;
   }
 
   function abortSidebarInbox() {
@@ -3098,7 +2973,20 @@ export function createMobileApp(options = {}) {
   }
 
   function handleKeyDown(event) {
-    if (disposed || !event || event.key !== "Escape" || !state.sidebarOpen) {
+    if (disposed || !event || event.key !== "Escape") {
+      return;
+    }
+    if (state.agDrawer.open) {
+      if (typeof event.preventDefault === "function") {
+        event.preventDefault();
+      }
+      if (handleAgDrawerCancel()) {
+        return;
+      }
+      closeDialog(refs.dialogs.ag.dialog);
+      return;
+    }
+    if (!state.sidebarOpen) {
       return;
     }
     if (hasOpenDialog()) {
@@ -3173,176 +3061,6 @@ export function createMobileApp(options = {}) {
         updateInboxStageUI();
       },
     });
-  }
-
-  function buildRunsScreen() {
-    const section = el(doc, "section", { class: "screen-panel runs-screen" });
-    const toolbar = el(doc, "div", { class: "runs-toolbar" });
-    const projectSelect = el(doc, "select", {
-      attrs: { "aria-label": "按项目筛选" },
-      on: {
-        change: (event) => {
-          state.runs.filterProject = String((event && event.target && event.target.value) || "");
-          updateRunsUI();
-        },
-      },
-    });
-    const toggle = el(doc, "div", { class: "runs-toggle" });
-    const allButton = el(doc, "button", {
-      text: "全部",
-      attrs: { type: "button", "data-filter": "all" },
-      on: {
-        click: () => {
-          state.runs.runningOnly = false;
-          updateRunsUI();
-        },
-      },
-    });
-    const runningButton = el(doc, "button", {
-      text: "运行中",
-      attrs: { type: "button", "data-filter": "running" },
-      on: {
-        click: () => {
-          state.runs.runningOnly = true;
-          updateRunsUI();
-        },
-      },
-    });
-    toggle.appendChild(allButton);
-    toggle.appendChild(runningButton);
-    const summary = el(doc, "span", { class: "runs-summary", text: "" });
-    toolbar.appendChild(projectSelect);
-    toolbar.appendChild(toggle);
-    toolbar.appendChild(summary);
-    const errorBanner = el(doc, "div", { class: "error-banner", props: { hidden: true } });
-    const list = el(doc, "div", { class: "runs-list" });
-    section.appendChild(toolbar);
-    section.appendChild(errorBanner);
-    section.appendChild(list);
-    refs.main.appendChild(section);
-    screenRefs = {
-      screen: "runs",
-      key: "runs",
-      projectSelect,
-      allButton,
-      runningButton,
-      summary,
-      errorBanner,
-      list,
-    };
-  }
-
-  function runStatusClass(run) {
-    const status = String((run && run.status) || "").toLowerCase();
-    if (status === "failed" || status === "error") {
-      return "failed";
-    }
-    if (run && run.running) {
-      return "running";
-    }
-    return "idle";
-  }
-
-  function createRunCard(run) {
-    const card = el(doc, "button", {
-      class: `run-card${run.running ? " running" : ""}`,
-      attrs: { type: "button", "data-run-key": run.key },
-      on: { click: () => openRunDrawer(run) },
-    });
-    const top = el(doc, "div", { class: "run-card-top" });
-    top.appendChild(el(doc, "span", { class: "run-title", text: run.title || run.key }));
-    const side = el(doc, "div", { class: "run-card-side" });
-    const relative = formatRelativeTime(run.updatedAt);
-    if (run.running) {
-      side.appendChild(
-        el(doc, "span", { class: "run-pulse", attrs: { "aria-label": "运行中" } }, [
-          el(doc, "span", { class: "pulse-dot" }),
-        ]),
-      );
-    } else if (runStatusClass(run) === "failed") {
-      side.appendChild(el(doc, "span", { class: "run-time", text: String(run.status || "失败") }));
-    } else if (relative) {
-      side.appendChild(el(doc, "span", { class: "run-time", text: relative }));
-    }
-    top.appendChild(side);
-    card.appendChild(top);
-    const meta = el(doc, "div", { class: "run-meta" });
-    const workerLabel = run.worker || run.role;
-    const modelParts = [workerLabel, run.model].filter(
-      (value, index, list) => Boolean(value) && list.indexOf(value) === index,
-    );
-    if (modelParts.length > 0) {
-      meta.appendChild(el(doc, "span", { class: "badge run-model", text: modelParts.join(" · ") }));
-    }
-    if (run.project) {
-      meta.appendChild(el(doc, "span", { class: "project-name", text: run.project }));
-    }
-    if (run.repo && run.repo.toLowerCase() !== String(run.project || "").toLowerCase()) {
-      meta.appendChild(el(doc, "span", { class: "project-name", text: run.repo }));
-    }
-    meta.appendChild(
-      el(doc, "span", {
-        class: `badge ${run.location.kind === "worktree" ? "worktree" : "idle"}`,
-        text: run.location.label,
-      }),
-    );
-    card.appendChild(meta);
-    return card;
-  }
-
-  function updateRunsUI() {
-    if (!screenRefs || screenRefs.screen !== "runs") {
-      return;
-    }
-    const projects = Array.isArray(state.runs.projects) ? state.runs.projects : [];
-    if (state.runs.filterProject && !projects.includes(state.runs.filterProject)) {
-      state.runs.filterProject = "";
-    }
-    const options = [
-      el(doc, "option", { text: "全部项目", attrs: { value: "" } }),
-      ...projects.map((project) => el(doc, "option", { text: project, attrs: { value: project } })),
-    ];
-    replaceChildren(doc, screenRefs.projectSelect, options);
-    screenRefs.projectSelect.value = state.runs.filterProject || "";
-    screenRefs.allButton.className = state.runs.runningOnly ? "" : "active";
-    screenRefs.runningButton.className = state.runs.runningOnly ? "active" : "";
-    const total = state.runs.all.length;
-    const active = state.runs.activeCount || 0;
-    let summaryText = `共 ${total} 项`;
-    if (active > 0) {
-      summaryText += ` · 运行中 ${active}`;
-    }
-    if (state.runs.loading && !state.runs.loaded) {
-      summaryText = "正在加载…";
-    }
-    screenRefs.summary.textContent = summaryText;
-    screenRefs.errorBanner.textContent = state.runs.error || "";
-    screenRefs.errorBanner.hidden = !state.runs.error;
-    const filtered = filterRuns(state.runs.all, {
-      project: state.runs.filterProject,
-      runningOnly: state.runs.runningOnly,
-    });
-    if (filtered.length === 0) {
-      let emptyText = "暂无协作任务";
-      if (state.runs.loading && !state.runs.loaded) {
-        emptyText = "正在加载协作任务…";
-      } else if (state.runs.error) {
-        emptyText = "协作任务加载失败";
-      }
-      replaceChildren(doc, screenRefs.list, [el(doc, "p", { class: "empty-hint", text: emptyText })]);
-    } else {
-      const grouped = el(doc, "div", { class: "grouped-list" });
-      for (const run of filtered) {
-        grouped.appendChild(createRunCard(run));
-      }
-      replaceChildren(
-        doc,
-        screenRefs.list,
-        [grouped],
-      );
-    }
-    updateHeader();
-    updateSidebarUI();
   }
 
   function autoGrowTextarea(textarea) {
@@ -3511,7 +3229,18 @@ export function createMobileApp(options = {}) {
     dock.appendChild(scrollBottomButton);
     dock.appendChild(interactionsArea);
     dock.appendChild(composer);
+    const collabStrip = el(doc, "button", {
+      class: "collab-strip",
+      attrs: {
+        type: "button",
+        "data-action": "ag-collab-strip",
+        "aria-label": "查看协作进度",
+      },
+      props: { hidden: true },
+      on: { click: () => openAgDrawer() },
+    });
     section.appendChild(top);
+    section.appendChild(collabStrip);
     section.appendChild(stream);
     section.appendChild(dock);
     refs.main.appendChild(section);
@@ -3524,6 +3253,8 @@ export function createMobileApp(options = {}) {
       stateBadge,
       related,
       topSide,
+      collabStrip,
+      collabElapsedNodes: [],
       awaitBanner,
       syncWarning,
       noticeBanner,
@@ -4733,6 +4464,53 @@ export function createMobileApp(options = {}) {
     lastUserScrollIntentAt = 0;
   }
 
+  function renderSessionCollabStrip() {
+    if (!screenRefs || screenRefs.screen !== "session" || !screenRefs.collabStrip) {
+      return;
+    }
+    screenRefs.collabElapsedNodes = [];
+    const supported =
+      (state.sessionKind === "antigravity" || state.sessionKind === "agy") &&
+      state.features.aiRuns;
+    const banner = supported ? pickCollabBannerRun(state.agRuns.runs) : null;
+    if (!banner) {
+      screenRefs.collabStrip.hidden = true;
+      screenRefs.collabStrip.className = "collab-strip";
+      replaceChildren(doc, screenRefs.collabStrip, []);
+      return;
+    }
+    const info = runStatusInfo(banner);
+    const children = [];
+    const marker = el(doc, "span", { class: `collab-strip-marker ${info.kind}` });
+    if (info.running) {
+      marker.appendChild(el(doc, "span", { class: "pulse-dot" }));
+    } else {
+      marker.appendChild(el(doc, "span", { class: `collab-strip-dot ${info.kind}` }));
+    }
+    children.push(marker);
+    children.push(el(doc, "span", { class: "collab-strip-actor", text: runActorLabel(banner) }));
+    children.push(
+      el(doc, "span", { class: `collab-strip-status ${info.kind}`, text: info.label }),
+    );
+    if (banner.alert) {
+      children.push(el(doc, "span", { class: "collab-strip-alert", text: banner.alert }));
+    }
+    const elapsed = el(doc, "span", {
+      class: "collab-strip-elapsed",
+      text: formatElapsedDuration(runElapsedSeconds(banner)),
+      attrs: { "data-run-elapsed-key": banner.key },
+    });
+    screenRefs.collabElapsedNodes = [{ key: banner.key, node: elapsed }];
+    children.push(elapsed);
+    const extra = Number(banner.runningCount || 0) - 1;
+    if (extra > 0) {
+      children.push(el(doc, "span", { class: "collab-strip-more", text: `+${extra}` }));
+    }
+    screenRefs.collabStrip.className = `collab-strip ${info.kind}`;
+    screenRefs.collabStrip.hidden = false;
+    replaceChildren(doc, screenRefs.collabStrip, children);
+  }
+
   function updateSessionUI() {
     if (!screenRefs || screenRefs.screen !== "session") {
       return;
@@ -4761,33 +4539,44 @@ export function createMobileApp(options = {}) {
       attention: session.awaitDesktop ? "await_desktop" : session.attention,
     })}`;
     screenRefs.stateBadge.hidden = !showStateBadge;
-    if (
+    const collabSupported =
       (state.sessionKind === "antigravity" || state.sessionKind === "agy") &&
-      state.features.aiRuns
-    ) {
-      let label = "协作";
-      if (state.agRuns.loading) {
-        label = "协作 …";
-      } else if (state.agRuns.loaded) {
-        label = `协作 ${state.agRuns.count}`;
-      } else if (state.agRuns.error) {
-        label = "协作 重试";
-      }
+      state.features.aiRuns;
+    if (collabSupported) {
+      const runs = Array.isArray(state.agRuns.runs) ? state.agRuns.runs : [];
+      const banner = pickCollabBannerRun(runs);
+      const bannerInfo = banner ? runStatusInfo(banner) : null;
+      const hasRunning = Boolean(banner && banner.running);
+      const hasAbnormal = Boolean(bannerInfo && bannerInfo.abnormal);
       const capsule = el(doc, "button", {
         class: "capsule",
         attrs: { type: "button", "data-action": "ag-runs", "aria-label": "关联协作" },
         on: { click: () => openAgDrawer() },
       });
-      if (state.agRuns.activeCount > 0) {
-        capsule.appendChild(el(doc, "span", { class: "pulse-dot" }));
+      if (hasAbnormal) {
+        capsule.appendChild(
+          el(doc, "span", { class: "capsule-alert-dot", attrs: { "aria-label": "协作异常" } }),
+        );
+      } else if (hasRunning) {
+        capsule.appendChild(
+          el(doc, "span", { class: "pulse-dot", attrs: { "aria-label": "运行中" } }),
+        );
       }
-      capsule.appendChild(el(doc, "span", { text: label }));
+      capsule.appendChild(el(doc, "span", { text: "协作" }));
       replaceChildren(doc, screenRefs.related, [capsule]);
       screenRefs.related.hidden = false;
+      renderSessionCollabStrip();
     } else {
       replaceChildren(doc, screenRefs.related, []);
       screenRefs.related.hidden = true;
+      if (screenRefs.collabStrip) {
+        screenRefs.collabStrip.hidden = true;
+        screenRefs.collabStrip.className = "collab-strip";
+        replaceChildren(doc, screenRefs.collabStrip, []);
+      }
+      screenRefs.collabElapsedNodes = [];
     }
+    syncAgElapsedTimer();
 
     const locked = Boolean(session.awaitDesktop || session.attention === "await_desktop");
     screenRefs.awaitBanner.hidden = !locked;
@@ -5455,6 +5244,7 @@ export function createMobileApp(options = {}) {
   }
 
   function resetSessionState() {
+    clearAgRunsTimers();
     abortAgRuns();
     state.session = null;
     state.sessionProgress = [];
@@ -5490,17 +5280,12 @@ export function createMobileApp(options = {}) {
     };
     state.agDrawer = {
       open: false,
-      expanded: false,
-      tab: "activity",
+      view: "list",
       selectedKey: "",
       detail: null,
       detailKey: "",
       detailLoading: false,
       detailError: "",
-      diff: null,
-      diffLoading: false,
-      diffError: "",
-      diffTruncated: false,
     };
     state.confirmInterrupt = { open: false, busy: false, error: "" };
     expandedUserMessages.clear();
@@ -6211,26 +5996,117 @@ export function createMobileApp(options = {}) {
 
   function pickAgDrawerRunKey(runs) {
     const list = Array.isArray(runs) ? runs.filter((run) => run && run.key) : [];
-    if (list.length === 0) {
-      return "";
-    }
-    const running = list.find((run) => run.running);
-    if (running) {
-      return running.key;
-    }
-    let latest = list[0];
-    let latestStamp = Date.parse(String(latest.updatedAt || "")) || 0;
-    for (const run of list.slice(1)) {
-      const stamp = Date.parse(String(run.updatedAt || "")) || 0;
-      if (stamp > latestStamp) {
-        latest = run;
-        latestStamp = stamp;
-      }
-    }
-    return latest.key;
+    return list.length > 0 ? list[0].key : "";
   }
 
-  async function loadRelatedRuns(sessionId, gen, { deferDetail = false } = {}) {
+  function clearAgRunsPollTimer() {
+    if (agRunsPollTimer !== null) {
+      scheduler.clearTimeout(agRunsPollTimer);
+      agRunsPollTimer = null;
+    }
+  }
+
+  function clearAgElapsedTimer() {
+    if (agElapsedTimer !== null) {
+      scheduler.clearTimeout(agElapsedTimer);
+      agElapsedTimer = null;
+    }
+  }
+
+  function clearAgRunsTimers() {
+    clearAgRunsPollTimer();
+    clearAgElapsedTimer();
+  }
+
+  function stopAgRunsPolling() {
+    clearAgRunsTimers();
+  }
+
+  function hasRunningAgRuns() {
+    const runs = Array.isArray(state.agRuns.runs) ? state.agRuns.runs : [];
+    return runs.some((run) => run && run.running);
+  }
+
+  function findAgRunForElapsed(key) {
+    const runs = Array.isArray(state.agRuns.runs) ? state.agRuns.runs : [];
+    const summary = runs.find((run) => run && run.key === key);
+    if (summary) {
+      return summary;
+    }
+    const detail = state.agDrawer.detail;
+    if (detail && detail.key === key) {
+      return detail;
+    }
+    return null;
+  }
+
+  function refreshAgElapsedNodes() {
+    const nodes = [];
+    if (screenRefs && screenRefs.screen === "session" && Array.isArray(screenRefs.collabElapsedNodes)) {
+      nodes.push(...screenRefs.collabElapsedNodes);
+    }
+    nodes.push(...agDrawerElapsedNodes);
+    for (const entry of nodes) {
+      if (!entry || !entry.node) {
+        continue;
+      }
+      const run = findAgRunForElapsed(entry.key);
+      if (!run) {
+        continue;
+      }
+      const text = formatElapsedDuration(runElapsedSeconds(run));
+      if (entry.node.textContent !== text) {
+        entry.node.textContent = text;
+      }
+    }
+  }
+
+  function syncAgElapsedTimer() {
+    if (
+      disposed ||
+      !state.paired ||
+      doc.hidden ||
+      !supportsRelatedRuns() ||
+      !hasRunningAgRuns()
+    ) {
+      clearAgElapsedTimer();
+      return;
+    }
+    refreshAgElapsedNodes();
+    if (agElapsedTimer !== null) {
+      return;
+    }
+    agElapsedTimer = scheduler.setTimeout(() => {
+      agElapsedTimer = null;
+      if (
+        disposed ||
+        !state.paired ||
+        doc.hidden ||
+        !supportsRelatedRuns() ||
+        !hasRunningAgRuns()
+      ) {
+        return;
+      }
+      refreshAgElapsedNodes();
+      syncAgElapsedTimer();
+    }, 1000);
+  }
+
+  function scheduleAgRunsPoll() {
+    clearAgRunsPollTimer();
+    if (disposed || !state.paired || doc.hidden || !supportsRelatedRuns()) {
+      return;
+    }
+    const delay = hasRunningAgRuns() ? RUNS_POLL_ACTIVE_MS : RUNS_POLL_IDLE_MS;
+    agRunsPollTimer = scheduler.setTimeout(() => {
+      agRunsPollTimer = null;
+      if (!disposed && state.paired && !doc.hidden && supportsRelatedRuns()) {
+        void loadRelatedRuns(state.sessionId, sessionGeneration, { silent: true });
+      }
+    }, delay);
+  }
+
+  async function loadRelatedRuns(sessionId, gen, { deferDetail = false, silent = false } = {}) {
     if (
       !supportsRelatedRuns() ||
       gen !== sessionGeneration ||
@@ -6244,9 +6120,13 @@ export function createMobileApp(options = {}) {
     agRunsAbort = controller;
     sessionControllers.add(controller);
     const relatedKey = `${sessionId}\u0000${String(state.session && state.session.workspace || "").trim()}`;
-    state.agRuns = { ...state.agRuns, loading: true, error: "", loadedFor: relatedKey };
-    updateSessionUI();
-    renderAgDrawer();
+    if (silent) {
+      state.agRuns = { ...state.agRuns, loadedFor: relatedKey };
+    } else {
+      state.agRuns = { ...state.agRuns, loading: true, error: "", loadedFor: relatedKey };
+      updateSessionUI();
+      renderAgDrawer();
+    }
     try {
       const payload = await client.request(relatedRunsUrl(), {
         signal: controller.signal,
@@ -6255,6 +6135,7 @@ export function createMobileApp(options = {}) {
         seq !== agRunsSeq ||
         controller.signal.aborted ||
         gen !== sessionGeneration ||
+        disposed ||
         !supportsRelatedRuns() ||
         state.sessionId !== sessionId
       ) {
@@ -6276,18 +6157,14 @@ export function createMobileApp(options = {}) {
           summary.runs.some((run) => run.key === state.agDrawer.selectedKey);
         if (!stillExists) {
           abortAgDetail();
-          abortAgDiff();
           state.agDrawer = {
             ...state.agDrawer,
+            view: "list",
             selectedKey: pickAgDrawerRunKey(summary.runs),
             detail: null,
             detailKey: "",
             detailLoading: false,
             detailError: "",
-            diff: null,
-            diffLoading: false,
-            diffError: "",
-            diffTruncated: false,
           };
         }
       }
@@ -6296,6 +6173,7 @@ export function createMobileApp(options = {}) {
       if (
         !deferDetail &&
         state.agDrawer.open &&
+        state.agDrawer.view === "detail" &&
         state.agDrawer.selectedKey &&
         state.agDrawer.detailKey !== state.agDrawer.selectedKey &&
         !state.agDrawer.detailLoading
@@ -6308,11 +6186,16 @@ export function createMobileApp(options = {}) {
         seq !== agRunsSeq ||
         controller.signal.aborted ||
         gen !== sessionGeneration ||
+        disposed ||
         state.sessionId !== sessionId
       ) {
         return false;
       }
       if (error && error.status === 401) {
+        return false;
+      }
+      if (silent && state.agRuns.loaded) {
+        state.agRuns = { ...state.agRuns, loading: false };
         return false;
       }
       state.agRuns = { ...state.agRuns, loading: false, error: mapApiError(error) };
@@ -6324,6 +6207,19 @@ export function createMobileApp(options = {}) {
       if (agRunsAbort === controller) {
         agRunsAbort = null;
       }
+      if (
+        seq === agRunsSeq &&
+        !controller.signal.aborted &&
+        gen === sessionGeneration &&
+        !disposed &&
+        state.paired &&
+        !doc.hidden &&
+        supportsRelatedRuns() &&
+        state.sessionId === sessionId
+      ) {
+        scheduleAgRunsPoll();
+        syncAgElapsedTimer();
+      }
     }
   }
 
@@ -6331,7 +6227,7 @@ export function createMobileApp(options = {}) {
     if (!supportsRelatedRuns()) {
       return;
     }
-    void loadRelatedRuns(state.sessionId, sessionGeneration);
+    void loadRelatedRuns(state.sessionId, sessionGeneration, { silent: false });
   }
 
   async function refreshAgDrawer() {
@@ -6345,6 +6241,9 @@ export function createMobileApp(options = {}) {
       return;
     }
     if (!state.agDrawer.open || !supportsRelatedRuns() || state.agRuns.error) {
+      return;
+    }
+    if (state.agDrawer.view !== "detail") {
       return;
     }
     const key = state.agDrawer.selectedKey;
@@ -6380,29 +6279,11 @@ export function createMobileApp(options = {}) {
       }
       agDetailAbort = null;
     }
-  }
-
-  function abortAgDiff() {
-    agDiffSeq += 1;
-    if (agDiffAbort) {
-      try {
-        agDiffAbort.abort();
-      } catch {
-        // 忽略已完成的 AG Diff 请求。
-      }
-      agDiffAbort = null;
-    }
-  }
-
-  function abortRunDetail() {
-    runDetailSeq += 1;
-    if (runDetailAbort) {
-      try {
-        runDetailAbort.abort();
-      } catch {
-        // 忽略已完成的详情请求。
-      }
-      runDetailAbort = null;
+    if (state.agDrawer.detailLoading) {
+      state.agDrawer = {
+        ...state.agDrawer,
+        detailLoading: false,
+      };
     }
   }
 
@@ -6410,11 +6291,11 @@ export function createMobileApp(options = {}) {
     if (!run) {
       return [];
     }
-    if (Array.isArray(run.activity) && run.activity.length > 0) {
-      return run.activity;
-    }
     if (Array.isArray(run.stages) && run.stages.length > 0) {
       return run.stages;
+    }
+    if (Array.isArray(run.activity) && run.activity.length > 0) {
+      return run.activity;
     }
     return [];
   }
@@ -6453,33 +6334,6 @@ export function createMobileApp(options = {}) {
       }
       nodes.push(block);
     }
-  }
-
-  function runMetaText(run, { includeStatus = true } = {}) {
-    if (!run) {
-      return "";
-    }
-    const parts = [];
-    if (run.location && run.location.label) {
-      parts.push(run.location.label);
-    }
-    if (run.project) {
-      parts.push(run.project);
-    }
-    if (run.repo && run.repo.toLowerCase() !== String(run.project || "").toLowerCase()) {
-      parts.push(run.repo);
-    }
-    const workerLabel = run.worker || run.role;
-    if (workerLabel) {
-      parts.push(workerLabel);
-    }
-    if (run.model && run.model !== workerLabel) {
-      parts.push(run.model);
-    }
-    if (includeStatus) {
-      parts.push(run.running ? "运行中" : run.status || "空闲");
-    }
-    return parts.filter(Boolean).join(" · ");
   }
 
   async function loadAgRunDetail(runKey) {
@@ -6567,7 +6421,6 @@ export function createMobileApp(options = {}) {
 
   function openAgDrawer() {
     abortAgDetail();
-    abortAgDiff();
     const runs = Array.isArray(state.agRuns.runs) ? state.agRuns.runs : [];
     const existingKey =
       state.agDrawer.selectedKey &&
@@ -6577,155 +6430,158 @@ export function createMobileApp(options = {}) {
     const selectedKey = existingKey || pickAgDrawerRunKey(runs);
     state.agDrawer = {
       open: true,
-      expanded: false,
-      tab: "activity",
+      view: "list",
       selectedKey,
       detail: null,
       detailKey: "",
       detailLoading: false,
       detailError: "",
-      diff: null,
-      diffLoading: false,
-      diffError: "",
-      diffTruncated: false,
     };
     renderAgDrawer();
     showDialog(refs.dialogs.ag.dialog);
-    if (state.agDrawer.selectedKey) {
-      void loadAgRunDetail(state.agDrawer.selectedKey);
-    }
   }
 
   function handleAgDialogClosed() {
     abortAgDetail();
-    abortAgDiff();
+    agDrawerElapsedNodes = [];
     state.agDrawer = {
       open: false,
-      expanded: false,
-      tab: "activity",
+      view: "list",
       selectedKey: "",
       detail: null,
       detailKey: "",
       detailLoading: false,
       detailError: "",
-      diff: null,
-      diffLoading: false,
-      diffError: "",
-      diffTruncated: false,
     };
   }
 
-  function selectAgDrawerRun(key) {
+  function handleAgDrawerCancel() {
+    if (state.agDrawer.open && state.agDrawer.view === "detail") {
+      showAgDrawerList();
+      return true;
+    }
+    return false;
+  }
+
+  function showAgDrawerList() {
+    if (!state.agDrawer.open || state.agDrawer.view === "list") {
+      return;
+    }
+    abortAgDetail();
+    state.agDrawer = {
+      ...state.agDrawer,
+      view: "list",
+      detailLoading: false,
+      detailError: "",
+    };
+    renderAgDrawer();
+    syncAgElapsedTimer();
+  }
+
+  function openAgDrawerDetail(key) {
     const target = String(key || "").trim();
     if (!target || !state.agDrawer.open) {
       return;
     }
-    if (target === state.agDrawer.selectedKey) {
-      state.agDrawer = { ...state.agDrawer, expanded: false };
-      renderAgDrawer();
+    const runs = Array.isArray(state.agRuns.runs) ? state.agRuns.runs : [];
+    if (!runs.some((run) => run && run.key === target)) {
       return;
     }
     abortAgDetail();
-    abortAgDiff();
+    const cached =
+      state.agDrawer.detail && state.agDrawer.detailKey === target
+        ? state.agDrawer.detail
+        : null;
     state.agDrawer = {
       ...state.agDrawer,
+      view: "detail",
       selectedKey: target,
-      expanded: false,
-      detail: null,
-      detailKey: "",
-      detailLoading: false,
+      detail: cached,
+      detailKey: cached ? target : "",
+      detailLoading: !cached,
       detailError: "",
-      diff: null,
-      diffLoading: false,
-      diffError: "",
-      diffTruncated: false,
     };
     renderAgDrawer();
-    void loadAgRunDetail(target);
-    if (state.agDrawer.tab === "diff") {
-      void loadAgDiff();
+    if (!cached) {
+      void loadAgRunDetail(target);
     }
   }
 
-  function selectAgDrawerTab(tab) {
-    if (!state.agDrawer.open || state.agDrawer.tab === tab) {
-      return;
+  function mergeAgRunDetail(summaryRun, detailRun) {
+    if (!detailRun) {
+      return summaryRun;
     }
-    state.agDrawer = { ...state.agDrawer, tab };
-    renderAgDrawer();
-    if (tab === "diff" && !state.agDrawer.diff && !state.agDrawer.diffLoading) {
-      void loadAgDiff();
+    if (!summaryRun) {
+      return detailRun;
     }
+    const detailCompletion = detailRun.completion || {};
+    const summaryCompletion = summaryRun.completion || {};
+    const hasDetailCompletion =
+      detailCompletion.ok === true ||
+      Boolean(String(detailCompletion.title || "").trim()) ||
+      Boolean(String(detailCompletion.summary || "").trim());
+    const detailHasStatus =
+      Boolean(detailRun.running) ||
+      (detailRun.status && detailRun.status !== "idle") ||
+      detailCompletion.ok === true;
+    return {
+      ...summaryRun,
+      ...detailRun,
+      title:
+        detailRun.title && detailRun.title !== detailRun.key
+          ? detailRun.title
+          : summaryRun.title,
+      status: detailHasStatus ? detailRun.status : summaryRun.status,
+      running: detailHasStatus ? Boolean(detailRun.running) : Boolean(summaryRun.running),
+      alert: detailRun.alert || summaryRun.alert,
+      completion: hasDetailCompletion ? detailCompletion : summaryCompletion,
+      stages:
+        Array.isArray(detailRun.stages) && detailRun.stages.length > 0
+          ? detailRun.stages
+          : Array.isArray(summaryRun.stages)
+            ? summaryRun.stages
+            : [],
+      activity:
+        Array.isArray(detailRun.activity) && detailRun.activity.length > 0
+          ? detailRun.activity
+          : Array.isArray(summaryRun.activity)
+            ? summaryRun.activity
+            : [],
+      conclusion: detailRun.conclusion || summaryRun.conclusion,
+    };
   }
 
-  async function loadAgDiff() {
-    if (!supportsRelatedRuns() || !state.agDrawer.open || !state.agDrawer.selectedKey) {
+  function appendConclusionBlock(nodes, run, info) {
+    if (!run) {
       return;
     }
-    abortAgDiff();
-    const seq = agDiffSeq;
-    const gen = sessionGeneration;
-    const sessionId = state.sessionId;
-    const key = state.agDrawer.selectedKey;
-    const controller = new AbortController();
-    agDiffAbort = controller;
-    sessionControllers.add(controller);
-    state.agDrawer = { ...state.agDrawer, diffLoading: true, diffError: "" };
-    renderAgDrawer();
-    try {
-      const payload = await client.request(
-        `/mobile/v1/runs/${encodeURIComponent(key)}/diff`,
-        { signal: controller.signal },
-      );
-      if (
-        seq !== agDiffSeq ||
-        controller.signal.aborted ||
-        gen !== sessionGeneration ||
-        !supportsRelatedRuns() ||
-        state.sessionId !== sessionId ||
-        !state.agDrawer.open ||
-        state.agDrawer.selectedKey !== key
-      ) {
-        return;
+    const alertText = String(run.alert || "").trim();
+    const completion = run.completion || {};
+    const completionTitle = String(completion.title || "").trim();
+    const completionSummary = String(completion.summary || "").trim();
+    const conclusionText = String(run.conclusion || "").trim();
+    if (alertText) {
+      const block = el(doc, "div", { class: "ag-detail-callout alert" });
+      block.appendChild(el(doc, "div", { class: "section-title", text: "异常卡点" }));
+      block.appendChild(el(doc, "p", { class: "detail-note", text: alertText }));
+      nodes.push(block);
+    }
+    if (completionTitle || completionSummary || conclusionText) {
+      const block = el(doc, "div", {
+        class: `ag-detail-callout${info && info.abnormal ? " warning" : " conclusion"}`,
+      });
+      if (completionTitle) {
+        block.appendChild(el(doc, "div", { class: "section-title", text: completionTitle }));
+      } else if (!info || !info.abnormal) {
+        block.appendChild(el(doc, "div", { class: "section-title", text: "结论" }));
       }
-      state.agDrawer = {
-        ...state.agDrawer,
-        diff: payload,
-        diffLoading: false,
-        diffError: "",
-        diffTruncated: Boolean(payload && payload.truncated),
-      };
-      renderAgDrawer();
-    } catch (error) {
-      if (
-        seq !== agDiffSeq ||
-        controller.signal.aborted ||
-        gen !== sessionGeneration ||
-        !supportsRelatedRuns() ||
-        state.sessionId !== sessionId ||
-        !state.agDrawer.open ||
-        state.agDrawer.selectedKey !== key
-      ) {
-        return;
+      if (completionSummary) {
+        block.appendChild(renderMarkdown(doc, completionSummary));
       }
-      if (error && error.status === 401) {
-        return;
+      if (conclusionText && conclusionText !== completionSummary) {
+        block.appendChild(renderMarkdown(doc, conclusionText));
       }
-      const message =
-        error && error.status === 404 && error.code === "run_not_found"
-          ? "任务已失效，请刷新列表"
-          : mapApiError(error);
-      state.agDrawer = {
-        ...state.agDrawer,
-        diffLoading: false,
-        diffError: message,
-      };
-      renderAgDrawer();
-    } finally {
-      sessionControllers.delete(controller);
-      if (agDiffAbort === controller) {
-        agDiffAbort = null;
-      }
+      nodes.push(block);
     }
   }
 
@@ -6734,10 +6590,12 @@ export function createMobileApp(options = {}) {
     if (!dialogRefs) {
       return;
     }
+    agDrawerElapsedNodes = [];
     const nodes = [];
-    if (state.agRuns.loading) {
+    const runs = Array.isArray(state.agRuns.runs) ? state.agRuns.runs : [];
+    if (state.agRuns.loading && !state.agRuns.loaded) {
       nodes.push(el(doc, "p", { class: "empty-hint", text: "正在加载关联协作任务…" }));
-    } else if (state.agRuns.error) {
+    } else if (state.agRuns.error && runs.length === 0) {
       nodes.push(el(doc, "div", { class: "error-banner", text: state.agRuns.error }));
       nodes.push(
         el(doc, "button", {
@@ -6747,474 +6605,108 @@ export function createMobileApp(options = {}) {
           on: { click: () => reloadRelatedRuns() },
         }),
       );
-    } else if (!state.agRuns.runs || state.agRuns.runs.length === 0) {
+    } else if (runs.length === 0) {
       nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无关联协作任务" }));
     } else {
-      const runs = state.agRuns.runs;
+      if (state.agRuns.error) {
+        nodes.push(el(doc, "div", { class: "error-banner", text: state.agRuns.error }));
+      }
       if (!state.agDrawer.selectedKey || !runs.some((run) => run.key === state.agDrawer.selectedKey)) {
         state.agDrawer = {
           ...state.agDrawer,
           selectedKey: pickAgDrawerRunKey(runs),
         };
       }
-      const summaryRun = runs.find((run) => run.key === state.agDrawer.selectedKey) || runs[0];
-      const detailRun =
-        state.agDrawer.detail && state.agDrawer.detailKey === state.agDrawer.selectedKey
-          ? state.agDrawer.detail
-          : null;
-      const selectedRun = detailRun || summaryRun;
-      const expanded = Boolean(state.agDrawer.expanded);
-      const pickerStatus = el(doc, "span", {
-        class: `ag-picker-status${selectedRun && selectedRun.running ? " running" : " idle"}`,
-        attrs: {
-          "aria-label": selectedRun && selectedRun.running ? "运行中" : "空闲",
-        },
-      });
-      pickerStatus.appendChild(
-        selectedRun && selectedRun.running
-          ? el(doc, "span", { class: "pulse-dot" })
-          : el(doc, "span", { class: "idle-dot" }),
-      );
-      const pickerMain = el(doc, "span", { class: "ag-run-picker-main" });
-      pickerMain.appendChild(
-        el(doc, "span", {
-          class: "ag-run-picker-title",
-          text: (selectedRun && (selectedRun.title || selectedRun.key)) || "未选择任务",
-        }),
-      );
-      pickerMain.appendChild(
-        el(doc, "span", {
-          class: "ag-run-picker-meta",
-          text: selectedRun ? runMetaText(selectedRun) : "",
-        }),
-      );
-      const pickerSide = el(doc, "span", { class: "ag-run-picker-side" });
-      pickerSide.appendChild(
-        el(doc, "span", { class: "ag-run-picker-count", text: `共 ${runs.length} 条` }),
-      );
-      const pickerChevron = el(doc, "span", { class: "ag-run-picker-chevron" });
-      pickerChevron.appendChild(svgIcon(doc, "chevron-down", { size: 16 }));
-      pickerSide.appendChild(pickerChevron);
-      const picker = el(
-        doc,
-        "button",
-        {
-          class: `ag-run-picker${expanded ? " expanded" : ""}`,
-          attrs: {
-            type: "button",
-            "data-action": "toggle-ag-run-picker",
-            "aria-expanded": expanded ? "true" : "false",
-          },
-          on: {
-            click: () => {
-              state.agDrawer = { ...state.agDrawer, expanded: !expanded };
-              renderAgDrawer();
-            },
-          },
-        },
-        [pickerStatus, pickerMain, pickerSide],
-      );
-      nodes.push(picker);
-      if (expanded) {
-        const menu = el(doc, "div", { class: "ag-run-menu" });
-        for (const run of runs) {
-          const selected = run.key === state.agDrawer.selectedKey;
-          const option = el(
-            doc,
-            "button",
-            {
-              class: `ag-run-option${selected ? " selected" : ""}`,
-              attrs: { type: "button", "data-run-key": run.key },
-              on: { click: () => selectAgDrawerRun(run.key) },
-            },
-            [
-              el(doc, "span", {
-                class: `ag-picker-status${run.running ? " running" : " idle"}`,
-              }, [
-                run.running
-                  ? el(doc, "span", { class: "pulse-dot" })
-                  : el(doc, "span", { class: "idle-dot" }),
-              ]),
-              el(doc, "span", { class: "ag-run-option-main" }, [
-                el(doc, "span", {
-                  class: "ag-run-option-title",
-                  text: run.title || run.key,
-                }),
-                el(doc, "span", { class: "ag-run-option-meta", text: runMetaText(run) }),
-              ]),
-            ],
-          );
-          menu.appendChild(option);
-        }
-        nodes.push(menu);
-      }
-      const tabs = el(doc, "div", {
-        class: "run-tabs",
-        attrs: { role: "tablist" },
-      });
-      for (const [key, label] of [
-        ["activity", "进度"],
-        ["briefing", "简报"],
-        ["conclusion", "结论"],
-        ["diff", "Diff"],
-      ]) {
-        const active = state.agDrawer.tab === key;
-        tabs.appendChild(
+      if (state.agDrawer.view === "detail") {
+        const summaryRun =
+          runs.find((run) => run.key === state.agDrawer.selectedKey) || runs[0];
+        const detailRun =
+          state.agDrawer.detail && state.agDrawer.detailKey === state.agDrawer.selectedKey
+            ? state.agDrawer.detail
+            : null;
+        const selectedRun = mergeAgRunDetail(summaryRun, detailRun);
+        const info = runStatusInfo(selectedRun);
+        const head = el(doc, "div", { class: "ag-detail-head" });
+        head.appendChild(
           el(doc, "button", {
-            class: `run-tab${active ? " active" : ""}`,
-            text: label,
-            attrs: {
-              type: "button",
-              role: "tab",
-              "data-ag-drawer-tab": key,
-              "aria-selected": active ? "true" : "false",
-            },
-            on: { click: () => selectAgDrawerTab(key) },
+            class: "secondary-button ag-detail-back",
+            text: "返回列表",
+            attrs: { type: "button", "data-action": "ag-detail-back" },
+            on: { click: () => showAgDrawerList() },
           }),
         );
-      }
-      nodes.push(tabs);
-      if (state.agDrawer.detailLoading) {
-        nodes.push(el(doc, "p", { class: "empty-hint", text: "正在加载详情…" }));
-      } else if (state.agDrawer.detailError) {
-        nodes.push(
-          el(doc, "div", { class: "error-banner", text: state.agDrawer.detailError }),
+        head.appendChild(
+          el(doc, "span", { class: "ag-run-actor", text: runActorLabel(selectedRun) }),
         );
-      } else if (selectedRun) {
-        if (state.agDrawer.tab === "activity") {
+        head.appendChild(
+          el(doc, "span", { class: `ag-status-badge ${info.kind}`, text: info.label }),
+        );
+        const elapsed = el(doc, "span", {
+          class: "ag-run-elapsed",
+          text: formatElapsedDuration(runElapsedSeconds(selectedRun)),
+          attrs: { "data-run-elapsed-key": selectedRun.key },
+        });
+        agDrawerElapsedNodes.push({ key: selectedRun.key, node: elapsed });
+        head.appendChild(elapsed);
+        nodes.push(head);
+        const detailPending = state.agDrawer.detailLoading && !detailRun;
+        if (detailPending) {
+          nodes.push(el(doc, "p", { class: "empty-hint", text: "正在加载详情…" }));
+        } else if (state.agDrawer.detailError) {
+          nodes.push(el(doc, "div", { class: "error-banner", text: state.agDrawer.detailError }));
+        } else {
+          appendConclusionBlock(nodes, selectedRun, info);
           const timeline = runTimeline(selectedRun);
           if (timeline.length > 0) {
             appendTimelineSteps(nodes, timeline, "surface-block ag-timeline-step");
           } else {
             nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无进度" }));
           }
-        } else if (state.agDrawer.tab === "briefing") {
-          if (selectedRun.briefing) {
-            nodes.push(renderMarkdown(doc, selectedRun.briefing));
-          } else {
-            nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无简报" }));
-          }
-        } else if (state.agDrawer.tab === "conclusion") {
-          const completion = selectedRun.completion || {};
-          if (completion.title || completion.summary || selectedRun.conclusion) {
-            if (completion.title) {
-              nodes.push(
-                el(doc, "div", { class: "section-title", text: completion.title }),
-              );
-            }
-            if (completion.summary) {
-              nodes.push(renderMarkdown(doc, completion.summary));
-            }
-            if (selectedRun.conclusion && selectedRun.conclusion !== completion.summary) {
-              nodes.push(renderMarkdown(doc, selectedRun.conclusion));
-            }
-          } else {
-            nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无结论" }));
-          }
-        } else if (state.agDrawer.tab === "diff") {
-          const actions = el(doc, "div", { class: "detail-actions" });
-          actions.appendChild(
-            el(doc, "span", { class: "section-title", text: "按需改动 Diff" }),
+        }
+      } else {
+        const list = el(doc, "div", { class: "ag-run-list" });
+        for (const run of runs) {
+          const info = runStatusInfo(run);
+          const card = el(doc, "button", {
+            class: `ag-run-card ${info.kind}`,
+            attrs: { type: "button", "data-run-key": run.key },
+            on: { click: () => openAgDrawerDetail(run.key) },
+          });
+          const top = el(doc, "div", { class: "ag-run-card-top" });
+          top.appendChild(
+            el(doc, "span", { class: "ag-run-actor", text: runActorLabel(run) }),
           );
-          actions.appendChild(
-            el(doc, "button", {
-              class: "secondary-button",
-              text: "刷新",
-              attrs: { type: "button", "data-action": "refresh-ag-diff" },
-              on: { click: () => void loadAgDiff() },
+          top.appendChild(
+            el(doc, "span", {
+              class: `ag-status-badge ${info.kind}`,
+              text: info.label,
             }),
           );
-          nodes.push(actions);
-          if (state.agDrawer.diffLoading) {
-            nodes.push(el(doc, "p", { class: "empty-hint", text: "正在加载 Diff…" }));
-          } else if (state.agDrawer.diffError) {
-            nodes.push(
-              el(doc, "div", { class: "error-banner", text: state.agDrawer.diffError }),
-            );
-          } else if (state.agDrawer.diff) {
-            nodes.push(renderDiff(doc, state.agDrawer.diff));
-          } else {
-            nodes.push(
-              el(doc, "p", {
-                class: "empty-hint",
-                text: "尚未加载 Diff，请点击刷新",
-              }),
-            );
-          }
+          const elapsed = el(doc, "span", {
+            class: "ag-run-elapsed",
+            text: formatElapsedDuration(runElapsedSeconds(run)),
+            attrs: { "data-run-elapsed-key": run.key },
+          });
+          agDrawerElapsedNodes.push({ key: run.key, node: elapsed });
+          top.appendChild(elapsed);
+          card.appendChild(top);
+          const completion = run.completion || {};
+          const summaryText = String(
+            run.alert || completion.summary || completion.title || run.title || run.key || "",
+          ).trim();
+          card.appendChild(
+            el(doc, "span", {
+              class: `ag-run-summary${run.alert ? " alert" : ""}`,
+              text: summaryText,
+            }),
+          );
+          list.appendChild(card);
         }
-      } else {
-        nodes.push(el(doc, "p", { class: "empty-hint", text: "任务记录不存在" }));
+        nodes.push(list);
       }
     }
     replaceChildren(doc, dialogRefs.content, nodes);
-  }
-
-  function abortDiff() {
-    diffSeq += 1;
-    if (diffAbort) {
-      try {
-        diffAbort.abort();
-      } catch {
-        // 忽略已完成的 Diff 请求。
-      }
-      diffAbort = null;
-    }
-  }
-
-  function openRunDrawer(run) {
-    if (!run) {
-      return;
-    }
-    abortDiff();
-    abortRunDetail();
-    runDrawerGeneration += 1;
-    state.runDrawer = {
-      open: true,
-      runKey: run.key,
-      run,
-      tab: "activity",
-      detailLoading: false,
-      detailError: "",
-      diff: null,
-      diffLoading: false,
-      diffError: "",
-      diffTruncated: false,
-    };
-    renderRunDrawer();
-    showDialog(refs.dialogs.run.dialog);
-    void loadRunDetail();
-  }
-
-  function handleRunDrawerClosed() {
-    abortDiff();
-    abortRunDetail();
-    runDrawerGeneration += 1;
-    state.runDrawer = {
-      open: false,
-      runKey: "",
-      run: null,
-      tab: "activity",
-      detailLoading: false,
-      detailError: "",
-      diff: null,
-      diffLoading: false,
-      diffError: "",
-      diffTruncated: false,
-    };
-  }
-
-  function selectRunDrawerTab(tab) {
-    if (!state.runDrawer.open || state.runDrawer.tab === tab) {
-      return;
-    }
-    state.runDrawer.tab = tab;
-    renderRunDrawer();
-    if (tab === "diff" && !state.runDrawer.diff && !state.runDrawer.diffLoading) {
-      void loadRunDiff();
-    }
-  }
-
-  async function loadRunDetail() {
-    if (!state.runDrawer.open || !state.runDrawer.runKey) {
-      return;
-    }
-    abortRunDetail();
-    const seq = runDetailSeq;
-    const drawerGeneration = runDrawerGeneration;
-    const key = state.runDrawer.runKey;
-    const controller = new AbortController();
-    runDetailAbort = controller;
-    state.runDrawer.detailLoading = true;
-    state.runDrawer.detailError = "";
-    renderRunDrawer();
-    try {
-      const payload = await client.request(
-        `/mobile/v1/runs?scope=global&selectedRunKey=${encodeURIComponent(key)}`,
-        { signal: controller.signal },
-      );
-      if (
-        seq !== runDetailSeq ||
-        controller.signal.aborted ||
-        drawerGeneration !== runDrawerGeneration ||
-        !state.runDrawer.open ||
-        state.runDrawer.runKey !== key
-      ) {
-        return;
-      }
-      const extracted = extractRunsPayload(payload);
-      const detail = extracted.runs.find((run) => run.key === key) || extracted.runs[0] || null;
-      state.runDrawer.detailLoading = false;
-      if (detail) {
-        state.runDrawer.run = detail;
-        state.runDrawer.detailError = "";
-      } else {
-        state.runDrawer.detailError = "未找到任务详情";
-      }
-      renderRunDrawer();
-    } catch (error) {
-      if (
-        seq !== runDetailSeq ||
-        controller.signal.aborted ||
-        drawerGeneration !== runDrawerGeneration ||
-        !state.runDrawer.open ||
-        state.runDrawer.runKey !== key
-      ) {
-        return;
-      }
-      if (error && error.status === 401) {
-        return;
-      }
-      state.runDrawer.detailLoading = false;
-      if (error && error.status === 404 && error.code === "run_not_found") {
-        state.runDrawer.detailError = "任务已失效，请刷新列表";
-        renderRunDrawer();
-        if (state.screen === "runs") {
-          void refreshRuns({ immediate: true, force: true });
-        }
-      } else {
-        state.runDrawer.detailError = mapApiError(error);
-        renderRunDrawer();
-      }
-    } finally {
-      if (runDetailAbort === controller) {
-        runDetailAbort = null;
-      }
-    }
-  }
-
-  async function loadRunDiff() {
-    if (!state.runDrawer.open || !state.runDrawer.runKey) {
-      return;
-    }
-    abortDiff();
-    const drawerGeneration = runDrawerGeneration;
-    const key = state.runDrawer.runKey;
-    const controller = new AbortController();
-    const seq = diffSeq;
-    diffAbort = controller;
-    state.runDrawer.diffLoading = true;
-    state.runDrawer.diffError = "";
-    renderRunDrawer();
-    try {
-      const payload = await client.request(`/mobile/v1/runs/${encodeURIComponent(key)}/diff`, {
-        signal: controller.signal,
-      });
-      if (
-        seq !== diffSeq ||
-        drawerGeneration !== runDrawerGeneration ||
-        !state.runDrawer.open ||
-        state.runDrawer.runKey !== key ||
-        controller.signal.aborted
-      ) {
-        return;
-      }
-      state.runDrawer.diff = payload;
-      state.runDrawer.diffLoading = false;
-      state.runDrawer.diffError = "";
-      state.runDrawer.diffTruncated = Boolean(payload && payload.truncated);
-      renderRunDrawer();
-    } catch (error) {
-      if (
-        seq !== diffSeq ||
-        drawerGeneration !== runDrawerGeneration ||
-        !state.runDrawer.open ||
-        state.runDrawer.runKey !== key ||
-        controller.signal.aborted
-      ) {
-        return;
-      }
-      state.runDrawer.diffLoading = false;
-      if (error && error.status === 404 && error.code === "run_not_found") {
-        state.runDrawer.diffError = "任务已失效，请刷新列表";
-        renderRunDrawer();
-        if (state.screen === "runs") {
-          void refreshRuns({ immediate: true, force: true });
-        }
-      } else if (!(error && error.status === 401)) {
-        state.runDrawer.diffError = mapApiError(error);
-        renderRunDrawer();
-      }
-    } finally {
-      if (diffAbort === controller) {
-        diffAbort = null;
-      }
-    }
-  }
-
-  function renderRunDrawer() {
-    const dialogRefs = refs.dialogs && refs.dialogs.run;
-    if (!dialogRefs) {
-      return;
-    }
-    const run = state.runDrawer.run;
-    dialogRefs.title.textContent = (run && (run.title || run.key)) || "协作任务";
-    dialogRefs.subtitle.textContent = runMetaText(run);
-    for (const [key, button] of Object.entries(dialogRefs.tabs)) {
-      const active = state.runDrawer.tab === key;
-      button.className = `run-tab${active ? " active" : ""}`;
-      button.setAttribute("aria-selected", active ? "true" : "false");
-    }
-    const nodes = [];
-    if (!run) {
-      nodes.push(el(doc, "p", { class: "empty-hint", text: "任务记录不存在" }));
-    } else {
-      if (state.runDrawer.detailLoading) {
-        nodes.push(el(doc, "p", { class: "empty-hint", text: "正在加载详情…" }));
-      } else if (state.runDrawer.detailError) {
-        nodes.push(el(doc, "div", { class: "error-banner", text: state.runDrawer.detailError }));
-      }
-      if (state.runDrawer.tab === "activity") {
-        const timeline = runTimeline(run);
-        if (timeline.length > 0) {
-          appendTimelineSteps(nodes, timeline, "surface-block");
-        } else {
-          nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无动态" }));
-        }
-      } else if (state.runDrawer.tab === "briefing") {
-        if (run.briefing) {
-          nodes.push(renderMarkdown(doc, run.briefing));
-        } else {
-          nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无简报" }));
-        }
-      } else if (state.runDrawer.tab === "conclusion") {
-        const completion = run.completion || {};
-        if (completion.title || completion.summary || run.conclusion) {
-          if (completion.title) {
-            nodes.push(el(doc, "div", { class: "section-title", text: completion.title }));
-          }
-          if (completion.summary) {
-            nodes.push(renderMarkdown(doc, completion.summary));
-          }
-          if (run.conclusion && run.conclusion !== completion.summary) {
-            nodes.push(renderMarkdown(doc, run.conclusion));
-          }
-        } else {
-          nodes.push(el(doc, "p", { class: "empty-hint", text: "暂无结论" }));
-        }
-      } else if (state.runDrawer.tab === "diff") {
-        const actions = el(doc, "div", { class: "detail-actions" });
-        actions.appendChild(el(doc, "span", { class: "section-title", text: "按需改动 Diff" }));
-        actions.appendChild(
-          el(doc, "button", {
-            class: "secondary-button",
-            text: "刷新",
-            attrs: { type: "button", "data-action": "refresh-diff" },
-            on: { click: () => void loadRunDiff() },
-          }),
-        );
-        nodes.push(actions);
-        if (state.runDrawer.diffLoading) {
-          nodes.push(el(doc, "p", { class: "empty-hint", text: "正在加载 Diff…" }));
-        } else if (state.runDrawer.diffError) {
-          nodes.push(el(doc, "div", { class: "error-banner", text: state.runDrawer.diffError }));
-        } else if (state.runDrawer.diff) {
-          nodes.push(renderDiff(doc, state.runDrawer.diff));
-        } else {
-          nodes.push(el(doc, "p", { class: "empty-hint", text: "尚未加载 Diff，请点击刷新" }));
-        }
-      }
-    }
-    replaceChildren(doc, dialogRefs.content, nodes);
+    syncAgElapsedTimer();
   }
 
   function closeActiveStream() {
@@ -7261,117 +6753,6 @@ export function createMobileApp(options = {}) {
     sessionControllers.clear();
   }
 
-  function clearRunsTimer() {
-    if (runsPollTimer !== null) {
-      scheduler.clearTimeout(runsPollTimer);
-      runsPollTimer = null;
-    }
-  }
-
-  function abortRunsPoll() {
-    runsSeq += 1;
-    if (runsPollController) {
-      try {
-        runsPollController.abort();
-      } catch {
-        // 忽略已结束的轮询。
-      }
-      runsPollController = null;
-    }
-  }
-
-  function stopRunsPolling() {
-    clearRunsTimer();
-    abortRunsPoll();
-  }
-
-  function scheduleRunsPoll(activeCount) {
-    clearRunsTimer();
-    if (
-      disposed ||
-      !state.paired ||
-      !state.features.aiRuns ||
-      state.screen !== "runs" ||
-      doc.hidden
-    ) {
-      return;
-    }
-    const delay = (activeCount || 0) > 0 ? RUNS_POLL_ACTIVE_MS : RUNS_POLL_IDLE_MS;
-    runsPollTimer = scheduler.setTimeout(() => {
-      runsPollTimer = null;
-      if (state.screen === "runs" && !doc.hidden) {
-        void refreshRuns({ fromTimer: true });
-      }
-    }, delay);
-  }
-
-  async function refreshRuns({ immediate = false, force = false } = {}) {
-    if (disposed || !state.paired || state.screen !== "runs" || doc.hidden) {
-      return;
-    }
-    if (runsPollController && !force && !immediate) {
-      return;
-    }
-    if (runsPollController) {
-      runsPollController.abort();
-      runsPollController = null;
-    }
-    clearRunsTimer();
-    const seq = ++runsSeq;
-    const controller = new AbortController();
-    runsPollController = controller;
-    state.runs.loading = true;
-    if (!state.runs.loaded) {
-      updateRunsUI();
-    }
-    try {
-      const payload = await client.request("/mobile/v1/runs?scope=global", { signal: controller.signal });
-      if (
-        seq !== runsSeq ||
-        controller.signal.aborted ||
-        state.screen !== "runs" ||
-        doc.hidden
-      ) {
-        return;
-      }
-      const extracted = extractRunsPayload(payload);
-      state.runs.all = extracted.runs;
-      state.runs.activeCount = extracted.activeCount;
-      state.runs.projects = extracted.projects;
-      state.runs.loaded = true;
-      state.runs.loading = false;
-      state.runs.error = "";
-      updateRunsUI();
-    } catch (error) {
-      if (
-        seq !== runsSeq ||
-        controller.signal.aborted ||
-        state.screen !== "runs" ||
-        doc.hidden
-      ) {
-        return;
-      }
-      state.runs.loading = false;
-      if (!(error && error.status === 401)) {
-        state.runs.error = mapApiError(error);
-        updateRunsUI();
-      }
-    } finally {
-      if (runsPollController === controller) {
-        runsPollController = null;
-      }
-      if (
-        seq === runsSeq &&
-        state.screen === "runs" &&
-        !doc.hidden &&
-        state.paired &&
-        state.features.aiRuns
-      ) {
-        scheduleRunsPoll(state.runs.activeCount);
-      }
-    }
-  }
-
   async function resumeFromBackground() {
     if (disposed || !state.paired || resumeInFlight) {
       return;
@@ -7394,8 +6775,8 @@ export function createMobileApp(options = {}) {
         return;
       }
       activeStream?.reconnect?.();
-      if (state.screen === "runs" && state.features.aiRuns) {
-        await refreshRuns({ immediate: true, force: true });
+      if (supportsRelatedRuns()) {
+        await loadRelatedRuns(state.sessionId, sessionGeneration, { silent: true });
       }
     } finally {
       resumeInFlight = false;
@@ -7404,9 +6785,13 @@ export function createMobileApp(options = {}) {
 
   function handleVisibilityChange() {
     if (doc.hidden) {
-      if (state.screen === "runs") {
-        clearRunsTimer();
-        abortRunsPoll();
+      if (supportsRelatedRuns()) {
+        stopAgRunsPolling();
+        abortAgRuns();
+        abortAgDetail();
+        if (state.agDrawer.open) {
+          renderAgDrawer();
+        }
       }
       return;
     }
@@ -7424,12 +6809,10 @@ export function createMobileApp(options = {}) {
     detachSessionScrollListener();
     resetLiveTimer();
     resetSessionControllers();
-    stopRunsPolling();
-    abortDiff();
-    abortRunDetail();
+    stopAgRunsPolling();
     abortAgRuns();
     abortAgDetail();
-    abortAgDiff();
+    agDrawerElapsedNodes = [];
     abortAgyConfig();
     abortAgyNewSession();
     closeAllDialogs();
@@ -7448,24 +6831,6 @@ export function createMobileApp(options = {}) {
     state.inboxError = "";
     renderCurrentScreen({ force: true });
     openInboxStream();
-  }
-
-  function enterRuns() {
-    if (!state.paired || !state.features.aiRuns) {
-      return;
-    }
-    runsReturnTarget =
-      state.screen === "session" && state.sessionKind && state.sessionId
-        ? {
-            kind: String(state.sessionKind).trim(),
-            id: String(state.sessionId).trim(),
-          }
-        : null;
-    leaveScreen();
-    state.screen = "runs";
-    state.runs.error = "";
-    renderCurrentScreen({ force: true });
-    void refreshRuns({ immediate: true, force: true });
   }
 
   function openSession(kind, id) {
@@ -7490,7 +6855,6 @@ export function createMobileApp(options = {}) {
   }
 
   function transitionToUnpaired(message, { clearAuth = true } = {}) {
-    runsReturnTarget = null;
     leaveScreen();
     closeSidebar();
     state.paired = false;
@@ -7519,27 +6883,12 @@ export function createMobileApp(options = {}) {
     state.agyConfig = initialAgyConfigState();
     state.agDrawer = {
       open: false,
-      expanded: false,
-      tab: "activity",
+      view: "list",
       selectedKey: "",
       detail: null,
       detailKey: "",
       detailLoading: false,
       detailError: "",
-      diff: null,
-      diffLoading: false,
-      diffError: "",
-      diffTruncated: false,
-    };
-    state.runs = {
-      all: [],
-      activeCount: 0,
-      projects: [],
-      loading: false,
-      loaded: false,
-      error: "",
-      filterProject: "",
-      runningOnly: false,
     };
     state.pairBusy = false;
     state.pairError = message || "";
@@ -7590,22 +6939,16 @@ export function createMobileApp(options = {}) {
     client.onUnauthorized = (info) => handleUnauthorized(info);
     if (win) {
       mobileBackHandler = () => {
+        if (state.agDrawer.open && state.agDrawer.view === "detail") {
+          showAgDrawerList();
+          return true;
+        }
         if (hasOpenDialog()) {
           closeAllDialogs();
           return true;
         }
         if (state.sidebarOpen) {
           closeSidebar();
-          return true;
-        }
-        if (state.screen === "runs") {
-          const target = runsReturnTarget;
-          runsReturnTarget = null;
-          if (target && target.kind && target.id) {
-            openSession(target.kind, target.id);
-          } else {
-            enterInbox({ autoOpen: false });
-          }
           return true;
         }
         return false;
@@ -7663,11 +7006,9 @@ export function createMobileApp(options = {}) {
     abortSidebarInbox();
     closeActiveStream();
     resetSessionControllers();
-    stopRunsPolling();
-    abortDiff();
-    abortRunDetail();
+    stopAgRunsPolling();
+    abortAgRuns();
     abortAgDetail();
-    abortAgDiff();
     abortAgyConfig();
     abortAgyNewSession();
     closeAllDialogs();

@@ -1,5 +1,5 @@
-export const RUNS_POLL_ACTIVE_MS = 2000;
-export const RUNS_POLL_IDLE_MS = 6000;
+export const RUNS_POLL_ACTIVE_MS = 3000;
+export const RUNS_POLL_IDLE_MS = 12000;
 
 const RUNNING_STATUSES = new Set([
   "active",
@@ -77,6 +77,17 @@ function timestampValue(value) {
   }
   const parsed = Date.parse(trimmed);
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function nonNegativeSeconds(value) {
+  if (typeof value === "string" && value.trim() === "") {
+    return 0;
+  }
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return 0;
+  }
+  return Math.floor(parsed);
 }
 
 export function shortProjectName(value) {
@@ -538,16 +549,20 @@ function normalizeActivity(raw) {
 
 function normalizeCompletion(raw) {
   if (raw === null || raw === undefined) {
-    return { title: "", summary: "" };
+    return { ok: false, title: "", summary: "" };
   }
   if (typeof raw === "string" || typeof raw === "number") {
-    return { title: "", summary: stringifyValue(raw) };
+    return { ok: false, title: "", summary: stringifyValue(raw) };
   }
   if (Array.isArray(raw)) {
-    return { title: "", summary: normalizeActivity(raw).map((item) => item.text).join("\n") };
+    return {
+      ok: false,
+      title: "",
+      summary: normalizeActivity(raw).map((item) => item.text).join("\n"),
+    };
   }
   if (typeof raw !== "object") {
-    return { title: "", summary: "" };
+    return { ok: false, title: "", summary: "" };
   }
   const title = firstString(raw.title, raw.headline, raw.name, raw.label, raw.status, raw.state);
   const summary = firstString(
@@ -561,9 +576,34 @@ function normalizeCompletion(raw) {
   );
   if (!title && !summary) {
     const fallback = stringifyValue(raw);
-    return { title: "", summary: fallback === "{}" ? "" : fallback };
+    return {
+      ok: raw.ok === true,
+      title: "",
+      summary: fallback === "{}" ? "" : fallback,
+    };
   }
-  return { title, summary };
+  return { ok: raw.ok === true, title, summary };
+}
+
+function lastAlertFrom(rawList, normalizedList) {
+  for (let index = normalizedList.length - 1; index >= 0; index -= 1) {
+    const alert = firstString(normalizedList[index] && normalizedList[index].alert);
+    if (alert) {
+      return alert;
+    }
+  }
+  const list = Array.isArray(rawList) ? rawList : [];
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const entry = list[index];
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const alert = firstString(entry.alert, entry.warning, entry.error);
+    if (alert) {
+      return alert;
+    }
+  }
+  return "";
 }
 
 function modelLabel(raw) {
@@ -647,6 +687,26 @@ function normalizeRun(raw, fallbackKey = "") {
   const stagesRaw = run.stages || run.steps || run.stageList || run.stage_list || [];
   const activity = normalizeActivity(activityRaw);
   const stages = normalizeActivity(stagesRaw);
+  const startedAt = timestampValue(
+    firstValue(run.startedAt, run.started_at, run.startTime, run.start_time),
+  );
+  const finishedAt = timestampValue(
+    firstValue(
+      run.finishedAt,
+      run.finished_at,
+      run.completedAt,
+      run.completed_at,
+      run.endedAt,
+      run.ended_at,
+    ),
+  );
+  const elapsedSec = nonNegativeSeconds(
+    firstValue(run.elapsedSec, run.elapsed_sec, run.durationSec, run.duration_sec),
+  );
+  const alert =
+    firstString(run.alert) ||
+    lastAlertFrom(stagesRaw, stages) ||
+    lastAlertFrom(activityRaw, activity);
   return {
     key,
     title,
@@ -670,6 +730,10 @@ function normalizeRun(raw, fallbackKey = "") {
       run.time,
       run.at,
     ),
+    startedAt,
+    finishedAt,
+    elapsedSec,
+    alert,
     activity,
     stages,
     briefing,
@@ -722,6 +786,31 @@ function collectProjects(rawProjects, runs) {
   return [...new Set(names.filter(Boolean))].sort((left, right) => left.localeCompare(right));
 }
 
+function mergeSelectedRun(base, selected) {
+  const merged = { ...base };
+  for (const [key, value] of Object.entries(selected || {})) {
+    if (value === undefined || value === null) {
+      continue;
+    }
+    if (typeof value === "string" && value.trim() === "") {
+      if (!String(merged[key] ?? "").trim()) {
+        merged[key] = value;
+      }
+      continue;
+    }
+    if (
+      Array.isArray(value) &&
+      value.length === 0 &&
+      Array.isArray(base[key]) &&
+      base[key].length > 0
+    ) {
+      continue;
+    }
+    merged[key] = value;
+  }
+  return merged;
+}
+
 export function extractRunsPayload(payload) {
   const root = payload && typeof payload === "object" ? payload : {};
   let rawRuns = [];
@@ -745,7 +834,7 @@ export function extractRunsPayload(payload) {
     if (selectedIndex >= 0) {
       // selected 通常带 stages/briefText/outputText 等详情；与同 key 摘要合并并优先详情。
       rawRuns = rawRuns.map((item, index) =>
-        index === selectedIndex ? { ...item, ...root.selected } : item,
+        index === selectedIndex ? mergeSelectedRun(item, root.selected) : item,
       );
     } else {
       rawRuns = [root.selected, ...rawRuns];
@@ -784,7 +873,140 @@ export function filterRuns(runs, { project = "", runningOnly = false } = {}) {
 
 export function relatedRunsSummary(payload) {
   const { runs, activeCount } = extractRunsPayload(payload);
-  return { runs, activeCount, count: runs.length };
+  const latestStamp = (run) =>
+    Math.max(
+      Number(run.finishedAt) || 0,
+      Number(run.startedAt) || 0,
+      timestampValue(run.updatedAt),
+    );
+  const sorted = [...runs].sort((left, right) => {
+    if (left.running !== right.running) {
+      return left.running ? -1 : 1;
+    }
+    return latestStamp(right) - latestStamp(left);
+  });
+  return { runs: sorted, activeCount, count: sorted.length };
+}
+
+export function runActorLabel(run) {
+  if (!run || typeof run !== "object") {
+    return "协作";
+  }
+  const model = firstString(run.model);
+  const worker = firstString(run.worker);
+  const role = firstString(run.role);
+  const combined = [model, worker, role].filter(Boolean).join(" ").toLowerCase();
+  const workerLower = worker.toLowerCase();
+  if (combined.includes("astra")) {
+    return "Codex · Astra";
+  }
+  if (combined.includes("sol") || workerLower === "sol") {
+    return "Codex · Sol";
+  }
+  if (workerLower === "deepseek" || combined.includes("deepseek")) {
+    return "DeepSeek";
+  }
+  if (combined.includes("codex") || combined.includes("gpt")) {
+    return "Codex";
+  }
+  return model || worker || role || "协作";
+}
+
+export function runStatusInfo(run) {
+  if (!run || typeof run !== "object") {
+    return { kind: "idle", label: "空闲", abnormal: false, running: false };
+  }
+  const status = String(run.status || "").trim().toLowerCase();
+  const worker = String(run.worker || "").trim().toLowerCase();
+  const alert = String(run.alert || "").trim();
+  const running = Boolean(run.running);
+  if (running && alert) {
+    return { kind: "warning", label: "卡住重试", abnormal: true, running: true };
+  }
+  if (running) {
+    return {
+      kind: "running",
+      label: worker === "sol" ? "审查中" : "执行中",
+      abnormal: false,
+      running: true,
+    };
+  }
+  if (status === "stalled" || status === "timeout" || status === "timed_out") {
+    return { kind: "warning", label: "已卡住", abnormal: true, running: false };
+  }
+  if (status === "failed" || status === "error" || status === "errored") {
+    return { kind: "error", label: "异常退出", abnormal: true, running: false };
+  }
+  if (
+    status === "stopped" ||
+    status === "cancelled" ||
+    status === "canceled" ||
+    status === "interrupted"
+  ) {
+    return { kind: "muted", label: "已停止", abnormal: false, running: false };
+  }
+  if (
+    status === "completed" ||
+    status === "done" ||
+    status === "succeeded" ||
+    status === "success" ||
+    (run.completion && run.completion.ok === true)
+  ) {
+    return { kind: "done", label: "已完成", abnormal: false, running: false };
+  }
+  return {
+    kind: "idle",
+    label: String(run.status || "").trim() || "空闲",
+    abnormal: false,
+    running: false,
+  };
+}
+
+export function runElapsedSeconds(run, nowMs = Date.now()) {
+  if (!run || typeof run !== "object") {
+    return 0;
+  }
+  const startedAt = Number(run.startedAt) || 0;
+  if (run.running && startedAt > 0) {
+    return Math.max(0, Math.floor((Number(nowMs) - startedAt) / 1000));
+  }
+  const elapsed = nonNegativeSeconds(run.elapsedSec);
+  if (elapsed > 0) {
+    return elapsed;
+  }
+  const finishedAt = Number(run.finishedAt) || 0;
+  if (startedAt > 0 && finishedAt > 0) {
+    return Math.max(0, Math.floor((finishedAt - startedAt) / 1000));
+  }
+  return 0;
+}
+
+export function formatElapsedDuration(sec) {
+  const total = Math.max(0, Math.floor(Number(sec) || 0));
+  if (total < 60) {
+    return `${total}s`;
+  }
+  if (total < 3600) {
+    const minutes = Math.floor(total / 60);
+    const seconds = total % 60;
+    return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  return `${hours}h ${minutes}m`;
+}
+
+export function pickCollabBannerRun(runs) {
+  const list = Array.isArray(runs) ? runs.filter((run) => run && typeof run === "object") : [];
+  const running = list.filter((run) => run.running);
+  if (running.length > 0) {
+    const banner = running.find((run) => String(run.alert || "").trim()) || running[0];
+    return { ...banner, runningCount: running.length };
+  }
+  if (list.length > 0 && runStatusInfo(list[0]).abnormal) {
+    return { ...list[0], runningCount: 0 };
+  }
+  return null;
 }
 
 export function validatePairCode(value) {
