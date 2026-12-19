@@ -18,6 +18,7 @@ var (
 	_ AgyACPSessionHistoryAgent       = (*ACPAgent)(nil)
 	_ AgyACPSessionRecentHistoryAgent = (*ACPAgent)(nil)
 	_ AgyACPSessionRestoreAgent       = (*ACPAgent)(nil)
+	_ AgyACPSessionRefreshAgent       = (*ACPAgent)(nil)
 	_ AgyACPModelAgent                = (*ACPAgent)(nil)
 )
 

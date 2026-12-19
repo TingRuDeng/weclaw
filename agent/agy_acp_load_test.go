@@ -479,3 +479,207 @@ func TestAgyReplayLatestReplyCollectorTrimsAndKeepsPreToolReply(t *testing.T) {
 		t.Fatal("collector leaked earlier narration")
 	}
 }
+
+func TestAgyRefreshSessionRestartsGenerationAndLoadsOnce(t *testing.T) {
+	agent := newReadyAgyTestAgent(t)
+	loadCalls := 0
+	resumeCalls := 0
+	agent.rpcCall = func(_ context.Context, method string, _ interface{}) (json.RawMessage, error) {
+		switch method {
+		case "session/list":
+			return json.RawMessage(fmt.Sprintf(
+				`{"sessions":[{"sessionId":"session-1","cwd":%q,"title":"日报"}]}`, agyEncodedChineseCwd,
+			)), nil
+		case "session/load":
+			loadCalls++
+			return agyConfigEnvelopeForTest("session-1", "gemini-4-pro", "high", "plan"), nil
+		case "session/resume":
+			resumeCalls++
+			return nil, fmt.Errorf("session/resume must not be used when load is supported")
+		default:
+			return nil, fmt.Errorf("unexpected rpc method: %s", method)
+		}
+	}
+	agent.mu.Lock()
+	generationBefore := agent.legacyRuntimeGeneration
+	agent.started = true
+	agent.mu.Unlock()
+
+	if err := agent.RefreshAgySession(context.Background(), "conversation-1", "session-1"); err != nil {
+		t.Fatalf("RefreshAgySession error: %v", err)
+	}
+
+	if loadCalls != 1 || resumeCalls != 0 {
+		t.Fatalf("load calls=%d resume calls=%d, want one load", loadCalls, resumeCalls)
+	}
+	if !agent.IsAgySessionLoadedInRuntime("session-1") {
+		t.Fatal("refreshed session was not marked loaded in new generation")
+	}
+	if sessionID, ok := agent.CurrentAgySession("conversation-1"); !ok || sessionID != "session-1" {
+		t.Fatalf("binding=(%q,%v), want session-1", sessionID, ok)
+	}
+	agent.mu.Lock()
+	generationAfter := agent.legacyRuntimeGeneration
+	started := agent.started
+	agent.mu.Unlock()
+	if generationAfter <= generationBefore {
+		t.Fatalf("generation=%d, want > %d", generationAfter, generationBefore)
+	}
+	if started {
+		t.Fatal("Stop was not called before the stubbed reload")
+	}
+	config, ok := agent.AgySessionConfig("conversation-1")
+	if !ok || config.Model != "gemini-4-pro" || config.Effort != "high" || config.Mode != "plan" {
+		t.Fatalf("config=(%#v,%v), want refreshed session/load config", config, ok)
+	}
+}
+
+func TestAgyRefreshSessionRejectsActivePromptOrReplayWithoutStopping(t *testing.T) {
+	t.Run("active prompt", func(t *testing.T) {
+		agent := newReadyAgyTestAgent(t)
+		agent.mu.Lock()
+		agent.started = true
+		agent.mu.Unlock()
+		live := make(chan *sessionUpdate, 4)
+		approval := make(chan *codexTurnEvent, 1)
+		if !agent.registerLegacySessionChannels("session-1", live, approval) {
+			t.Fatal("failed to register active prompt channels")
+		}
+		defer agent.unregisterLegacySessionChannels("session-1", live, approval)
+		agent.rpcCall = func(_ context.Context, method string, _ interface{}) (json.RawMessage, error) {
+			return nil, fmt.Errorf("rpc must not be called: %s", method)
+		}
+		assertAgyRefreshRejectedWithoutStop(t, agent)
+	})
+
+	t.Run("active replay", func(t *testing.T) {
+		agent := newReadyAgyTestAgent(t)
+		agent.mu.Lock()
+		agent.started = true
+		agent.mu.Unlock()
+		unregister, ok := agent.registerLoadReplayObserver("session-1", func(*sessionUpdate) {})
+		if !ok {
+			t.Fatal("failed to register replay observer")
+		}
+		defer unregister()
+		agent.rpcCall = func(_ context.Context, method string, _ interface{}) (json.RawMessage, error) {
+			return nil, fmt.Errorf("rpc must not be called: %s", method)
+		}
+		assertAgyRefreshRejectedWithoutStop(t, agent)
+	})
+}
+
+func assertAgyRefreshRejectedWithoutStop(t *testing.T, agent *ACPAgent) {
+	t.Helper()
+	agent.mu.Lock()
+	stopBefore := agent.stopRequested
+	agent.mu.Unlock()
+	err := agent.RefreshAgySession(context.Background(), "conversation-1", "session-1")
+	if err == nil || !containsAll(strings.ToLower(err.Error()), "busy", "active prompt") {
+		t.Fatalf("RefreshAgySession error=%v, want busy active-prompt rejection", err)
+	}
+	agent.mu.Lock()
+	started := agent.started
+	stopAfter := agent.stopRequested
+	agent.mu.Unlock()
+	if !started || stopAfter != stopBefore {
+		t.Fatalf("started=%v stopRequested=%d->%d, active runtime must not be stopped", started, stopBefore, stopAfter)
+	}
+}
+
+func TestAgyRefreshSessionRetriesLoadAfterStopFailure(t *testing.T) {
+	agent := newReadyAgyTestAgent(t)
+	agent.mu.Lock()
+	agent.started = true
+	agent.mu.Unlock()
+	loadCalls := 0
+	agent.rpcCall = func(_ context.Context, method string, _ interface{}) (json.RawMessage, error) {
+		switch method {
+		case "session/list":
+			return json.RawMessage(fmt.Sprintf(
+				`{"sessions":[{"sessionId":"session-1","cwd":%q}]}`, agyEncodedChineseCwd,
+			)), nil
+		case "session/load":
+			loadCalls++
+			if loadCalls == 1 {
+				return nil, fmt.Errorf("session/load failed after stop")
+			}
+			return agyConfigEnvelopeForTest("session-1", "gemini-4-pro", "high", "plan"), nil
+		default:
+			return nil, fmt.Errorf("unexpected rpc method: %s", method)
+		}
+	}
+	if err := agent.RefreshAgySession(context.Background(), "conversation-1", "session-1"); err == nil {
+		t.Fatal("first RefreshAgySession must fail on session/load error")
+	}
+	if err := agent.RefreshAgySession(context.Background(), "conversation-1", "session-1"); err != nil {
+		t.Fatalf("retry RefreshAgySession error: %v", err)
+	}
+	if loadCalls != 2 || !agent.IsAgySessionLoadedInRuntime("session-1") {
+		t.Fatalf("load calls=%d loaded=%v, want retry reload success", loadCalls, agent.IsAgySessionLoadedInRuntime("session-1"))
+	}
+	if sessionID, ok := agent.CurrentAgySession("conversation-1"); !ok || sessionID != "session-1" {
+		t.Fatalf("binding=(%q,%v), want session-1", sessionID, ok)
+	}
+}
+
+func TestAgyRefreshSessionLatchRejectsConcurrentRegistration(t *testing.T) {
+	agent := newReadyAgyTestAgent(t)
+	agent.mu.Lock()
+	agent.started = true
+	agent.mu.Unlock()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	agent.rpcCall = func(_ context.Context, method string, _ interface{}) (json.RawMessage, error) {
+		switch method {
+		case "session/list":
+			select {
+			case <-entered:
+			default:
+				close(entered)
+			}
+			<-release
+			return json.RawMessage(fmt.Sprintf(
+				`{"sessions":[{"sessionId":"session-1","cwd":%q}]}`, agyEncodedChineseCwd,
+			)), nil
+		case "session/load":
+			return agyConfigEnvelopeForTest("session-1", "gemini-4-pro", "high", "plan"), nil
+		default:
+			return nil, fmt.Errorf("unexpected rpc method: %s", method)
+		}
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- agent.RefreshAgySession(context.Background(), "conversation-1", "session-1")
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh did not reach runtime reload")
+	}
+	live := make(chan *sessionUpdate, 4)
+	approval := make(chan *codexTurnEvent, 1)
+	if agent.registerLegacySessionChannels("session-1", live, approval) {
+		agent.unregisterLegacySessionChannels("session-1", live, approval)
+		t.Fatal("prompt registration must be rejected while refresh is in progress")
+	}
+	if unregister, ok := agent.registerLoadReplayObserver("session-1", func(*sessionUpdate) {}); ok {
+		unregister()
+		t.Fatal("replay registration must be rejected while refresh is in progress")
+	}
+	turnEvents := make(chan *codexTurnEvent, 1)
+	if agent.registerTurnChannel("thread-1", turnEvents) {
+		t.Fatal("turn channel registration must be rejected while refresh is in progress")
+	}
+	if observerID := agent.registerTurnObserver("thread-1", turnEvents); observerID != 0 {
+		t.Fatal("turn observer registration must be rejected while refresh is in progress")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("RefreshAgySession error: %v", err)
+	}
+	if !agent.registerLegacySessionChannels("session-1", live, approval) {
+		t.Fatal("prompt registration must succeed once refresh finishes")
+	}
+	agent.unregisterLegacySessionChannels("session-1", live, approval)
+}

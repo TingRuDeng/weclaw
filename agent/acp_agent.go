@@ -128,14 +128,15 @@ type ACPAgent struct {
 	pending rpcPendingRegistry
 
 	// notifications channel for session/update events
-	notifyMu                sync.Mutex
-	notifyCh                map[string]chan *sessionUpdate // sessionID -> channel
-	loadReplayObservers     map[string]*acpLoadReplayObserver
-	turnCh                  map[string]chan *codexTurnEvent
-	turnObservers           map[string]map[uint64]*codexTurnObserverMailbox
-	turnObserverNext        uint64
-	pendingTurnInteractions map[string]map[string]*codexTurnEvent
-	turnInteractionBrokers  map[string]map[string]*codexInteractionBroker
+	notifyMu                 sync.Mutex
+	runtimeRefreshInProgress bool
+	notifyCh                 map[string]chan *sessionUpdate // sessionID -> channel
+	loadReplayObservers      map[string]*acpLoadReplayObserver
+	turnCh                   map[string]chan *codexTurnEvent
+	turnObservers            map[string]map[uint64]*codexTurnObserverMailbox
+	turnObserverNext         uint64
+	pendingTurnInteractions  map[string]map[string]*codexTurnEvent
+	turnInteractionBrokers   map[string]map[string]*codexInteractionBroker
 
 	codexThreadArchiveHandlerMu sync.RWMutex
 	codexThreadArchivedHandler  func(string)

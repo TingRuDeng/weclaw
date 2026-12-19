@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/TingRuDeng/weclaw/agent"
+	"github.com/TingRuDeng/weclaw/internal/antigravity"
 )
 
 func defaultControlAgyConfig() agent.AgySessionConfig {
@@ -57,6 +58,7 @@ type controlAgyTestAgent struct {
 	listErr           error
 	listHook          func()
 	current           map[string]string
+	loaded            map[string]bool
 	configs           map[string]agent.AgySessionConfig
 	history           agent.AgyLoadedHistory
 	historyHook       func()
@@ -70,6 +72,9 @@ type controlAgyTestAgent struct {
 	setConfigErr      error
 	newSessionCounter int
 	stopCalls         int
+	refreshCalls      int
+	refreshHook       func()
+	refreshErr        error
 }
 
 type controlAgyUseCall struct {
@@ -85,6 +90,7 @@ type controlAgyNewCall struct {
 func newControlAgyTestAgent() *controlAgyTestAgent {
 	return &controlAgyTestAgent{
 		current: make(map[string]string),
+		loaded:  make(map[string]bool),
 		configs: make(map[string]agent.AgySessionConfig),
 	}
 }
@@ -147,10 +153,36 @@ func (a *controlAgyTestAgent) UseAgySession(_ context.Context, conversationID st
 	defer a.mu.Unlock()
 	a.useCalls = append(a.useCalls, controlAgyUseCall{conversationID: conversationID, sessionID: sessionID})
 	a.current[conversationID] = sessionID
+	a.loaded[sessionID] = true
 	if _, exists := a.configs[conversationID]; !exists {
 		a.configs[conversationID] = defaultControlAgyConfig()
 	}
 	return nil
+}
+
+func (a *controlAgyTestAgent) IsAgySessionLoadedInRuntime(sessionID string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.loaded[strings.TrimSpace(sessionID)]
+}
+
+func (a *controlAgyTestAgent) RefreshAgySession(_ context.Context, conversationID string, sessionID string) error {
+	a.mu.Lock()
+	a.refreshCalls++
+	hook := a.refreshHook
+	err := a.refreshErr
+	if err == nil {
+		a.loaded = map[string]bool{sessionID: true}
+		a.current[conversationID] = sessionID
+		if _, exists := a.configs[conversationID]; !exists {
+			a.configs[conversationID] = defaultControlAgyConfig()
+		}
+	}
+	a.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return err
 }
 
 func (a *controlAgyTestAgent) UseAgySessionWithRecentMessages(
@@ -195,6 +227,7 @@ func (a *controlAgyTestAgent) NewAgySession(_ context.Context, conversationID st
 		ID: sessionID, ProtocolCwd: localCwd, LocalCwd: localCwd, Title: "新会话",
 	})
 	a.current[conversationID] = sessionID
+	a.loaded[sessionID] = true
 	a.configs[conversationID] = defaultControlAgyConfig()
 	return sessionID, nil
 }
@@ -203,6 +236,7 @@ func (a *controlAgyTestAgent) RestoreAgySessionBinding(conversationID string, se
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.current[conversationID] = sessionID
+	a.loaded[sessionID] = true
 	if _, exists := a.configs[conversationID]; !exists {
 		a.configs[conversationID] = defaultControlAgyConfig()
 	}
@@ -311,6 +345,36 @@ func (a *controlAgyTestAgent) setHistoryHook(hook func()) {
 	a.mu.Unlock()
 }
 
+func (a *controlAgyTestAgent) setRefreshHook(hook func()) {
+	a.mu.Lock()
+	a.refreshHook = hook
+	a.mu.Unlock()
+}
+
+func (a *controlAgyTestAgent) setRefreshErr(err error) {
+	a.mu.Lock()
+	a.refreshErr = err
+	a.mu.Unlock()
+}
+
+func (a *controlAgyTestAgent) useCallsSnapshot() []controlAgyUseCall {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]controlAgyUseCall(nil), a.useCalls...)
+}
+
+func (a *controlAgyTestAgent) refreshCallsSnapshot() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.refreshCalls
+}
+
+func (a *controlAgyTestAgent) chatCallsSnapshot() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.chatCalls...)
+}
+
 func (a *controlAgyTestAgent) stopCallsSnapshot() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -343,11 +407,12 @@ func (a *controlAgyTestAgent) currentSnapshot(conversationID string) (string, bo
 }
 
 type controlAgyTestFixture struct {
-	h         *Handler
-	facade    *ControlFacade
-	ag        *controlAgyTestAgent
-	workspace string
-	stateFile string
+	h          *Handler
+	facade     *ControlFacade
+	ag         *controlAgyTestAgent
+	workspace  string
+	stateFile  string
+	appDataDir string
 }
 
 func newControlAgyTestFixture(t *testing.T, workspace string, sessions []agent.ACPSessionEntry) *controlAgyTestFixture {
@@ -355,6 +420,8 @@ func newControlAgyTestFixture(t *testing.T, workspace string, sessions []agent.A
 	if workspace == "" {
 		workspace = t.TempDir()
 	}
+	appDataDir := t.TempDir()
+	t.Setenv("ANTIGRAVITY_CLI_APP_DATA_DIR", appDataDir)
 	ag := newControlAgyTestAgent()
 	ag.sessions = append([]agent.ACPSessionEntry(nil), sessions...)
 	h := NewHandlerWithErrorFactory(func(_ context.Context, name string) (agent.Agent, error) {
@@ -379,7 +446,7 @@ func newControlAgyTestFixture(t *testing.T, workspace string, sessions []agent.A
 	facade := h.ControlFacade()
 	t.Cleanup(facade.Close)
 	return &controlAgyTestFixture{
-		h: h, facade: facade, ag: ag, workspace: workspace, stateFile: stateFile,
+		h: h, facade: facade, ag: ag, workspace: workspace, stateFile: stateFile, appDataDir: appDataDir,
 	}
 }
 
@@ -395,6 +462,61 @@ func waitAgyEvent(t *testing.T, events <-chan SessionEvent, want string, timeout
 		case <-deadline:
 			t.Fatalf("timed out waiting for event %s", want)
 		}
+	}
+}
+
+func agyTranscriptLine(t *testing.T, payload map[string]any) string {
+	t.Helper()
+	data, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data) + "\n"
+}
+
+func agyTranscriptPath(t *testing.T, fixture *controlAgyTestFixture, sessionID string) string {
+	t.Helper()
+	path, err := antigravity.TranscriptPath(fixture.appDataDir, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func writeAgyTranscript(t *testing.T, path string, lines ...string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func replaceAgyTranscript(t *testing.T, path string, lines ...string) {
+	t.Helper()
+	replacement := path + ".replacement"
+	writeAgyTranscript(t, replacement, lines...)
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func appendAgyTranscript(t *testing.T, path string, lines ...string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(strings.Join(lines, "")); err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -478,25 +600,44 @@ func TestControlAgyInboxMergesStateAndDegrades(t *testing.T) {
 	}
 }
 
-func TestControlAgyLazyLoadRouteIsolationAndBusy(t *testing.T) {
-	workspace := t.TempDir()
-	history := agent.AgyLoadedHistory{
-		Messages: []agent.AgyLoadedMessage{
-			{Role: "user", Text: "问题"},
-			{Role: "assistant", Text: "回答"},
-		},
-		LatestReply: "回答", HistoryComplete: false,
+func collectAgyEventsUntil(t *testing.T, events <-chan SessionEvent, want string, timeout time.Duration) []SessionEvent {
+	t.Helper()
+	collected := make([]SessionEvent, 0, 8)
+	deadline := time.After(timeout)
+	for {
+		select {
+		case event := <-events:
+			collected = append(collected, event)
+			if event.Type == want {
+				return collected
+			}
+		case <-deadline:
+			types := make([]string, 0, len(collected))
+			for _, event := range collected {
+				types = append(types, event.Type)
+			}
+			t.Fatalf("timed out waiting %s, collected=%v", want, types)
+		}
 	}
+}
+
+func TestControlAgyReadOnlyOpenUsesTranscriptWithoutSessionLoad(t *testing.T) {
+	workspace := t.TempDir()
 	fixture := newControlAgyTestFixture(t, workspace, []agent.ACPSessionEntry{
 		{ID: "session-1", LocalCwd: workspace, ProtocolCwd: workspace, Title: "日报"},
-		{ID: "session-hidden", LocalCwd: t.TempDir(), ProtocolCwd: workspace},
-		{ID: "session-3", LocalCwd: workspace, ProtocolCwd: workspace},
-		{ID: "session-4", LocalCwd: workspace, ProtocolCwd: workspace},
+		{ID: "session-hidden", LocalCwd: workspace, ProtocolCwd: workspace},
+		{ID: "session-running", LocalCwd: workspace, ProtocolCwd: workspace, Title: "运行中"},
 	})
-	fixture.ag.setHistory(history)
 	if _, err := fixture.h.ensureWorkspaceRegistry().HideSession("agy", "session-hidden"); err != nil {
 		t.Fatal(err)
 	}
+	path := agyTranscriptPath(t, fixture, "session-1")
+	writeAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{
+			"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "历史问题",
+		}),
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "历史回答"}),
+	)
 
 	snapshot, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
 	if err != nil {
@@ -506,69 +647,942 @@ func TestControlAgyLazyLoadRouteIsolationAndBusy(t *testing.T) {
 		snapshot.Title != "日报" || snapshot.Workspace != workspace {
 		t.Fatalf("snapshot=%+v", snapshot)
 	}
-	if snapshot.LatestReply != "回答" || len(snapshot.Messages) != 2 ||
-		snapshot.Messages[0].Role != "user" || snapshot.Messages[1].Text != "回答" {
-		t.Fatalf("snapshot history=%+v latest=%q", snapshot.Messages, snapshot.LatestReply)
+	if snapshot.LatestReply != "历史回答" || len(snapshot.Messages) != 2 ||
+		snapshot.Messages[0].Role != "user" || snapshot.Messages[0].Text != "历史问题" ||
+		snapshot.Messages[1].Role != "assistant" || snapshot.Messages[1].Text != "历史回答" {
+		t.Fatalf("snapshot messages=%+v latest=%q", snapshot.Messages, snapshot.LatestReply)
 	}
-	if !snapshot.Capabilities.Send || !snapshot.Capabilities.Interrupt ||
-		!snapshot.Capabilities.Respond || !snapshot.Respondable {
-		t.Fatalf("snapshot capabilities=%+v respondable=%v", snapshot.Capabilities, snapshot.Respondable)
+	for _, message := range snapshot.Messages {
+		if !strings.HasPrefix(message.ID, "agy-transcript:") {
+			t.Fatalf("transcript message id=%q", message.ID)
+		}
 	}
-	route := mobileAgyRouteID("session-1")
-	if sessionID, ok := fixture.ag.currentSnapshot(route); !ok || sessionID != "session-1" {
-		t.Fatalf("mobile route binding=(%q,%v)", sessionID, ok)
+	if snapshot.Capabilities != FullMobileCapabilities() || !snapshot.Respondable ||
+		snapshot.State != ControlStateIdle || snapshot.ActiveTurnID != "" {
+		t.Fatalf("idle snapshot=%+v", snapshot)
 	}
-	if _, ok := fixture.ag.currentSnapshot("agy:feishu-user:agy"); ok {
-		t.Fatal("mobile load touched Feishu agy route binding")
+	if uses := fixture.ag.useCallsSnapshot(); len(uses) != 0 {
+		t.Fatalf("read model called UseAgySession: %#v", uses)
 	}
-	if _, err := os.Stat(fixture.stateFile); !os.IsNotExist(err) {
-		t.Fatalf("mobile load wrote agy-sessions.json: %v", err)
+	if fixture.ag.refreshCallsSnapshot() != 0 {
+		t.Fatal("read model triggered ACP refresh")
 	}
 	if calls := fixture.ag.newCallsSnapshot(); len(calls) != 0 {
-		t.Fatalf("lazy load created sessions: %#v", calls)
+		t.Fatalf("read model created sessions: %#v", calls)
+	}
+	if _, ok := fixture.ag.currentSnapshot(mobileAgyRouteID("session-1")); ok {
+		t.Fatal("read model bound mobile route to ACP")
+	}
+	if _, err := os.Stat(fixture.stateFile); !os.IsNotExist(err) {
+		t.Fatalf("read model wrote agy-sessions.json: %v", err)
 	}
 
-	_, err = fixture.facade.SessionSnapshot(context.Background(), "agy", "session-hidden")
-	if !errors.Is(err, ErrControlSessionNotFound) {
+	runningPath := agyTranscriptPath(t, fixture, "session-running")
+	writeAgyTranscript(t, runningPath, agyTranscriptLine(t, map[string]any{
+		"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "运行中问题",
+	}))
+	running, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-running")
+	if err != nil {
+		t.Fatalf("running SessionSnapshot error: %v", err)
+	}
+	if running.State != ControlStateRunning || running.ActiveTurnID != "" ||
+		running.Capabilities != (Capabilities{}) || running.Respondable {
+		t.Fatalf("external running snapshot=%+v", running)
+	}
+	if _, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-hidden"); !errors.Is(err, ErrControlSessionNotFound) {
 		t.Fatalf("hidden session err=%v, want not found", err)
 	}
 
+	subscribed, events, unsubscribe, err := fixture.facade.SubscribeSession(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatalf("SubscribeSession error: %v", err)
+	}
+	defer unsubscribe()
+	if len(subscribed.Messages) != 2 || subscribed.LatestReply != "历史回答" {
+		t.Fatalf("subscribed snapshot=%+v", subscribed)
+	}
+	select {
+	case <-events:
+		t.Fatal("read-only subscribe must not push transcript events")
+	default:
+	}
+	if uses := fixture.ag.useCallsSnapshot(); len(uses) != 0 {
+		t.Fatalf("subscribe called UseAgySession: %#v", uses)
+	}
+}
+
+func TestControlAgyExternalTranscriptStreamsEventsAndSettles(t *testing.T) {
+	workspace := t.TempDir()
+	fixture := newControlAgyTestFixture(t, workspace, []agent.ACPSessionEntry{
+		{ID: "session-1", LocalCwd: workspace, ProtocolCwd: workspace, Title: "日报"},
+	})
+	path := agyTranscriptPath(t, fixture, "session-1")
+	writeAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "旧问题"}),
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "旧回答"}),
+	)
+	_, events, unsubscribe, err := fixture.facade.SubscribeSession(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsubscribe()
+
+	appendAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{
+			"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "外部运行",
+		}),
+		agyTranscriptLine(t, map[string]any{
+			"type": "PLANNER_RESPONSE", "content": "处理中",
+			"tool_calls": []any{
+				map[string]any{"name": "update_focus", "args": map[string]any{"focus": "检查仓库"}},
+			},
+		}),
+		agyTranscriptLine(t, map[string]any{
+			"type": "GENERIC", "status": "RUNNING",
+			"content": "Tool is running as a background task with task id: task-a",
+		}),
+	)
+	first := collectAgyEventsUntil(t, events, "turn.progress", 3*time.Second)
+	var started map[string]any
+	var progress map[string]any
+	for _, event := range first {
+		if event.Type == "turn.started" {
+			started, _ = event.Data.(map[string]any)
+		}
+		if event.Type == "turn.progress" && progress == nil {
+			progress, _ = event.Data.(map[string]any)
+		}
+	}
+	if started == nil || started["text"] != "外部运行" {
+		t.Fatalf("started event=%#v, all=%v", started, first)
+	}
+	if progress == nil || strings.TrimSpace(fmt.Sprint(progress["text"])) == "" {
+		t.Fatalf("progress event=%#v", progress)
+	}
+	running, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if running.State != ControlStateRunning || running.ActiveTurnID != "" ||
+		running.Capabilities != (Capabilities{}) || running.Respondable {
+		t.Fatalf("external running snapshot=%+v", running)
+	}
+
+	appendAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{
+			"type":    "SYSTEM_MESSAGE",
+			"content": "Task id \"task-a\" finished with result: ok\n[Message] sender=task-a",
+		}),
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "外部完成"}),
+	)
+	rest := collectAgyEventsUntil(t, events, "turn.terminal", 3*time.Second)
+	replyIndex, terminalIndex := -1, -1
+	var terminal map[string]any
+	for index, event := range rest {
+		switch event.Type {
+		case "turn.reply":
+			if replyIndex < 0 {
+				replyIndex = index
+			}
+		case "turn.terminal":
+			terminalIndex = index
+			terminal, _ = event.Data.(map[string]any)
+		}
+	}
+	if replyIndex < 0 || terminalIndex < replyIndex {
+		t.Fatalf("events=%v, want reply before terminal", rest)
+	}
+	if terminal == nil || terminal["state"] != ControlStateIdle ||
+		terminal["reply"] != "外部完成" || terminal["cancelled"] != false {
+		t.Fatalf("terminal=%#v", terminal)
+	}
+	final, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.State != ControlStateIdle || final.ActiveTurnID != "" ||
+		final.Capabilities != FullMobileCapabilities() || !final.Respondable ||
+		final.LatestReply != "外部完成" || len(final.Messages) != 4 ||
+		final.Messages[2].Text != "外部运行" || final.Messages[3].Text != "外部完成" {
+		t.Fatalf("final snapshot=%+v", final)
+	}
+	if uses := fixture.ag.useCallsSnapshot(); len(uses) != 0 {
+		t.Fatalf("external streaming called UseAgySession: %#v", uses)
+	}
+}
+
+func TestControlAgyTranscriptRotationAndTruncationRebuildBaseline(t *testing.T) {
+	workspace := t.TempDir()
+	fixture := newControlAgyTestFixture(t, workspace, []agent.ACPSessionEntry{
+		{ID: "session-1", LocalCwd: workspace, ProtocolCwd: workspace, Title: "日报"},
+	})
+	path := agyTranscriptPath(t, fixture, "session-1")
+	writeAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "旧问题"}),
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "旧回答"}),
+	)
+	_, events, unsubscribe, err := fixture.facade.SubscribeSession(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsubscribe()
+
+	rotatedQuestion := "轮换问题" + strings.Repeat("长", 200)
+	rotatedAnswer := "轮换回答" + strings.Repeat("答", 200)
+	replaceAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": rotatedQuestion}),
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": rotatedAnswer}),
+	)
+	rotatedEvents := collectAgyEventsUntil(t, events, "sync.degraded", 3*time.Second)
+	var rotatedSnapshot *SessionSnapshot
+	sawDegraded := false
+	for _, event := range rotatedEvents {
+		if event.Type == "snapshot" {
+			if data, ok := event.Data.(SessionSnapshot); ok {
+				rotatedSnapshot = &data
+			}
+		}
+		if event.Type == "sync.degraded" {
+			if data, ok := event.Data.(map[string]any); ok && data["code"] == "transcript_reset" {
+				sawDegraded = true
+			}
+		}
+	}
+	if !sawDegraded || rotatedSnapshot == nil || len(rotatedSnapshot.Messages) != 2 ||
+		rotatedSnapshot.Messages[0].Text != rotatedQuestion ||
+		rotatedSnapshot.Messages[1].Text != rotatedAnswer {
+		t.Fatalf("rotation snapshot=%+v events=%v", rotatedSnapshot, rotatedEvents)
+	}
+
+	writeAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "截断问"}),
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "截断答"}),
+	)
+	truncatedEvents := collectAgyEventsUntil(t, events, "sync.degraded", 3*time.Second)
+	var truncatedSnapshot *SessionSnapshot
+	for _, event := range truncatedEvents {
+		if event.Type == "snapshot" {
+			if data, ok := event.Data.(SessionSnapshot); ok {
+				truncatedSnapshot = &data
+			}
+		}
+	}
+	if truncatedSnapshot == nil || len(truncatedSnapshot.Messages) != 2 ||
+		truncatedSnapshot.Messages[0].Text != "截断问" ||
+		truncatedSnapshot.Messages[1].Text != "截断答" {
+		t.Fatalf("truncation snapshot=%+v", truncatedSnapshot)
+	}
+	final, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(final.Messages) != 2 || final.Messages[0].Text != "截断问" ||
+		final.Messages[1].Text != "截断答" || final.LatestReply != "截断答" {
+		t.Fatalf("final snapshot=%+v", final)
+	}
+}
+
+func TestControlAgyMobileTurnTranscriptDoubleWriteDedupes(t *testing.T) {
+	workspace := t.TempDir()
+	fixture := newControlAgyTestFixture(t, workspace, []agent.ACPSessionEntry{
+		{ID: "session-1", LocalCwd: workspace, ProtocolCwd: workspace, Title: "日报"},
+	})
+	path := agyTranscriptPath(t, fixture, "session-1")
+	_, events, unsubscribe, err := fixture.facade.SubscribeSession(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsubscribe()
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
-	fixture.ag.setHistoryHook(func() {
+	fixture.ag.setChatFn(func(ctx context.Context, _ string, _ string, onProgress func(agent.ProgressEvent)) (string, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		if onProgress != nil {
+			onProgress(agent.ProgressEvent{Kind: agent.ProgressKindStatus, Text: "手机进度"})
+		}
+		<-release
+		return "手机答复", nil
+	})
+	if _, err := fixture.facade.SendMessage(context.Background(), "agy", "session-1", "手机问题", "mobile-1"); err != nil {
+		t.Fatalf("SendMessage error: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("mobile turn did not start")
+	}
+	appendAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "手机问题"}),
+		agyTranscriptLine(t, map[string]any{
+			"type": "PLANNER_RESPONSE", "content": "手机处理中",
+			"tool_calls": []any{
+				map[string]any{"name": "update_focus", "args": map[string]any{"focus": "处理"}},
+			},
+		}),
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "手机答复"}),
+	)
+	time.Sleep(450 * time.Millisecond)
+	active, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active.State != ControlStateRunning || active.ActiveTurnID == "" ||
+		len(active.Messages) != 1 || active.Messages[0].Text != "手机问题" {
+		t.Fatalf("active snapshot overwritten by transcript=%+v", active)
+	}
+	close(release)
+	collected := collectAgyEventsUntil(t, events, "turn.terminal", 3*time.Second)
+	counts := map[string]int{}
+	var terminal map[string]any
+	for _, event := range collected {
+		counts[event.Type]++
+		if event.Type == "turn.terminal" {
+			terminal, _ = event.Data.(map[string]any)
+		}
+	}
+	if counts["turn.started"] != 1 || counts["turn.reply"] != 1 || counts["turn.terminal"] != 1 {
+		t.Fatalf("event counts=%v events=%v", counts, collected)
+	}
+	if terminal == nil || terminal["reply"] != "手机答复" || terminal["state"] != ControlStateIdle ||
+		terminal["cancelled"] != false {
+		t.Fatalf("terminal=%#v", terminal)
+	}
+	final, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(final.Messages) != 2 ||
+		final.Messages[0].Role != "user" || final.Messages[0].Text != "手机问题" ||
+		final.Messages[1].Role != "assistant" || final.Messages[1].Text != "手机答复" ||
+		final.LatestReply != "手机答复" || final.ActiveTurnID != "" ||
+		final.Capabilities != FullMobileCapabilities() {
+		t.Fatalf("final snapshot=%+v", final)
+	}
+	for _, message := range final.Messages {
+		if !strings.HasPrefix(message.ID, "agy-transcript:") {
+			t.Fatalf("reconciled message id=%q", message.ID)
+		}
+	}
+	if uses := fixture.ag.useCallsSnapshot(); len(uses) != 1 || fixture.ag.refreshCallsSnapshot() != 0 {
+		t.Fatalf("uses=%#v refresh=%d", uses, fixture.ag.refreshCallsSnapshot())
+	}
+}
+
+func TestControlAgyWriteBarrierBusyUseRefreshAndFailClosed(t *testing.T) {
+	workspace := t.TempDir()
+	fixture := newControlAgyTestFixture(t, workspace, []agent.ACPSessionEntry{
+		{ID: "session-1", LocalCwd: workspace, ProtocolCwd: workspace, Title: "日报"},
+	})
+	path := agyTranscriptPath(t, fixture, "session-1")
+	writeAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "初始问题"}),
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "初始回答"}),
+	)
+	if _, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1"); err != nil {
+		t.Fatal(err)
+	}
+	appendAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "外部运行中"}),
+	)
+	waitControlUntil(t, 2*time.Second, func() bool {
+		snapshot, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+		return err == nil && snapshot.State == ControlStateRunning
+	})
+	if _, err := fixture.facade.SendMessage(context.Background(), "agy", "session-1", "忙时发送", "busy-1"); !errors.Is(err, ErrConversationBusy) {
+		t.Fatalf("external running send err=%v, want busy", err)
+	}
+	if _, err := fixture.facade.GetAgySessionConfig(context.Background(), "session-1"); !errors.Is(err, ErrConversationBusy) {
+		t.Fatalf("external running get config err=%v, want busy", err)
+	}
+	if _, err := fixture.facade.UpdateAgySessionConfig(context.Background(), "session-1", AgySessionConfigPatch{Mode: "plan"}); !errors.Is(err, ErrConversationBusy) {
+		t.Fatalf("external running update config err=%v, want busy", err)
+	}
+	if err := fixture.facade.InterruptAgy(context.Background(), "session-1", ""); !errors.Is(err, ErrConversationBusy) {
+		t.Fatalf("external running interrupt err=%v, want busy", err)
+	}
+	if len(fixture.ag.useCallsSnapshot()) != 0 || fixture.ag.refreshCallsSnapshot() != 0 ||
+		len(fixture.ag.chatCallsSnapshot()) != 0 {
+		t.Fatalf("busy checks touched ACP: uses=%d refresh=%d chats=%d",
+			len(fixture.ag.useCallsSnapshot()), fixture.ag.refreshCallsSnapshot(), len(fixture.ag.chatCallsSnapshot()))
+	}
+
+	appendAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "外部完成"}),
+	)
+	waitControlUntil(t, 2*time.Second, func() bool {
+		snapshot, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+		return err == nil && snapshot.State == ControlStateIdle && snapshot.LatestReply == "外部完成"
+	})
+	fixture.ag.setChatFn(func(_ context.Context, _ string, message string, _ func(agent.ProgressEvent)) (string, error) {
+		switch message {
+		case "手机1":
+			return "答复1", nil
+		case "手机2":
+			return "答复2", nil
+		default:
+			return "答复-" + message, nil
+		}
+	})
+	if _, err := fixture.facade.SendMessage(context.Background(), "agy", "session-1", "手机1", "mobile-1"); err != nil {
+		t.Fatalf("first takeover send err=%v", err)
+	}
+	waitControlUntil(t, 2*time.Second, func() bool {
+		snapshot, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+		return err == nil && snapshot.State == ControlStateIdle && snapshot.LatestReply == "答复1"
+	})
+	if len(fixture.ag.useCallsSnapshot()) != 1 || fixture.ag.refreshCallsSnapshot() != 0 ||
+		fixture.ag.stopCallsSnapshot() != 0 {
+		t.Fatalf("first takeover uses=%d refresh=%d stop=%d",
+			len(fixture.ag.useCallsSnapshot()), fixture.ag.refreshCallsSnapshot(), fixture.ag.stopCallsSnapshot())
+	}
+
+	appendAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "外部推进"}),
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "外部推进答复"}),
+	)
+	if _, err := fixture.facade.SendMessage(context.Background(), "agy", "session-1", "手机2", "mobile-2"); err != nil {
+		t.Fatalf("refresh send err=%v", err)
+	}
+	waitControlUntil(t, 2*time.Second, func() bool {
+		snapshot, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+		return err == nil && snapshot.State == ControlStateIdle && snapshot.LatestReply == "答复2"
+	})
+	if len(fixture.ag.useCallsSnapshot()) != 1 || fixture.ag.refreshCallsSnapshot() != 1 {
+		t.Fatalf("refresh takeover uses=%d refresh=%d",
+			len(fixture.ag.useCallsSnapshot()), fixture.ag.refreshCallsSnapshot())
+	}
+
+	appendAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "外部3"}),
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "外部3答复"}),
+	)
+	fixture.ag.setRefreshHook(func() {
+		appendAgyTranscript(t, path,
+			agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "刷新期间外部"}),
+			agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "刷新期间答复"}),
+		)
+	})
+	defer fixture.ag.setRefreshHook(nil)
+	if _, err := fixture.facade.SendMessage(context.Background(), "agy", "session-1", "手机3", "mobile-3"); !errors.Is(err, ErrConversationBusy) {
+		t.Fatalf("refresh race send err=%v, want ErrConversationBusy", err)
+	}
+	if fixture.ag.refreshCallsSnapshot() != 2 {
+		t.Fatalf("refresh calls=%d, want 2", fixture.ag.refreshCallsSnapshot())
+	}
+	for _, call := range fixture.ag.chatCallsSnapshot() {
+		if strings.HasSuffix(call, "\x00手机3") {
+			t.Fatalf("refresh race must not send prompt: %v", fixture.ag.chatCallsSnapshot())
+		}
+	}
+	fixture.ag.setRefreshHook(nil)
+	if _, err := fixture.facade.SendMessage(context.Background(), "agy", "session-1", "手机4", "mobile-4"); err != nil {
+		t.Fatalf("retry after refresh race err=%v", err)
+	}
+	waitControlUntil(t, 2*time.Second, func() bool {
+		snapshot, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+		return err == nil && snapshot.State == ControlStateIdle && snapshot.LatestReply == "答复-手机4"
+	})
+	if fixture.ag.refreshCallsSnapshot() != 3 || len(fixture.ag.useCallsSnapshot()) != 1 {
+		t.Fatalf("retry after refresh race uses=%d refresh=%d, want refresh retriggered",
+			len(fixture.ag.useCallsSnapshot()), fixture.ag.refreshCallsSnapshot())
+	}
+}
+
+func TestControlAgyDelayedTranscriptFlushDedupesAndAlignsIDs(t *testing.T) {
+	workspace := t.TempDir()
+	fixture := newControlAgyTestFixture(t, workspace, []agent.ACPSessionEntry{
+		{ID: "session-1", LocalCwd: workspace, ProtocolCwd: workspace, Title: "日报"},
+	})
+	path := agyTranscriptPath(t, fixture, "session-1")
+	_, events, unsubscribe, err := fixture.facade.SubscribeSession(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsubscribe()
+	fixture.ag.setChatFn(func(_ context.Context, _ string, _ string, _ func(agent.ProgressEvent)) (string, error) {
+		return "延迟答复", nil
+	})
+	if _, err := fixture.facade.SendMessage(context.Background(), "agy", "session-1", "延迟问题", "delayed-1"); err != nil {
+		t.Fatalf("SendMessage error: %v", err)
+	}
+	collectAgyEventsUntil(t, events, "turn.terminal", 2*time.Second)
+
+	appendAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "延迟问题"}),
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "延迟答复"}),
+	)
+	waitControlUntil(t, 3*time.Second, func() bool {
+		snapshot, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+		if err != nil || len(snapshot.Messages) != 2 || snapshot.LatestReply != "延迟答复" {
+			return false
+		}
+		return strings.HasPrefix(snapshot.Messages[0].ID, "agy-transcript:") &&
+			strings.HasPrefix(snapshot.Messages[1].ID, "agy-transcript:")
+	})
+	final, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(final.Messages) != 2 || final.Messages[0].Text != "延迟问题" ||
+		final.Messages[1].Text != "延迟答复" || final.LatestReply != "延迟答复" {
+		t.Fatalf("delayed transcript snapshot=%+v", final)
+	}
+	select {
+	case event := <-events:
+		t.Fatalf("delayed flush replayed event %+v", event)
+	case <-time.After(250 * time.Millisecond):
+	}
+}
+
+func TestControlAgyDelayedTranscriptSurvivesEmptyPoll(t *testing.T) {
+	oldNow := agyNow
+	base := time.Now()
+	agyNow = func() time.Time { return base }
+	defer func() { agyNow = oldNow }()
+	workspace := t.TempDir()
+	fixture := newControlAgyTestFixture(t, workspace, []agent.ACPSessionEntry{
+		{ID: "session-1", LocalCwd: workspace, ProtocolCwd: workspace, Title: "日报"},
+	})
+	path := agyTranscriptPath(t, fixture, "session-1")
+	_, events, unsubscribe, err := fixture.facade.SubscribeSession(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsubscribe()
+	fixture.ag.setChatFn(func(_ context.Context, _ string, _ string, _ func(agent.ProgressEvent)) (string, error) {
+		return "延迟答复", nil
+	})
+	if _, err := fixture.facade.SendMessage(context.Background(), "agy", "session-1", "延迟问题", "empty-poll-1"); err != nil {
+		t.Fatalf("SendMessage error: %v", err)
+	}
+	collectAgyEventsUntil(t, events, "turn.terminal", 2*time.Second)
+
+	session := fixture.facade.session(controlSessionKey{Kind: ControlKindAgy, ID: "session-1"})
+	if err := fixture.facade.syncAgyTranscript(session); err != nil {
+		t.Fatalf("empty poll sync error: %v", err)
+	}
+	session.mu.Lock()
+	pendingAfterEmptyPoll := session.agyOwnTranscriptPending
+	externalRunning := session.agyExternalRunning
+	session.mu.Unlock()
+	if !pendingAfterEmptyPoll || externalRunning {
+		t.Fatalf("empty poll pending=%v externalRunning=%v, want pending kept and idle",
+			pendingAfterEmptyPoll, externalRunning)
+	}
+
+	appendAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "延迟问题"}),
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "延迟答复"}),
+	)
+	if err := fixture.facade.syncAgyTranscript(session); err != nil {
+		t.Fatalf("delayed transcript sync error: %v", err)
+	}
+	final, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(final.Messages) != 2 || final.LatestReply != "延迟答复" ||
+		!strings.HasPrefix(final.Messages[0].ID, "agy-transcript:") ||
+		!strings.HasPrefix(final.Messages[1].ID, "agy-transcript:") {
+		t.Fatalf("delayed flush after empty poll snapshot=%+v", final)
+	}
+	session.mu.Lock()
+	cursorOffset := session.agyCursorOffset
+	frontierOffset := session.agyACPFrontierOffset
+	pendingAfterFlush := session.agyOwnTranscriptPending
+	session.mu.Unlock()
+	if cursorOffset <= 0 || frontierOffset != cursorOffset || pendingAfterFlush {
+		t.Fatalf("delayed flush cursor=%d frontier=%d pending=%v, want frontier advanced",
+			cursorOffset, frontierOffset, pendingAfterFlush)
+	}
+	select {
+	case event := <-events:
+		t.Fatalf("delayed flush after empty poll replayed event %+v", event)
+	case <-time.After(250 * time.Millisecond):
+	}
+}
+
+func TestControlAgyExternalErrorSettlesAndAllowsWrites(t *testing.T) {
+	workspace := t.TempDir()
+	fixture := newControlAgyTestFixture(t, workspace, []agent.ACPSessionEntry{
+		{ID: "session-1", LocalCwd: workspace, ProtocolCwd: workspace, Title: "日报"},
+	})
+	path := agyTranscriptPath(t, fixture, "session-1")
+	_, events, unsubscribe, err := fixture.facade.SubscribeSession(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsubscribe()
+	appendAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "外部出错"}),
+		agyTranscriptLine(t, map[string]any{"type": "ERROR_MESSAGE", "error": "backend exploded"}),
+	)
+	collected := collectAgyEventsUntil(t, events, "turn.terminal", 3*time.Second)
+	var terminal map[string]any
+	for _, event := range collected {
+		if event.Type == "turn.terminal" {
+			terminal, _ = event.Data.(map[string]any)
+		}
+	}
+	if terminal == nil || terminal["state"] != ControlStateFailed ||
+		!strings.Contains(fmt.Sprint(terminal["error"]), "backend exploded") {
+		t.Fatalf("error terminal=%#v events=%v", terminal, collected)
+	}
+	failed, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.State != ControlStateFailed || failed.Capabilities != FullMobileCapabilities() ||
+		!failed.Respondable || failed.ActiveTurnID != "" {
+		t.Fatalf("failed snapshot=%+v", failed)
+	}
+	fixture.ag.setChatFn(func(_ context.Context, _ string, message string, _ func(agent.ProgressEvent)) (string, error) {
+		return "恢复-" + message, nil
+	})
+	if _, err := fixture.facade.SendMessage(context.Background(), "agy", "session-1", "恢复", "recover-1"); err != nil {
+		t.Fatalf("send after external error err=%v", err)
+	}
+	waitControlUntil(t, 2*time.Second, func() bool {
+		snapshot, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+		return err == nil && snapshot.State == ControlStateIdle && snapshot.LatestReply == "恢复-恢复"
+	})
+}
+
+func TestControlAgyRefreshFailureClearsBoundAndRetries(t *testing.T) {
+	workspace := t.TempDir()
+	fixture := newControlAgyTestFixture(t, workspace, []agent.ACPSessionEntry{
+		{ID: "session-1", LocalCwd: workspace, ProtocolCwd: workspace, Title: "日报"},
+	})
+	path := agyTranscriptPath(t, fixture, "session-1")
+	writeAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "初始问题"}),
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "初始回答"}),
+	)
+	fixture.ag.setChatFn(func(_ context.Context, _ string, message string, _ func(agent.ProgressEvent)) (string, error) {
+		return "答复-" + message, nil
+	})
+	if _, err := fixture.facade.SendMessage(context.Background(), "agy", "session-1", "手机1", "mobile-1"); err != nil {
+		t.Fatalf("first send err=%v", err)
+	}
+	waitControlUntil(t, 2*time.Second, func() bool {
+		snapshot, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+		return err == nil && snapshot.State == ControlStateIdle && snapshot.LatestReply == "答复-手机1"
+	})
+	session := fixture.facade.session(controlSessionKey{Kind: ControlKindAgy, ID: "session-1"})
+	session.mu.Lock()
+	frontierFileID := session.agyACPFrontierFileID
+	frontierOffset := session.agyACPFrontierOffset
+	session.mu.Unlock()
+	appendAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "外部推进"}),
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "外部推进答复"}),
+	)
+	fixture.ag.setRefreshErr(errors.New("refresh failed"))
+	if _, err := fixture.facade.SendMessage(context.Background(), "agy", "session-1", "手机2", "mobile-2"); !errors.Is(err, ErrControlAgyUnavailable) {
+		t.Fatalf("refresh failure send err=%v, want unavailable", err)
+	}
+	if fixture.ag.refreshCallsSnapshot() != 1 {
+		t.Fatalf("refresh calls=%d, want 1", fixture.ag.refreshCallsSnapshot())
+	}
+	session.mu.Lock()
+	boundAfterFailure := session.agyACPBound
+	frontierFileIDAfterFailure := session.agyACPFrontierFileID
+	frontierOffsetAfterFailure := session.agyACPFrontierOffset
+	cursorOffset := session.agyCursorOffset
+	session.mu.Unlock()
+	if boundAfterFailure || frontierFileIDAfterFailure != frontierFileID ||
+		frontierOffsetAfterFailure != frontierOffset || cursorOffset <= frontierOffset {
+		t.Fatalf("refresh failure bound=%v frontier=(%q,%d)->(%q,%d) cursor=%d, want unbound frontier preserved",
+			boundAfterFailure, frontierFileID, frontierOffset,
+			frontierFileIDAfterFailure, frontierOffsetAfterFailure, cursorOffset)
+	}
+	fixture.ag.setRefreshErr(nil)
+	if _, err := fixture.facade.SendMessage(context.Background(), "agy", "session-1", "手机3", "mobile-3"); err != nil {
+		t.Fatalf("retry send err=%v", err)
+	}
+	waitControlUntil(t, 2*time.Second, func() bool {
+		snapshot, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+		return err == nil && snapshot.State == ControlStateIdle && snapshot.LatestReply == "答复-手机3"
+	})
+	if fixture.ag.refreshCallsSnapshot() != 2 || len(fixture.ag.useCallsSnapshot()) != 1 {
+		t.Fatalf("retry uses=%d refresh=%d, want refresh retry",
+			len(fixture.ag.useCallsSnapshot()), fixture.ag.refreshCallsSnapshot())
+	}
+}
+
+func TestControlAgyDelayedTranscriptTimeoutReleasesSameTextExternal(t *testing.T) {
+	oldNow := agyNow
+	base := time.Now()
+	agyNow = func() time.Time { return base }
+	defer func() { agyNow = oldNow }()
+	workspace := t.TempDir()
+	fixture := newControlAgyTestFixture(t, workspace, []agent.ACPSessionEntry{
+		{ID: "session-1", LocalCwd: workspace, ProtocolCwd: workspace, Title: "日报"},
+	})
+	path := agyTranscriptPath(t, fixture, "session-1")
+	_, events, unsubscribe, err := fixture.facade.SubscribeSession(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsubscribe()
+	fixture.ag.setChatFn(func(_ context.Context, _ string, _ string, _ func(agent.ProgressEvent)) (string, error) {
+		return "手机答复", nil
+	})
+	if _, err := fixture.facade.SendMessage(context.Background(), "agy", "session-1", "继续", "timeout-1"); err != nil {
+		t.Fatalf("SendMessage error: %v", err)
+	}
+	collectAgyEventsUntil(t, events, "turn.terminal", 2*time.Second)
+	agyNow = func() time.Time { return base.Add(6 * time.Second) }
+	appendAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "继续"}),
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "外部答复"}),
+	)
+	collected := collectAgyEventsUntil(t, events, "turn.terminal", 3*time.Second)
+	var started, reply, terminal map[string]any
+	for _, event := range collected {
+		switch event.Type {
+		case "turn.started":
+			started, _ = event.Data.(map[string]any)
+		case "turn.reply":
+			reply, _ = event.Data.(map[string]any)
+		case "turn.terminal":
+			terminal, _ = event.Data.(map[string]any)
+		}
+	}
+	if started == nil || started["text"] != "继续" ||
+		reply == nil || reply["text"] != "外部答复" ||
+		terminal == nil || terminal["state"] != ControlStateIdle || terminal["reply"] != "外部答复" {
+		t.Fatalf("external after deadline started=%#v reply=%#v terminal=%#v", started, reply, terminal)
+	}
+	final, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.LatestReply != "外部答复" || len(final.Messages) != 4 ||
+		final.Messages[2].Role != "user" || final.Messages[2].Text != "继续" ||
+		final.Messages[3].Text != "外部答复" {
+		t.Fatalf("external after deadline snapshot=%+v", final)
+	}
+}
+
+func TestControlAgyDelayedTranscriptMismatchedReplyPreservesExternal(t *testing.T) {
+	oldNow := agyNow
+	base := time.Now()
+	agyNow = func() time.Time { return base }
+	defer func() { agyNow = oldNow }()
+	workspace := t.TempDir()
+	fixture := newControlAgyTestFixture(t, workspace, []agent.ACPSessionEntry{
+		{ID: "session-1", LocalCwd: workspace, ProtocolCwd: workspace, Title: "日报"},
+	})
+	path := agyTranscriptPath(t, fixture, "session-1")
+	_, events, unsubscribe, err := fixture.facade.SubscribeSession(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsubscribe()
+	fixture.ag.setChatFn(func(_ context.Context, _ string, _ string, _ func(agent.ProgressEvent)) (string, error) {
+		return "手机答复", nil
+	})
+	if _, err := fixture.facade.SendMessage(context.Background(), "agy", "session-1", "继续", "mismatch-1"); err != nil {
+		t.Fatalf("SendMessage error: %v", err)
+	}
+	collectAgyEventsUntil(t, events, "turn.terminal", 2*time.Second)
+	appendAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "继续"}),
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "外部答复"}),
+	)
+	collected := collectAgyEventsUntil(t, events, "turn.terminal", 3*time.Second)
+	var reply, terminal map[string]any
+	for _, event := range collected {
+		switch event.Type {
+		case "turn.reply":
+			reply, _ = event.Data.(map[string]any)
+		case "turn.terminal":
+			terminal, _ = event.Data.(map[string]any)
+		}
+	}
+	if reply == nil || reply["text"] != "外部答复" ||
+		terminal == nil || terminal["reply"] != "外部答复" || terminal["state"] != ControlStateIdle {
+		t.Fatalf("mismatched reply=%#v terminal=%#v events=%v", reply, terminal, collected)
+	}
+	final, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.LatestReply != "外部答复" {
+		t.Fatalf("mismatched external snapshot=%+v", final)
+	}
+	found := false
+	for _, message := range final.Messages {
+		if message.Role == "assistant" && message.Text == "外部答复" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("external mismatched reply was dropped: %+v", final.Messages)
+	}
+}
+
+func TestControlAgyDelayedTranscriptNewInputReleasesPending(t *testing.T) {
+	oldNow := agyNow
+	base := time.Now()
+	agyNow = func() time.Time { return base }
+	defer func() { agyNow = oldNow }()
+	workspace := t.TempDir()
+	fixture := newControlAgyTestFixture(t, workspace, []agent.ACPSessionEntry{
+		{ID: "session-1", LocalCwd: workspace, ProtocolCwd: workspace, Title: "日报"},
+	})
+	path := agyTranscriptPath(t, fixture, "session-1")
+	_, events, unsubscribe, err := fixture.facade.SubscribeSession(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsubscribe()
+	fixture.ag.setChatFn(func(_ context.Context, _ string, _ string, _ func(agent.ProgressEvent)) (string, error) {
+		return "手机答复", nil
+	})
+	if _, err := fixture.facade.SendMessage(context.Background(), "agy", "session-1", "继续", "newinput-1"); err != nil {
+		t.Fatalf("SendMessage error: %v", err)
+	}
+	collectAgyEventsUntil(t, events, "turn.terminal", 2*time.Second)
+	appendAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "继续"}),
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "外部新问题"}),
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "外部新答复"}),
+	)
+	collected := collectAgyEventsUntil(t, events, "turn.terminal", 3*time.Second)
+	var started map[string]any
+	for _, event := range collected {
+		if event.Type == "turn.started" {
+			started, _ = event.Data.(map[string]any)
+		}
+	}
+	if started == nil || started["text"] != "外部新问题" {
+		t.Fatalf("new external input was suppressed: started=%#v events=%v", started, collected)
+	}
+	final, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.LatestReply != "外部新答复" || len(final.Messages) != 4 ||
+		final.Messages[2].Text != "外部新问题" || final.Messages[3].Text != "外部新答复" {
+		t.Fatalf("new external input snapshot=%+v", final)
+	}
+}
+
+func TestControlAgyFinishSyncErrorDegradesWithoutAdvancingFrontier(t *testing.T) {
+	workspace := t.TempDir()
+	fixture := newControlAgyTestFixture(t, workspace, []agent.ACPSessionEntry{
+		{ID: "session-1", LocalCwd: workspace, ProtocolCwd: workspace, Title: "日报"},
+	})
+	path := agyTranscriptPath(t, fixture, "session-1")
+	writeAgyTranscript(t, path,
+		agyTranscriptLine(t, map[string]any{"type": "USER_INPUT", "content": "初始问题"}),
+		agyTranscriptLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "初始答复"}),
+	)
+	_, events, unsubscribe, err := fixture.facade.SubscribeSession(context.Background(), "agy", "session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsubscribe()
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	fixture.ag.setChatFn(func(_ context.Context, _ string, _ string, _ func(agent.ProgressEvent)) (string, error) {
 		select {
 		case entered <- struct{}{}:
 		default:
 		}
 		<-release
+		return "手机终态答复", nil
 	})
-	firstDone := make(chan error, 1)
-	go func() {
-		_, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-3")
-		firstDone <- err
-	}()
+	if _, err := fixture.facade.SendMessage(context.Background(), "agy", "session-1", "手机问题", "finish-err-1"); err != nil {
+		t.Fatalf("SendMessage error: %v", err)
+	}
 	select {
 	case <-entered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("first lazy load did not enter")
+		t.Fatal("mobile turn did not enter chat")
 	}
-	if _, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-3"); !errors.Is(err, ErrConversationBusy) {
-		t.Fatalf("concurrent lazy load err=%v, want busy", err)
+	session := fixture.facade.session(controlSessionKey{Kind: ControlKindAgy, ID: "session-1"})
+	session.mu.Lock()
+	frontierFileID := session.agyACPFrontierFileID
+	frontierOffset := session.agyACPFrontierOffset
+	session.mu.Unlock()
+	appendAgyTranscript(t, path, agyTranscriptLine(t, map[string]any{
+		"type": "USER_INPUT", "content": "手机问题",
+	}))
+	if err := fixture.facade.syncAgyTranscript(session); err != nil {
+		t.Fatalf("active transcript sync error: %v", err)
+	}
+	session.mu.Lock()
+	cursorOffset := session.agyCursorOffset
+	session.mu.Unlock()
+	if cursorOffset <= frontierOffset {
+		t.Fatalf("cursor=%d frontier=%d, want cursor advanced before finish failure", cursorOffset, frontierOffset)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
 	}
 	close(release)
-	if err := <-firstDone; err != nil {
-		t.Fatalf("first lazy load err=%v", err)
+	collected := collectAgyEventsUntil(t, events, "turn.terminal", 3*time.Second)
+	degraded := 0
+	var replyMessage, terminal map[string]any
+	for _, event := range collected {
+		switch event.Type {
+		case "sync.degraded":
+			degraded++
+		case "turn.reply":
+			replyMessage, _ = event.Data.(map[string]any)
+		case "turn.terminal":
+			terminal, _ = event.Data.(map[string]any)
+		}
 	}
-	fixture.ag.setHistoryHook(nil)
+	if degraded != 1 || replyMessage == nil || replyMessage["text"] != "手机终态答复" ||
+		terminal == nil || terminal["state"] != ControlStateIdle || terminal["reply"] != "手机终态答复" {
+		t.Fatalf("finish failure degraded=%d reply=%#v terminal=%#v events=%v",
+			degraded, replyMessage, terminal, collected)
+	}
+	session.mu.Lock()
+	frontierFileIDAfter := session.agyACPFrontierFileID
+	frontierOffsetAfter := session.agyACPFrontierOffset
+	cursorOffsetAfter := session.agyCursorOffset
+	pending := session.agyOwnTranscriptPending
+	snapshot := cloneControlSessionSnapshot(session.snapshot)
+	session.mu.Unlock()
+	if frontierFileIDAfter != frontierFileID || frontierOffsetAfter != frontierOffset ||
+		cursorOffsetAfter != cursorOffset || pending {
+		t.Fatalf("finish failure frontier=(%q,%d)->(%q,%d) cursor=%d->%d pending=%v",
+			frontierFileID, frontierOffset, frontierFileIDAfter, frontierOffsetAfter,
+			cursorOffset, cursorOffsetAfter, pending)
+	}
+	if snapshot.State != ControlStateIdle || snapshot.LatestReply != "手机终态答复" ||
+		snapshot.ActiveTurnID != "" {
+		t.Fatalf("finish failure terminal snapshot=%+v", snapshot)
+	}
+}
 
-	unlock := fixture.h.lockAgentExecution(agySessionExecutionKey("session-4"))
-	if _, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-4"); !errors.Is(err, ErrConversationBusy) {
-		unlock()
-		t.Fatalf("locked session lazy load err=%v, want busy", err)
+func TestControlAgyCreateInitializesObserverFrontierWithoutRefresh(t *testing.T) {
+	workspace := t.TempDir()
+	fixture := newControlAgyTestFixture(t, workspace, nil)
+	snapshot, err := fixture.facade.CreateAgySession(context.Background(), workspace)
+	if err != nil {
+		t.Fatalf("CreateAgySession error: %v", err)
 	}
-	unlock()
-	if _, err := fixture.facade.SessionSnapshot(context.Background(), "agy", "session-4"); err != nil {
-		t.Fatalf("unlocked session lazy load err=%v", err)
+	if view, err := fixture.facade.GetAgySessionConfig(context.Background(), snapshot.ID); err != nil {
+		t.Fatalf("GetAgySessionConfig after create error: %v", err)
+	} else if view.Model != "gemini-4-neon" {
+		t.Fatalf("created config view=%+v", view)
+	}
+	if fixture.ag.refreshCallsSnapshot() != 0 || fixture.ag.stopCallsSnapshot() != 0 ||
+		len(fixture.ag.useCallsSnapshot()) != 1 {
+		t.Fatalf("create takeover uses=%d refresh=%d stop=%d",
+			len(fixture.ag.useCallsSnapshot()), fixture.ag.refreshCallsSnapshot(), fixture.ag.stopCallsSnapshot())
 	}
 }
 

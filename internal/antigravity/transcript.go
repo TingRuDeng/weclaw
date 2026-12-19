@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -33,6 +34,50 @@ const (
 func ReadTranscript(path, requestedFileID string, requestedOffset int64) (ObserveResult, error) {
 	result, _, err := readTranscriptWithState(path, requestedFileID, requestedOffset, nil)
 	return result, err
+}
+
+// TranscriptObserver keeps the incremental task state between reads so each
+// Observe call only scans newly appended complete lines.
+type TranscriptObserver struct {
+	mu    sync.Mutex
+	path  string
+	state *transcriptTaskState
+}
+
+// NewTranscriptObserver creates a stateful observer for one transcript file.
+func NewTranscriptObserver(path string) *TranscriptObserver {
+	return &TranscriptObserver{path: path}
+}
+
+// Baseline scans the transcript once and resets the incremental cursor state.
+func (o *TranscriptObserver) Baseline() (Baseline, error) {
+	if o == nil {
+		return Baseline{}, fmt.Errorf("antigravity transcript observer is nil")
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	baseline, state, err := readBaselineWithState(o.path)
+	if err != nil {
+		return Baseline{}, err
+	}
+	o.state = state
+	return baseline, nil
+}
+
+// Observe reads new complete lines from the requested cursor while reusing the
+// cached task state whenever the cursor and consumed prefix still match.
+func (o *TranscriptObserver) Observe(requestedFileID string, requestedOffset int64) (ObserveResult, error) {
+	if o == nil {
+		return ObserveResult{}, fmt.Errorf("antigravity transcript observer is nil")
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	result, state, err := readTranscriptWithState(o.path, requestedFileID, requestedOffset, o.state)
+	if err != nil {
+		return ObserveResult{}, err
+	}
+	o.state = state
+	return result, nil
 }
 
 // readTranscriptWithState reads incrementally and returns the task state at the
@@ -77,6 +122,7 @@ func readTranscriptWithState(path, requestedFileID string, requestedOffset int64
 				return ObserveResult{}, nil, stampErr
 			}
 			result.ActiveTasks = state.snapshot()
+			result.TurnActive = state.turnActive()
 			return result, state, nil
 		}
 		events, next, scanErr := scanTranscript(file, startOffset, size, state, true)
@@ -90,6 +136,7 @@ func readTranscriptWithState(path, requestedFileID string, requestedOffset int64
 			return ObserveResult{}, nil, stampErr
 		}
 		result.ActiveTasks = state.snapshot()
+		result.TurnActive = state.turnActive()
 		return result, state, nil
 	}
 
@@ -110,6 +157,7 @@ func readTranscriptWithState(path, requestedFileID string, requestedOffset int64
 		return ObserveResult{}, nil, stampErr
 	}
 	result.ActiveTasks = state.snapshot()
+	result.TurnActive = state.turnActive()
 	return result, state, nil
 }
 
@@ -233,6 +281,7 @@ func readBaselineWithState(path string) (Baseline, *transcriptTaskState, error) 
 		return Baseline{}, nil, stampErr
 	}
 	baseline.ActiveTasks = state.snapshot()
+	baseline.TurnActive = state.turnActive()
 	if !currentTurnSettled && len(pendingEvents) > 0 {
 		baseline.CurrentTurnStart = currentTurnStart
 		baseline.PendingEvents = pendingEvents
@@ -373,6 +422,7 @@ type transcriptTaskState struct {
 	plannerStep      int64
 	hasPlannerStep   bool
 	lastPlannerCalls []transcriptCall
+	turnOpen         bool
 }
 
 const maxTranscriptSummaryTailBytes = 256 << 10
@@ -458,7 +508,7 @@ func (s *transcriptTaskState) clone() *transcriptTaskState {
 	}
 	cloned := &transcriptTaskState{
 		fileID: s.fileID, offset: s.offset, size: s.size, modTime: s.modTime,
-		plannerStep: s.plannerStep, hasPlannerStep: s.hasPlannerStep,
+		plannerStep: s.plannerStep, hasPlannerStep: s.hasPlannerStep, turnOpen: s.turnOpen,
 	}
 	if len(s.headBytes) > 0 {
 		cloned.headBytes = append([]byte(nil), s.headBytes...)
@@ -570,6 +620,13 @@ func (s *transcriptTaskState) hasBlockingTasks() bool {
 	return false
 }
 
+func (s *transcriptTaskState) turnActive() bool {
+	if s == nil {
+		return false
+	}
+	return s.turnOpen || s.hasBlockingTasks()
+}
+
 func (s *transcriptTaskState) snapshot() []BackgroundTask {
 	if s == nil || len(s.tasks) == 0 {
 		return nil
@@ -593,18 +650,19 @@ func stepTranscriptLine(line []byte, offset int64, state *transcriptTaskState) (
 	}
 	kind := strings.ToUpper(firstJSONString(raw, "type", "kind", "event", "event_type"))
 	content := transcriptContent(raw)
+	var events []Event
 	switch kind {
 	case "USER_INPUT":
 		text := cleanAntigravityUserInput(content)
 		if text == "" {
 			return nil, true
 		}
-		return []Event{{
+		events = []Event{{
 			Kind:       EventTurnInput,
 			Text:       text,
 			FromFeishu: strings.Contains(text, "[WeClaw/飞书]"),
 			Offset:     offset,
-		}}, true
+		}}
 	case "ERROR_MESSAGE":
 		text := firstJSONString(raw, "error")
 		if strings.TrimSpace(text) == "" {
@@ -614,9 +672,9 @@ func stepTranscriptLine(line []byte, offset int64, state *transcriptTaskState) (
 		if text == "" {
 			text = "Antigravity 报告了一个错误"
 		}
-		return []Event{{Kind: EventError, Text: text, Offset: offset}}, true
+		events = []Event{{Kind: EventError, Text: text, Offset: offset}}
 	case "PLANNER_RESPONSE":
-		return stepPlannerResponse(raw, content, offset, state), true
+		events = stepPlannerResponse(raw, content, offset, state)
 	case "GENERIC":
 		stepGenericLine(raw, content, state)
 		return nil, true
@@ -626,6 +684,19 @@ func stepTranscriptLine(line []byte, offset int64, state *transcriptTaskState) (
 	default:
 		return nil, true
 	}
+	if state != nil {
+		for _, event := range events {
+			switch event.Kind {
+			case EventTurnInput, EventProgress, EventTool, EventFocus, EventAwaitDesktop:
+				state.turnOpen = true
+			case EventReply:
+				state.turnOpen = false
+			case EventError:
+				state.turnOpen = false
+			}
+		}
+	}
+	return events, true
 }
 
 func stepPlannerResponse(raw map[string]json.RawMessage, content string, offset int64, state *transcriptTaskState) []Event {

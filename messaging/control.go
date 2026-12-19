@@ -5,6 +5,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/TingRuDeng/weclaw/internal/antigravity"
 )
 
 const (
@@ -141,42 +143,67 @@ type controlSession struct {
 	facade *ControlFacade
 	key    controlSessionKey
 
-	mu               sync.Mutex
-	subscribers      map[uint64]*sessionSubscriber
-	nextSubscriber   uint64
-	observerRunning  bool
-	observerDone     chan struct{}
-	wake             chan struct{}
-	snapshot         SessionSnapshot
-	interactions     map[string]*controlPendingInteraction
-	resolved         map[string]string
-	dedupe           map[string]controlSendRecord
-	dedupeOrder      []string
-	inflight         map[string]*controlInflight
-	mobileActive     bool
-	agCursorFileID   string
-	agCursorOffset   int64
-	agBaselineReady  bool
-	agHasBlocking    bool
-	agActivity       bool
-	agCancelling     bool
-	agSawCancelling  bool
-	agLastError      string
-	agTurnReply      string
-	agProgress       []string
-	agLatestReply    string
-	agTurnStarted    bool
-	agMessages       []SessionMessage
-	codexWatcherBusy bool
-	mobileTask       *controlMobileTask
-	agyLoaded        bool
-	agyLoadMu        sync.Mutex
-	agyActive        bool
-	agyCancelling    bool
-	agyTurnCancel    context.CancelFunc
-	agyTurnID        string
-	agyWorkspace     string
-	agyAgentName     string
+	mu                       sync.Mutex
+	subscribers              map[uint64]*sessionSubscriber
+	nextSubscriber           uint64
+	observerRunning          bool
+	observerDone             chan struct{}
+	wake                     chan struct{}
+	snapshot                 SessionSnapshot
+	interactions             map[string]*controlPendingInteraction
+	resolved                 map[string]string
+	dedupe                   map[string]controlSendRecord
+	dedupeOrder              []string
+	inflight                 map[string]*controlInflight
+	mobileActive             bool
+	agCursorFileID           string
+	agCursorOffset           int64
+	agBaselineReady          bool
+	agHasBlocking            bool
+	agActivity               bool
+	agCancelling             bool
+	agSawCancelling          bool
+	agLastError              string
+	agTurnReply              string
+	agProgress               []string
+	agLatestReply            string
+	agTurnStarted            bool
+	agMessages               []SessionMessage
+	codexWatcherBusy         bool
+	mobileTask               *controlMobileTask
+	agyLoadMu                sync.Mutex
+	agyInitMu                sync.Mutex
+	agySyncMu                sync.Mutex
+	agyObserver              *antigravity.TranscriptObserver
+	agyPath                  string
+	agyVisible               bool
+	agyActive                bool
+	agyCancelling            bool
+	agyTurnCancel            context.CancelFunc
+	agyTurnID                string
+	agyTurnText              string
+	agyWorkspace             string
+	agyAgentName             string
+	agyCursorFileID          string
+	agyCursorOffset          int64
+	agyBaselineReady         bool
+	agyExternalRunning       bool
+	agyExternalProgress      []string
+	agyExternalReply         string
+	agyExternalError         string
+	agyACPFrontierFileID     string
+	agyACPFrontierOffset     int64
+	agyACPBound              bool
+	agyActiveUserTranscript  string
+	agyActiveUserOffset      int64
+	agyActiveReplyTranscript string
+	agyActiveReplyText       string
+	agyActiveTranscriptOpen  bool
+	agyOwnTranscriptPending  bool
+	agyOwnTranscriptOffset   int64
+	agyOwnTranscriptText     string
+	agyOwnTranscriptReply    string
+	agyOwnTranscriptDeadline time.Time
 }
 
 func newControlFacade(h *Handler) *ControlFacade {
@@ -253,7 +280,7 @@ func (s *controlSession) wakeObserver() {
 }
 
 func (s *controlSession) shouldObserveLocked() bool {
-	return len(s.subscribers) > 0 || s.mobileActive
+	return len(s.subscribers) > 0 || s.mobileActive || s.agyActive
 }
 
 func (s *controlSession) setSnapshotLocked(snapshot SessionSnapshot) {

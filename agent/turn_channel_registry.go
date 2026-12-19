@@ -76,6 +76,10 @@ func (a *ACPAgent) failAppServerActiveTurns(reason string) {
 // registerTurnChannel 原子注册 thread/session 的事件所有者，已有任务时拒绝覆盖。
 func (a *ACPAgent) registerTurnChannel(key string, ch chan *codexTurnEvent) bool {
 	a.notifyMu.Lock()
+	if a.runtimeRefreshInProgress {
+		a.notifyMu.Unlock()
+		return false
+	}
 	if _, exists := a.turnCh[key]; exists {
 		a.notifyMu.Unlock()
 		return false
@@ -106,6 +110,10 @@ func (a *ACPAgent) unregisterTurnChannel(key string, owner chan *codexTurnEvent)
 // registerTurnObserver 登记只读 frontend 观察器，不占用 app-server 的唯一执行 owner。
 func (a *ACPAgent) registerTurnObserver(key string, ch chan *codexTurnEvent) uint64 {
 	a.notifyMu.Lock()
+	if a.runtimeRefreshInProgress {
+		a.notifyMu.Unlock()
+		return 0
+	}
 	if a.turnObservers == nil {
 		a.turnObservers = make(map[string]map[uint64]*codexTurnObserverMailbox)
 	}
@@ -244,6 +252,9 @@ func (a *ACPAgent) forgetPendingCodexInteraction(threadID string, event *codexTu
 func (a *ACPAgent) registerLegacySessionChannels(sessionID string, notify chan *sessionUpdate, approval chan *codexTurnEvent) bool {
 	a.notifyMu.Lock()
 	defer a.notifyMu.Unlock()
+	if a.runtimeRefreshInProgress {
+		return false
+	}
 	if _, exists := a.notifyCh[sessionID]; exists {
 		return false
 	}

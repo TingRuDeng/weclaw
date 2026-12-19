@@ -69,6 +69,7 @@ type Baseline struct {
 	FileID           string              `json:"file_id"`
 	Offset           int64               `json:"offset"`
 	HasHistory       bool                `json:"has_history"`
+	TurnActive       bool                `json:"turn_active,omitempty"`
 	LatestReply      string              `json:"latest_reply,omitempty"`
 	RecentMessages   []TranscriptMessage `json:"recent_messages,omitempty"`
 	ActiveTasks      []BackgroundTask    `json:"active_tasks,omitempty"`
@@ -127,6 +128,7 @@ type ObserveResult struct {
 	NextOffset    int64            `json:"next_offset"`
 	Discontinuous bool             `json:"discontinuous"`
 	ActiveTasks   []BackgroundTask `json:"active_tasks,omitempty"`
+	TurnActive    bool             `json:"turn_active,omitempty"`
 }
 
 // CreateConversationRequest describes a new desktop conversation seeded with

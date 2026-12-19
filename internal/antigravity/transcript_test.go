@@ -314,6 +314,234 @@ func TestTranscriptPathRejectsTraversal(t *testing.T) {
 	}
 }
 
+func TestDefaultCLIAppDataDirUsesOverrideAndCLIDefault(t *testing.T) {
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "")
+	t.Setenv("ANTIGRAVITY_CLI_APP_DATA_DIR", "/tmp/custom-agy-cli")
+	if got := DefaultCLIAppDataDir(); got != "/tmp/custom-agy-cli" {
+		t.Fatalf("DefaultCLIAppDataDir override = %q", got)
+	}
+
+	t.Setenv("ANTIGRAVITY_CLI_APP_DATA_DIR", "")
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(home, ".gemini", "antigravity-cli")
+	if got := DefaultCLIAppDataDir(); got != want {
+		t.Fatalf("DefaultCLIAppDataDir = %q, want %q", got, want)
+	}
+	if got := DefaultAppDataDir(); got != filepath.Join(home, ".gemini", "antigravity") {
+		t.Fatalf("DefaultAppDataDir changed = %q", got)
+	}
+}
+
+func TestTranscriptObserverIncrementalReadsAndDiscontinuity(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "transcript.jsonl")
+	writeTranscript(t, path,
+		transcriptJSONLine(t, map[string]any{"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "第一问"}),
+		transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "第一答"}),
+	)
+	observer := NewTranscriptObserver(path)
+	baseline, err := observer.Baseline()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if baseline.TurnActive || baseline.LatestReply != "第一答" || len(baseline.RecentMessages) != 2 {
+		t.Fatalf("baseline = %+v", baseline)
+	}
+
+	appendTranscript(t, path,
+		transcriptJSONLine(t, map[string]any{"type": "USER_INPUT", "content": "第二问"}),
+	)
+	observed, err := observer.Observe(baseline.FileID, baseline.Offset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if observed.Discontinuous || !observed.TurnActive || len(observed.Events) != 1 ||
+		observed.Events[0].Kind != EventTurnInput || observed.Events[0].Text != "第二问" {
+		t.Fatalf("first observe = %+v", observed)
+	}
+
+	appendTranscript(t, path,
+		transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "第二答"}),
+	)
+	finished, err := observer.Observe(observed.NextFileID, observed.NextOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finished.Discontinuous || finished.TurnActive || len(finished.Events) != 1 ||
+		finished.Events[0].Kind != EventReply || finished.Events[0].Text != "第二答" {
+		t.Fatalf("finished observe = %+v", finished)
+	}
+
+	replacement := filepath.Join(dir, "replacement.jsonl")
+	writeTranscript(t, replacement,
+		transcriptJSONLine(t, map[string]any{"type": "USER_INPUT", "content": "轮换后"}),
+		transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "轮换答复"}),
+	)
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	rotated, err := observer.Observe(finished.NextFileID, finished.NextOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rotated.Discontinuous || rotated.TurnActive || len(rotated.Events) != 2 {
+		t.Fatalf("rotated observe = %+v", rotated)
+	}
+	rebuilt, err := observer.Baseline()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rebuilt.LatestReply != "轮换答复" || len(rebuilt.RecentMessages) != 2 {
+		t.Fatalf("rebuilt baseline = %+v", rebuilt)
+	}
+
+	writeTranscript(t, path,
+		transcriptJSONLine(t, map[string]any{"type": "PLANNER_RESPONSE", "content": "截断"}),
+	)
+	truncated, err := observer.Observe(rebuilt.FileID, rebuilt.Offset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !truncated.Discontinuous || len(truncated.Events) != 1 || truncated.Events[0].Text != "截断" {
+		t.Fatalf("truncated observe = %+v", truncated)
+	}
+}
+
+func TestTranscriptTurnActiveTracksExternalTurnLifecycle(t *testing.T) {
+	t.Run("user input and tool progress settle on final reply", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "transcript.jsonl")
+		writeTranscript(t, path,
+			transcriptJSONLine(t, map[string]any{"type": "USER_INPUT", "content": "执行任务"}),
+			transcriptJSONLine(t, map[string]any{
+				"type": "PLANNER_RESPONSE", "content": "处理中",
+				"tool_calls": []any{map[string]any{"name": "update_focus", "args": map[string]any{"focus": "检查仓库"}}},
+			}),
+		)
+		observer := NewTranscriptObserver(path)
+		baseline, err := observer.Baseline()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !baseline.TurnActive {
+			t.Fatalf("baseline = %+v, want active unfinished turn", baseline)
+		}
+		appendTranscript(t, path, transcriptJSONLine(t, map[string]any{
+			"type": "PLANNER_RESPONSE", "content": "最终答复",
+		}))
+		observed, err := observer.Observe(baseline.FileID, baseline.Offset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if observed.TurnActive {
+			t.Fatalf("observed = %+v, want settled turn", observed)
+		}
+		if len(observed.Events) != 1 || observed.Events[0].Kind != EventReply {
+			t.Fatalf("events = %+v, want final reply", observed.Events)
+		}
+	})
+
+	t.Run("generic running task blocks until done", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "transcript.jsonl")
+		writeTranscript(t, path, transcriptJSONLine(t, map[string]any{
+			"type": "USER_INPUT", "content": "运行后台任务",
+		}), transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "RUNNING",
+			"content": "Tool is running as a background task with task id: task-a",
+		}))
+		observer := NewTranscriptObserver(path)
+		baseline, err := observer.Baseline()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !baseline.TurnActive || len(baseline.ActiveTasks) != 1 {
+			t.Fatalf("baseline = %+v, want active task", baseline)
+		}
+		appendTranscript(t, path, transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "DONE", "content": "Task \"task-a\" cancelled.",
+		}), transcriptJSONLine(t, map[string]any{
+			"type": "PLANNER_RESPONSE", "content": "已停止任务",
+		}))
+		observed, err := observer.Observe(baseline.FileID, baseline.Offset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if observed.TurnActive || len(observed.ActiveTasks) != 0 {
+			t.Fatalf("observed = %+v, want task cleared and turn settled", observed)
+		}
+	})
+
+	t.Run("standalone generic task settles on done", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "transcript.jsonl")
+		writeTranscript(t, path, transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "RUNNING",
+			"content": "Tool is running as a background task with task id: task-b",
+		}))
+		observer := NewTranscriptObserver(path)
+		baseline, err := observer.Baseline()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !baseline.TurnActive {
+			t.Fatalf("baseline = %+v, want blocking task active", baseline)
+		}
+		appendTranscript(t, path, transcriptJSONLine(t, map[string]any{
+			"type": "GENERIC", "status": "DONE", "content": "Task \"task-b\" cancelled.",
+		}))
+		observed, err := observer.Observe(baseline.FileID, baseline.Offset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if observed.TurnActive {
+			t.Fatalf("observed = %+v, want settled task-only turn", observed)
+		}
+	})
+}
+
+func TestTranscriptErrorSettlesUnfinishedTurn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeTranscript(t, path, transcriptJSONLine(t, map[string]any{
+		"type": "USER_INPUT", "content": "会失败的任务",
+	}))
+	observer := NewTranscriptObserver(path)
+	baseline, err := observer.Baseline()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !baseline.TurnActive {
+		t.Fatalf("baseline = %+v, want unfinished turn active", baseline)
+	}
+	appendTranscript(t, path, transcriptJSONLine(t, map[string]any{
+		"type": "ERROR_MESSAGE", "error": "provider failed",
+	}))
+	failed, err := observer.Observe(baseline.FileID, baseline.Offset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.TurnActive {
+		t.Fatalf("observed = %+v, error must close unfinished turn", failed)
+	}
+	if len(failed.Events) != 1 || failed.Events[0].Kind != EventError ||
+		failed.Events[0].Text != "provider failed" {
+		t.Fatalf("events = %+v, want error event with text", failed.Events)
+	}
+	appendTranscript(t, path, transcriptJSONLine(t, map[string]any{
+		"type": "PLANNER_RESPONSE", "content": "重试中",
+		"tool_calls": []any{
+			map[string]any{"name": "update_focus", "args": map[string]any{"focus": "重试"}},
+		},
+	}))
+	retried, err := observer.Observe(failed.NextFileID, failed.NextOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !retried.TurnActive {
+		t.Fatalf("observed = %+v, retry progress must reopen turn", retried)
+	}
+}
+
 func TestReadTranscriptPreservesMultilineMarkdownAndIgnoresSystemMessage(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "transcript.jsonl")
 	replyBody := "## Summary\n\n- item 1\n- item 2\n\n```go\nfunc main() {\n\tprintln(\"ok\")\n}\n```\n\ntoken=secret123"

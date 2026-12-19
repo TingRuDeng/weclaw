@@ -411,6 +411,12 @@ type AgyACPSessionRestoreAgent interface {
 	RestoreAgySessionBinding(conversationID string, sessionID string, protocolCwd string) error
 }
 
+// AgyACPSessionRefreshAgent 暴露 Agy 会话在当前受管 ACP runtime 中的加载态与受控刷新。
+type AgyACPSessionRefreshAgent interface {
+	IsAgySessionLoadedInRuntime(sessionID string) bool
+	RefreshAgySession(ctx context.Context, conversationID string, sessionID string) error
+}
+
 // AgyModelStatus 表示后续新建 Agy ACP session 使用的显式默认配置。
 type AgyModelStatus struct {
 	Model  string

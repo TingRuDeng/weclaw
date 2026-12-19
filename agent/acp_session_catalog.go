@@ -417,6 +417,147 @@ func (a *ACPAgent) UseAgySessionWithRecentMessages(
 	return collector.History(), nil
 }
 
+// IsAgySessionLoadedInRuntime reports whether the current ACP runtime
+// generation has already loaded this Agy session.
+func (a *ACPAgent) IsAgySessionLoadedInRuntime(sessionID string) bool {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.legacyRuntimeGeneration == 0 {
+		return false
+	}
+	loaded, ok := a.claudeLoadedSessions[sessionID]
+	return ok && loaded.Generation == a.legacyRuntimeGeneration
+}
+
+// RefreshAgySession restarts an idle WeClaw-managed Agy ACP subprocess so the
+// next session/load binds a fresh generation instead of stale runtime memory.
+func (a *ACPAgent) RefreshAgySession(ctx context.Context, conversationID string, sessionID string) error {
+	conversationID = strings.TrimSpace(conversationID)
+	sessionID = strings.TrimSpace(sessionID)
+	if conversationID == "" || sessionID == "" {
+		return fmt.Errorf("Agy 会话刷新参数不能为空")
+	}
+	if !a.IsAgyACP() {
+		return fmt.Errorf("当前 Agent 不是 Agy ACP")
+	}
+	a.claudeHostControlMu.Lock()
+	defer a.claudeHostControlMu.Unlock()
+	a.notifyMu.Lock()
+	if a.runtimeRefreshInProgress || a.acpRuntimeHasActiveWorkLocked() {
+		a.notifyMu.Unlock()
+		return fmt.Errorf("ACP runtime busy: active prompt, interaction, or replay in progress")
+	}
+	a.runtimeRefreshInProgress = true
+	a.notifyMu.Unlock()
+	defer func() {
+		a.notifyMu.Lock()
+		a.runtimeRefreshInProgress = false
+		a.notifyMu.Unlock()
+	}()
+	a.mu.Lock()
+	generationBefore := a.legacyRuntimeGeneration
+	a.mu.Unlock()
+	a.Stop()
+	if err := a.ensureStarted(ctx); err != nil {
+		return fmt.Errorf("restart agy acp runtime: %w", err)
+	}
+	a.mu.Lock()
+	generationAfter := a.legacyRuntimeGeneration
+	if generationAfter == generationBefore {
+		// rpcCall test stubs short-circuit Start; still advance to a clean
+		// generation so the refresh has identical binding semantics.
+		a.resetClaudeHostSessionStateLocked()
+		a.legacyRuntimeGeneration++
+	}
+	clear(a.agySessionConfigs)
+	clear(a.agyConfigRevisions)
+	a.agyModels = nil
+	a.mu.Unlock()
+	return a.loadRefreshedAgySessionLocked(ctx, conversationID, sessionID)
+}
+
+// acpRuntimeHasActiveWork reports whether any legacy prompt, interaction
+// channel, or load replay is still active on the shared ACP subprocess.
+func (a *ACPAgent) acpRuntimeHasActiveWork() bool {
+	a.notifyMu.Lock()
+	defer a.notifyMu.Unlock()
+	return a.acpRuntimeHasActiveWorkLocked()
+}
+
+func (a *ACPAgent) acpRuntimeHasActiveWorkLocked() bool {
+	return len(a.notifyCh) > 0 || len(a.turnCh) > 0 ||
+		len(a.loadReplayObservers) > 0 || len(a.turnObservers) > 0 ||
+		len(a.pendingTurnInteractions) > 0
+}
+
+func (a *ACPAgent) loadRefreshedAgySessionLocked(
+	ctx context.Context,
+	conversationID string,
+	sessionID string,
+) error {
+	revision := a.beginBindingIntent(conversationID)
+	sessions, err := a.ListAgySessions(ctx)
+	if err != nil {
+		return err
+	}
+	selected, ok := findACPSessionEntry(sessions, sessionID)
+	if !ok {
+		return fmt.Errorf("session/list 中不存在 sessionId %q", sessionID)
+	}
+	if !a.acpCapabilitiesSnapshot().Session.Load {
+		if reusable, reuseErr := a.reusableManagedACPSession(selected.ID, selected.ProtocolCwd); reuseErr != nil {
+			return reuseErr
+		} else if !reusable {
+			params := acpSessionResumeParams{
+				SessionID: selected.ID, Cwd: selected.ProtocolCwd, McpServers: []interface{}{},
+			}
+			result, sequence, err := a.rpcWithSequence(ctx, "session/resume", params)
+			if err != nil {
+				return fmt.Errorf("session/resume 失败: %w", err)
+			}
+			if err := validateACPObjectResult(result, "session/resume"); err != nil {
+				return err
+			}
+			if err := a.cacheManagedResumeConfig(selected.ID, result, sequence); err != nil {
+				return err
+			}
+			a.markManagedACPSessionLoaded(selected.ID, selected.ProtocolCwd)
+		}
+		commit := conversationBindingCommit{
+			sessionID: selected.ID, cwd: selected.LocalCwd, protocolCwd: selected.ProtocolCwd,
+		}
+		return a.commitBindingIntent(conversationID, revision, commit)
+	}
+
+	unregister, ok := a.registerRefreshLoadReplayObserver(selected.ID, func(*sessionUpdate) {})
+	if !ok {
+		return fmt.Errorf("session %s already has an active prompt or replay", selected.ID)
+	}
+	defer unregister()
+	params := acpSessionResumeParams{
+		SessionID: selected.ID, Cwd: selected.ProtocolCwd, McpServers: []interface{}{},
+	}
+	result, sequence, err := a.rpcWithSequence(ctx, "session/load", params)
+	if err != nil {
+		return fmt.Errorf("session/load 失败: %w", err)
+	}
+	if err := validateACPObjectResult(result, "session/load"); err != nil {
+		return err
+	}
+	if err := a.cacheAgySessionConfigResult(selected.ID, "session/load", result, sequence); err != nil {
+		return err
+	}
+	a.markManagedACPSessionLoaded(selected.ID, selected.ProtocolCwd)
+	commit := conversationBindingCommit{
+		sessionID: selected.ID, cwd: selected.LocalCwd, protocolCwd: selected.ProtocolCwd,
+	}
+	return a.commitBindingIntent(conversationID, revision, commit)
+}
+
 // agyRecentMessagesCollector 同步消费回放事件，只保留最近 20 条消息，
 // 每条与总量均设字节上限；内存占用不随离开窗口的历史增长。
 type agyRecentMessagesCollector struct {

@@ -58,6 +58,18 @@ func DefaultAppDataDir() string {
 	return filepath.Join(home, ".gemini", "antigravity")
 }
 
+// DefaultCLIAppDataDir returns the Antigravity CLI application data directory.
+func DefaultCLIAppDataDir() string {
+	if override := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CLI_APP_DATA_DIR")); override != "" {
+		return override
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".gemini", "antigravity-cli")
+}
+
 // DefaultProjectsDir returns the read-only Antigravity project metadata root.
 func DefaultProjectsDir() string {
 	home, err := os.UserHomeDir()

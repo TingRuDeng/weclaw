@@ -76,7 +76,26 @@ func (a *ACPAgent) registerLoadReplayObserver(
 	sessionID string,
 	observer func(*sessionUpdate),
 ) (func(), bool) {
+	return a.registerLoadReplayObserverAllowRefresh(sessionID, observer, false)
+}
+
+func (a *ACPAgent) registerRefreshLoadReplayObserver(
+	sessionID string,
+	observer func(*sessionUpdate),
+) (func(), bool) {
+	return a.registerLoadReplayObserverAllowRefresh(sessionID, observer, true)
+}
+
+func (a *ACPAgent) registerLoadReplayObserverAllowRefresh(
+	sessionID string,
+	observer func(*sessionUpdate),
+	allowRefresh bool,
+) (func(), bool) {
 	a.notifyMu.Lock()
+	if a.runtimeRefreshInProgress && !allowRefresh {
+		a.notifyMu.Unlock()
+		return nil, false
+	}
 	if _, exists := a.notifyCh[sessionID]; exists {
 		a.notifyMu.Unlock()
 		return nil, false
