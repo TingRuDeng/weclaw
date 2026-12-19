@@ -218,8 +218,7 @@ func (s *Server) ServeAll(ctx context.Context, listeners []net.Listener) error {
 	}
 	errCh := make(chan error, len(listeners))
 	var shutdownOnce sync.Once
-	var shutdown func()
-	shutdown = func() {
+	shutdown := func() {
 		shutdownOnce.Do(func() {
 			if s.hub != nil {
 				s.hub.closeAll()
