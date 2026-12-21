@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1050,6 +1051,378 @@ func TestServeAllReturnsListenerErrorAndShutsDownPeers(t *testing.T) {
 	if dialErr == nil {
 		_ = conn.Close()
 		t.Fatal("peer listener still accepting after ServeAll error shutdown")
+	}
+}
+
+func TestServeAllListenerBindingMatching(t *testing.T) {
+	t.Run("custom listeners bypass ListenAll", func(t *testing.T) {
+		const extraAddr = "192.0.2.40:0"
+		server := newMobileListenServer(t, config.MobileConfig{
+			Enabled: true, Addr: "127.0.0.1:0",
+			ExtraAddrs:        []string{extraAddr},
+			PublicOrigin:      "http://mobile.example.com",
+			AllowInsecureHTTP: true,
+		})
+		extraAttempted := make(chan struct{}, 1)
+		server.listenFn = func(network, address string) (net.Listener, error) {
+			if address == extraAddr {
+				select {
+				case extraAttempted <- struct{}{}:
+				default:
+				}
+				return nil, &net.OpError{Op: "listen", Net: "tcp", Err: syscall.EADDRNOTAVAIL}
+			}
+			return net.Listen(network, address)
+		}
+		server.extraRebindInterval = 5 * time.Millisecond
+
+		mainLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		extraLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			_ = mainLn.Close()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = mainLn.Close()
+			_ = extraLn.Close()
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() { errCh <- server.ServeAll(ctx, []net.Listener{mainLn, extraLn}) }()
+
+		assertMobileRootOK(t, mainLn.Addr().String())
+		assertMobileRootOK(t, extraLn.Addr().String())
+		select {
+		case <-extraAttempted:
+			t.Fatal("bound custom extra addr triggered duplicate rebind")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		_ = extraLn.Close()
+		select {
+		case <-extraAttempted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("custom extra addr was not retried after listener failure")
+		}
+		assertMobileRootOK(t, mainLn.Addr().String())
+
+		cancel()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("ServeAll() error = %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ServeAll() did not exit after context cancellation")
+		}
+	})
+
+	t.Run("reordered ListenAll listeners keep extra ownership", func(t *testing.T) {
+		const extraAddr = "localhost:0"
+		server := newMobileListenServer(t, config.MobileConfig{
+			Enabled: true, Addr: "127.0.0.1:0",
+			ExtraAddrs:        []string{extraAddr},
+			PublicOrigin:      "http://mobile.example.com",
+			AllowInsecureHTTP: true,
+		})
+		var extraCalls atomic.Int32
+		extraAttempted := make(chan struct{}, 1)
+		server.listenFn = func(network, address string) (net.Listener, error) {
+			if address == extraAddr && extraCalls.Add(1) > 1 {
+				select {
+				case extraAttempted <- struct{}{}:
+				default:
+				}
+				return nil, &net.OpError{Op: "listen", Net: "tcp", Err: syscall.EADDRNOTAVAIL}
+			}
+			return net.Listen(network, address)
+		}
+		server.extraRebindInterval = 5 * time.Millisecond
+
+		listeners, err := server.ListenAll()
+		if err != nil {
+			t.Fatalf("ListenAll() error = %v", err)
+		}
+		if len(listeners) != 2 {
+			t.Fatalf("len(listeners) = %d, want 2", len(listeners))
+		}
+		mainLn, extraLn := listeners[0], listeners[1]
+		t.Cleanup(func() {
+			_ = mainLn.Close()
+			_ = extraLn.Close()
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		errCh := make(chan error, 1)
+		// 重排后附加监听器在首位，仍应按 listener 归属识别为主服务之外的附加监听器。
+		go func() { errCh <- server.ServeAll(ctx, []net.Listener{extraLn, mainLn}) }()
+
+		assertMobileRootOK(t, mainLn.Addr().String())
+		assertMobileRootOK(t, extraLn.Addr().String())
+		select {
+		case <-extraAttempted:
+			t.Fatal("bound reordered extra addr triggered duplicate rebind")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		_ = extraLn.Close()
+		select {
+		case <-extraAttempted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("reordered extra addr was not retried after listener failure")
+		}
+		assertMobileRootOK(t, mainLn.Addr().String())
+
+		cancel()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("ServeAll() error = %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ServeAll() did not exit after context cancellation")
+		}
+	})
+}
+
+func getMobileRoot(addr, host string) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Host = host
+	client := &http.Client{Timeout: 2 * time.Second}
+	return client.Do(req)
+}
+
+func assertMobileRootOK(t *testing.T, addr string) {
+	t.Helper()
+	resp, err := getMobileRoot(addr, "mobile.example.com")
+	if err != nil {
+		t.Fatalf("GET / on %s error = %v", addr, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / on %s status = %d, want 200", addr, resp.StatusCode)
+	}
+	if got := resp.Header.Get("X-WeClaw-Mobile"); got != "1" {
+		t.Fatalf("GET / on %s X-WeClaw-Mobile = %q, want 1", addr, got)
+	}
+}
+
+func TestServeAllRebindsExtraAddrWhenItBecomesAvailable(t *testing.T) {
+	const extraAddr = "192.0.2.10:0"
+	server := newMobileListenServer(t, config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:0",
+		ExtraAddrs:        []string{extraAddr},
+		PublicOrigin:      "http://mobile.example.com",
+		AllowInsecureHTTP: true,
+	})
+	var attempts atomic.Int32
+	extraReady := make(chan string, 1)
+	server.listenFn = func(network, address string) (net.Listener, error) {
+		if address != extraAddr {
+			return net.Listen(network, address)
+		}
+		if attempts.Add(1) <= 2 {
+			return nil, &net.OpError{Op: "listen", Net: "tcp", Err: syscall.EADDRNOTAVAIL}
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err == nil {
+			select {
+			case extraReady <- ln.Addr().String():
+			default:
+			}
+		}
+		return ln, err
+	}
+	server.extraRebindInterval = 5 * time.Millisecond
+
+	listeners, err := server.ListenAll()
+	if err != nil {
+		t.Fatalf("ListenAll() error = %v", err)
+	}
+	if len(listeners) != 1 {
+		t.Fatalf("len(listeners) = %d, want 1", len(listeners))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- server.ServeAll(ctx, listeners) }()
+
+	var extraListenAddr string
+	select {
+	case extraListenAddr = <-extraReady:
+	case <-time.After(2 * time.Second):
+		t.Fatal("extra addr was not rebound after EADDRNOTAVAIL")
+	}
+	assertMobileRootOK(t, extraListenAddr)
+	if attempts.Load() < 3 {
+		t.Fatalf("extra bind attempts = %d, want at least 3", attempts.Load())
+	}
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("ServeAll() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeAll() did not exit after context cancellation")
+	}
+}
+
+func TestServeAllExtraListenerFailureKeepsMainAndRebinds(t *testing.T) {
+	const extraAddr = "192.0.2.20:0"
+	server := newMobileListenServer(t, config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:0",
+		ExtraAddrs:        []string{extraAddr},
+		PublicOrigin:      "http://mobile.example.com",
+		AllowInsecureHTTP: true,
+	})
+	var attempts atomic.Int32
+	rebound := make(chan string, 1)
+	server.listenFn = func(network, address string) (net.Listener, error) {
+		if address != extraAddr {
+			return net.Listen(network, address)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		if attempts.Add(1) > 1 {
+			select {
+			case rebound <- ln.Addr().String():
+			default:
+			}
+		}
+		return ln, nil
+	}
+	server.extraRebindInterval = 5 * time.Millisecond
+
+	listeners, err := server.ListenAll()
+	if err != nil {
+		t.Fatalf("ListenAll() error = %v", err)
+	}
+	if len(listeners) != 2 {
+		t.Fatalf("len(listeners) = %d, want 2", len(listeners))
+	}
+	mainAddr := listeners[0].Addr().String()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- server.ServeAll(ctx, listeners) }()
+
+	assertMobileRootOK(t, mainAddr)
+	assertMobileRootOK(t, listeners[1].Addr().String())
+	_ = listeners[1].Close()
+
+	assertMobileRootOK(t, mainAddr)
+	var reboundAddr string
+	select {
+	case reboundAddr = <-rebound:
+	case <-time.After(2 * time.Second):
+		t.Fatal("extra addr was not rebound after listener failure")
+	}
+	assertMobileRootOK(t, mainAddr)
+	assertMobileRootOK(t, reboundAddr)
+	if attempts.Load() < 2 {
+		t.Fatalf("extra bind attempts = %d, want at least 2", attempts.Load())
+	}
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("ServeAll() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeAll() did not exit after context cancellation")
+	}
+}
+
+func TestServeAllRebindCancelRaceClosesListener(t *testing.T) {
+	const extraAddr = "192.0.2.30:0"
+	server := newMobileListenServer(t, config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:0",
+		ExtraAddrs:        []string{extraAddr},
+		PublicOrigin:      "http://mobile.example.com",
+		AllowInsecureHTTP: true,
+	})
+	var attempts atomic.Int32
+	bindEntered := make(chan struct{}, 1)
+	bindGate := make(chan struct{})
+	boundListener := make(chan net.Listener, 1)
+	server.listenFn = func(network, address string) (net.Listener, error) {
+		if address != extraAddr {
+			return net.Listen(network, address)
+		}
+		if attempts.Add(1) == 1 {
+			return nil, &net.OpError{Op: "listen", Net: "tcp", Err: syscall.EADDRNOTAVAIL}
+		}
+		select {
+		case bindEntered <- struct{}{}:
+		default:
+		}
+		<-bindGate
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case boundListener <- ln:
+		default:
+		}
+		return ln, nil
+	}
+	server.extraRebindInterval = 5 * time.Millisecond
+
+	listeners, err := server.ListenAll()
+	if err != nil {
+		t.Fatalf("ListenAll() error = %v", err)
+	}
+	if len(listeners) != 1 {
+		t.Fatalf("len(listeners) = %d, want 1", len(listeners))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- server.ServeAll(ctx, listeners) }()
+
+	select {
+	case <-bindEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("extra rebind did not start")
+	}
+	cancel()
+	close(bindGate)
+	var ln net.Listener
+	select {
+	case ln = <-boundListener:
+	case <-time.After(2 * time.Second):
+		t.Fatal("extra listener was not created")
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("ServeAll() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeAll() did not exit after cancellation race")
+	}
+	acceptErr := make(chan error, 1)
+	go func() {
+		_, err := ln.Accept()
+		acceptErr <- err
+	}()
+	select {
+	case err := <-acceptErr:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("rebound listener Accept() error = %v, want net.ErrClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("rebound listener leaked after ServeAll returned")
 	}
 }
 

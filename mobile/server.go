@@ -28,6 +28,8 @@ const (
 	mobileIdleTimeout       = 60 * time.Second
 	mobileRESTTimeout       = 20 * time.Second
 	mobileMessageTimeout    = 30 * time.Second
+
+	defaultExtraAddrRebindInterval = 10 * time.Second
 )
 
 // RunsClient 是手机端只读协作大盘所需的窄接口。
@@ -79,10 +81,27 @@ type Server struct {
 	allowedOrigins []*url.URL
 	pairThrottle   *auththrottle.Throttle
 
+	listenFn            func(network, address string) (net.Listener, error)
+	extraRebindInterval time.Duration
+
+	stateMu               sync.Mutex
+	stopping              bool
+	servers               map[*http.Server]struct{}
+	extraBound            map[string]bool
+	lastExtraRebindErrors map[string]string
+	listenerBindings      []listenerBinding
+
 	hub             *sseHub
 	onRevokeCancel  func()
 	generation      string
 	handlerInstance http.Handler
+}
+
+// listenerBinding 记录 ListenAll 返回的 listener 对应的配置地址，避免用端口 :0 猜测绑定关系。
+type listenerBinding struct {
+	listener       net.Listener
+	configuredAddr string
+	extra          bool
 }
 
 // NewServer 构造手机控制面服务，并在同一设备存储上注册吊销事件。
@@ -95,6 +114,8 @@ func NewServer(cfg config.MobileConfig, control *messaging.ControlFacade, option
 		cfg: normalized, control: control, secureOrigin: origin.Scheme == "https",
 		addr: normalized.Addr, addrs: normalized.AllAddrs(),
 		pairThrottle: auththrottle.New(), hub: newSSEHub(),
+		listenFn:            net.Listen,
+		extraRebindInterval: defaultExtraAddrRebindInterval,
 	}
 	for _, rawOrigin := range normalized.AllOrigins() {
 		parsed, err := url.Parse(rawOrigin)
@@ -139,7 +160,14 @@ func (s *Server) Listen() (net.Listener, error) {
 	if s == nil {
 		return nil, fmt.Errorf("mobile server is nil")
 	}
-	return net.Listen("tcp", s.addr)
+	return s.listen("tcp", s.addr)
+}
+
+func (s *Server) listen(network, address string) (net.Listener, error) {
+	if s.listenFn != nil {
+		return s.listenFn(network, address)
+	}
+	return net.Listen(network, address)
 }
 
 // ListenAll 绑定主监听地址与全部附加地址；附加地址不存在时仅警告跳过。
@@ -152,8 +180,9 @@ func (s *Server) ListenAll() ([]net.Listener, error) {
 		addrs = []string{s.addr}
 	}
 	listeners := make([]net.Listener, 0, len(addrs))
+	bindings := make([]listenerBinding, 0, len(addrs))
 	for index, addr := range addrs {
-		ln, err := net.Listen("tcp", addr)
+		ln, err := s.listen("tcp", addr)
 		if err != nil {
 			if index > 0 && errors.Is(err, syscall.EADDRNOTAVAIL) {
 				log.Printf("[mobile] skipping unavailable extra addr %s: %v", addr, err)
@@ -162,13 +191,27 @@ func (s *Server) ListenAll() ([]net.Listener, error) {
 			for _, opened := range listeners {
 				_ = opened.Close()
 			}
+			s.stateMu.Lock()
+			s.listenerBindings = nil
+			s.extraBound = nil
+			s.stateMu.Unlock()
 			if index == 0 {
 				return nil, err
 			}
 			return nil, fmt.Errorf("listen mobile extra addr %s: %w", addr, err)
 		}
 		listeners = append(listeners, ln)
+		bindings = append(bindings, listenerBinding{listener: ln, configuredAddr: addr, extra: index > 0})
 	}
+	s.stateMu.Lock()
+	s.listenerBindings = bindings
+	s.extraBound = make(map[string]bool)
+	for _, binding := range bindings {
+		if binding.extra {
+			s.extraBound[binding.configuredAddr] = true
+		}
+	}
+	s.stateMu.Unlock()
 	return listeners, nil
 }
 
@@ -209,17 +252,74 @@ func (s *Server) ServeAll(ctx context.Context, listeners []net.Listener) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	servers := make([]*http.Server, 0, len(listeners))
 	for _, ln := range listeners {
 		if ln == nil {
 			return fmt.Errorf("mobile listener is nil")
 		}
-		servers = append(servers, s.newHTTPServer())
 	}
-	errCh := make(chan error, len(listeners))
+	type listenerPlan struct {
+		listener       net.Listener
+		server         *http.Server
+		extra          bool
+		configuredAddr string
+	}
+	s.stateMu.Lock()
+	bindings := append([]listenerBinding(nil), s.listenerBindings...)
+	s.stopping = false
+	s.servers = make(map[*http.Server]struct{}, len(listeners))
+	s.extraBound = make(map[string]bool)
+	s.lastExtraRebindErrors = make(map[string]string)
+	plans := make([]listenerPlan, len(listeners))
+	usedConfiguredAddrs := make(map[string]bool)
+	for index, ln := range listeners {
+		plan := listenerPlan{listener: ln, server: s.newHTTPServer()}
+		matched := false
+		for _, binding := range bindings {
+			if binding.listener == ln {
+				matched = true
+				plan.extra = binding.extra
+				plan.configuredAddr = binding.configuredAddr
+				break
+			}
+		}
+		if !matched && index > 0 {
+			plan.extra = true
+			actualAddr := ln.Addr().String()
+			for _, addr := range s.addrs[1:] {
+				if addr == actualAddr && !usedConfiguredAddrs[addr] {
+					plan.configuredAddr = addr
+					break
+				}
+			}
+			if plan.configuredAddr == "" && index < len(s.addrs) &&
+				s.addrs[index] != "" && !usedConfiguredAddrs[s.addrs[index]] {
+				plan.configuredAddr = s.addrs[index]
+			}
+		}
+		if plan.extra && plan.configuredAddr != "" {
+			s.extraBound[plan.configuredAddr] = true
+			usedConfiguredAddrs[plan.configuredAddr] = true
+		}
+		plans[index] = plan
+		s.servers[plan.server] = struct{}{}
+	}
+	s.stateMu.Unlock()
+
+	errCh := make(chan error, len(listeners)+1)
+	var serveWG sync.WaitGroup
+	serveWG.Add(len(plans))
+	stop := make(chan struct{})
 	var shutdownOnce sync.Once
 	shutdown := func() {
 		shutdownOnce.Do(func() {
+			s.stateMu.Lock()
+			s.stopping = true
+			servers := make([]*http.Server, 0, len(s.servers))
+			for srv := range s.servers {
+				servers = append(servers, srv)
+			}
+			s.stateMu.Unlock()
+			close(stop)
 			if s.hub != nil {
 				s.hub.closeAll()
 			}
@@ -236,22 +336,21 @@ func (s *Server) ServeAll(ctx context.Context, listeners []net.Listener) error {
 			wg.Wait()
 		})
 	}
-	var serveWG sync.WaitGroup
-	for index, ln := range listeners {
-		srv := servers[index]
-		serveWG.Add(1)
-		go func(srv *http.Server, ln net.Listener) {
-			defer serveWG.Done()
-			log.Printf("[mobile] listening on %s", ln.Addr().String())
-			err := srv.Serve(ln)
-			if err != nil && !errors.Is(err, http.ErrServerClosed) {
-				errCh <- err
-				shutdown()
-			}
-		}(srv, ln)
+	for _, plan := range plans {
+		log.Printf("[mobile] listening on %s", plan.listener.Addr().String())
+		go s.serveListener(plan.server, plan.listener, plan.extra, plan.configuredAddr, &serveWG, errCh, shutdown)
 	}
-	stop := make(chan struct{})
+	var rebindWG sync.WaitGroup
+	if len(s.addrs) > 1 {
+		rebindWG.Add(1)
+		go func() {
+			defer rebindWG.Done()
+			s.runExtraRebindLoop(ctx, stop, &serveWG)
+		}()
+	}
+	watchDone := make(chan struct{})
 	go func() {
+		defer close(watchDone)
 		select {
 		case <-ctx.Done():
 			shutdown()
@@ -259,8 +358,9 @@ func (s *Server) ServeAll(ctx context.Context, listeners []net.Listener) error {
 		}
 	}()
 	serveWG.Wait()
-	close(stop)
 	shutdown()
+	rebindWG.Wait()
+	<-watchDone
 	close(errCh)
 	var firstErr error
 	for err := range errCh {
@@ -269,6 +369,149 @@ func (s *Server) ServeAll(ctx context.Context, listeners []net.Listener) error {
 		}
 	}
 	return firstErr
+}
+
+func (s *Server) serveListener(
+	srv *http.Server,
+	ln net.Listener,
+	extra bool,
+	configuredAddr string,
+	serveWG *sync.WaitGroup,
+	errCh chan<- error,
+	shutdown func(),
+) {
+	defer serveWG.Done()
+	err := srv.Serve(ln)
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if extra {
+			if s.handleExtraListenerFailure(configuredAddr) {
+				log.Printf("[mobile] extra listener %s stopped: %v; will retry when available", configuredAddr, err)
+			}
+		} else {
+			errCh <- err
+			shutdown()
+		}
+	}
+	s.stateMu.Lock()
+	if s.servers != nil {
+		delete(s.servers, srv)
+	}
+	s.stateMu.Unlock()
+}
+
+func (s *Server) handleExtraListenerFailure(configuredAddr string) bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.stopping {
+		return false
+	}
+	if configuredAddr != "" {
+		delete(s.extraBound, configuredAddr)
+		delete(s.lastExtraRebindErrors, configuredAddr)
+	}
+	return true
+}
+
+func (s *Server) runExtraRebindLoop(ctx context.Context, stop <-chan struct{}, serveWG *sync.WaitGroup) {
+	interval := s.extraRebindInterval
+	if interval <= 0 {
+		interval = defaultExtraAddrRebindInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
+		s.rebindExtraAddrs(serveWG)
+	}
+}
+
+func (s *Server) rebindExtraAddrs(serveWG *sync.WaitGroup) {
+	addrs := s.addrs
+	if len(addrs) <= 1 {
+		return
+	}
+	allBound := true
+	s.stateMu.Lock()
+	if s.stopping {
+		s.stateMu.Unlock()
+		return
+	}
+	for _, addr := range addrs[1:] {
+		if !s.extraBound[addr] {
+			allBound = false
+			break
+		}
+	}
+	s.stateMu.Unlock()
+	if allBound {
+		return
+	}
+	for _, addr := range addrs[1:] {
+		s.stateMu.Lock()
+		if s.stopping {
+			s.stateMu.Unlock()
+			return
+		}
+		if s.extraBound[addr] {
+			s.stateMu.Unlock()
+			continue
+		}
+		s.stateMu.Unlock()
+		ln, err := s.listen("tcp", addr)
+		if err != nil {
+			s.recordExtraRebindError(addr, err)
+			continue
+		}
+		s.activateExtraListener(ln, addr, serveWG)
+	}
+}
+
+func (s *Server) recordExtraRebindError(addr string, err error) {
+	errText := err.Error()
+	s.stateMu.Lock()
+	if s.stopping {
+		s.stateMu.Unlock()
+		return
+	}
+	if s.lastExtraRebindErrors == nil {
+		s.lastExtraRebindErrors = make(map[string]string)
+	}
+	previous, seen := s.lastExtraRebindErrors[addr]
+	s.lastExtraRebindErrors[addr] = errText
+	shouldLog := !errors.Is(err, syscall.EADDRNOTAVAIL) && (!seen || previous != errText)
+	s.stateMu.Unlock()
+	if shouldLog {
+		log.Printf("[mobile] rebind extra addr %s failed: %v", addr, err)
+	}
+}
+
+func (s *Server) activateExtraListener(ln net.Listener, addr string, serveWG *sync.WaitGroup) {
+	s.stateMu.Lock()
+	if s.stopping {
+		s.stateMu.Unlock()
+		_ = ln.Close()
+		return
+	}
+	srv := s.newHTTPServer()
+	if s.servers == nil {
+		s.servers = make(map[*http.Server]struct{})
+	}
+	s.servers[srv] = struct{}{}
+	if s.extraBound == nil {
+		s.extraBound = make(map[string]bool)
+	}
+	s.extraBound[addr] = true
+	delete(s.lastExtraRebindErrors, addr)
+	serveWG.Add(1)
+	s.stateMu.Unlock()
+	log.Printf("[mobile] listening on newly available extra addr %s", addr)
+	go s.serveListener(srv, ln, true, addr, serveWG, nil, nil)
 }
 
 func (s *Server) newHTTPServer() *http.Server {
