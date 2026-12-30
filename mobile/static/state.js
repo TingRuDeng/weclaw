@@ -340,16 +340,11 @@ export function groupInboxByProject(
     if (left.isOther !== right.isOther) {
       return left.isOther ? 1 : -1;
     }
-    const leftPending = left.pendingCount > 0 ? 1 : 0;
-    const rightPending = right.pendingCount > 0 ? 1 : 0;
-    if (leftPending !== rightPending) {
-      return rightPending - leftPending;
+    const labelDelta = left.label.localeCompare(right.label);
+    if (labelDelta !== 0) {
+      return labelDelta;
     }
-    const timeDelta = right.latestUpdatedAt - left.latestUpdatedAt;
-    if (timeDelta !== 0) {
-      return timeDelta;
-    }
-    return left.label.localeCompare(right.label);
+    return left.key.localeCompare(right.key);
   });
   return projects;
 }

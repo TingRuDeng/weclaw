@@ -1793,17 +1793,19 @@ test("桥接解析、状态纯函数与 XSS 安全渲染回归", () => {
     ],
     { kind: "antigravity", activeSessionKey: "antigravity/a2" },
   );
-  assert.deepEqual(groupedByProject.map((project) => project.key), ["weclaw", "other", "__other__"]);
-  const weclawGroup = groupedByProject[0];
+  assert.deepEqual(groupedByProject.map((project) => project.key), ["other", "weclaw", "__other__"]);
+  const weclawGroup = groupedByProject.find((project) => project.key === "weclaw");
   assert.deepEqual(weclawGroup.items.map((item) => item.id), ["a3", "a2", "a1"]);
   assert.equal(weclawGroup.pendingCount, 1);
   assert.equal(weclawGroup.runningCount, 1);
   assert.equal(weclawGroup.latestUpdatedAt, 2000000 * 1000);
   assert.equal(weclawGroup.containsActive, true);
-  assert.deepEqual(groupedByProject[1].items.map((item) => item.id), ["a6", "a5"]);
-  assert.equal(groupedByProject[2].isOther, true);
-  assert.equal(groupedByProject[2].label, "其他会话");
-  assert.deepEqual(groupedByProject[2].items.map((item) => item.id), ["a4"]);
+  const otherProjectGroup = groupedByProject.find((project) => project.key === "other");
+  assert.deepEqual(otherProjectGroup.items.map((item) => item.id), ["a6", "a5"]);
+  const otherSessionsGroup = groupedByProject.at(-1);
+  assert.equal(otherSessionsGroup.isOther, true);
+  assert.equal(otherSessionsGroup.label, "其他会话");
+  assert.deepEqual(otherSessionsGroup.items.map((item) => item.id), ["a4"]);
   assert.deepEqual(
     groupInboxByProject(
       [
@@ -3653,7 +3655,7 @@ test("侧边栏双源隔离：同名项目不混排，跨 Tab 保留待处理角
   );
 });
 
-test("侧边栏项目排序与默认展开：待处理置顶、当前项目常显、前 2 展开、其他会话垫底", async (t) => {
+test("侧边栏项目按名称稳定排序与默认展开：当前项目常显、前 2 展开、其他会话垫底", async (t) => {
   let inboxPayload = { sources: {}, items: [] };
   const fetchHandler = async (request) => {
     if (request.url === "/mobile/v1/session" && request.method === "GET") {
@@ -3754,7 +3756,7 @@ test("侧边栏项目排序与默认展开：待处理置顶、当前项目常�
   await flush();
   assert.deepEqual(
     projectHeaders().map((node) => node.getAttribute("data-project-key")),
-    ["pending-app", "new-1", "new-2", "active-app", "__other__"],
+    ["active-app", "new-1", "new-2", "pending-app", "__other__"],
   );
   assert.equal(headerByKey("pending-app").getAttribute("aria-expanded"), "true");
   assert.match(headerByKey("pending-app").textContent, /待处理 1/);
@@ -3773,6 +3775,199 @@ test("侧边栏项目排序与默认展开：待处理置顶、当前项目常�
   assert.ok(activeItem);
   assert.ok(hasClass(activeItem, "active"));
   assert.equal(activeItem.getAttribute("aria-current"), "page");
+});
+
+test("侧边栏并发 SSE 刷新：项目按名称稳定排序、手动折叠展开不闪烁且项目内保持优先级", async (t) => {
+  const fetchHandler = async (request) => {
+    if (request.url === "/mobile/v1/session" && request.method === "GET") {
+      return jsonResponse(200, {
+        device: { id: "dev-1", name: "iPhone", client_type: "web" },
+        csrfToken: "csrf-session",
+        capabilities: { send: true, interrupt: true, respond: true },
+        features: { aiRuns: false },
+      });
+    }
+    return jsonResponse(500, { error: { code: "unexpected", message: request.url } });
+  };
+  const env = mountApp({ fetchHandler });
+  t.after(() => env.app.dispose());
+  await env.ready;
+  await flush();
+  const inboxStream = env.EventSource.latest();
+  inboxStream.emit("snapshot", { sources: {}, items: [] });
+  await flush();
+
+  const now = Date.now();
+  const makeItem = (id, title, workspace, offsetMs, extra = {}) => ({
+    kind: "antigravity",
+    id,
+    title,
+    state: "running",
+    attention: "none",
+    workspace,
+    updatedAt: new Date(now - offsetMs).toISOString(),
+    ...extra,
+  });
+  const projectKeys = () =>
+    findAll(env.root, (node) => hasClass(node, "project-group")).map((node) =>
+      node.getAttribute("data-project-key"),
+    );
+  const groupByKey = (key) =>
+    find(
+      env.root,
+      (node) => hasClass(node, "project-group") && node.getAttribute("data-project-key") === key,
+    );
+  const headerByKey = (key) =>
+    find(
+      groupByKey(key),
+      (node) => node.getAttribute("data-action") === "toggle-project",
+    );
+  const itemIdsByKey = (key) =>
+    findAll(
+      groupByKey(key),
+      (node) => node.tagName === "BUTTON" && hasClass(node, "inbox-item"),
+    ).map((node) => node.getAttribute("data-id"));
+  const pendingBadgeText = (key) => {
+    const badge = find(groupByKey(key), (node) => hasClass(node, "project-pending-badge"));
+    return badge ? badge.textContent.trim() : "";
+  };
+  const statusDot = (key) =>
+    find(groupByKey(key), (node) => hasClass(node, "project-status-dot"));
+
+  const initialItems = [
+    makeItem("alpha-1", "Alpha 会话", "/r/alpha", 40000),
+    makeItem("beta-1", "Beta 会话", "/r/beta", 20000),
+    makeItem("gamma-running", "Gamma 运行", "/r/gamma", 10000),
+    makeItem("gamma-idle-new", "Gamma 最近", "/r/gamma", 30000, { state: "idle" }),
+    makeItem("gamma-idle-old", "Gamma 较早", "/r/gamma", 70000, { state: "idle" }),
+    makeItem("other-1", "其他会话", "", 60000),
+  ];
+  inboxStream.emit("inbox.updated", { sources: {}, items: initialItems });
+  await flush();
+
+  assert.deepEqual(projectKeys(), ["alpha", "beta", "gamma", "__other__"]);
+  assert.equal(headerByKey("alpha").getAttribute("aria-expanded"), "true");
+  assert.equal(headerByKey("beta").getAttribute("aria-expanded"), "true");
+  assert.equal(headerByKey("gamma").getAttribute("aria-expanded"), "false");
+  assert.equal(headerByKey("__other__").getAttribute("aria-expanded"), "false");
+
+  // 手动折叠 alpha、手动展开 gamma，后续刷新应保持这些状态。
+  headerByKey("alpha").click();
+  headerByKey("gamma").click();
+  await flush();
+  assert.deepEqual(env.app.getState().sidebarProjectExpanded, {
+    "antigravity:alpha": false,
+    "antigravity:gamma": true,
+  });
+  assert.equal(headerByKey("alpha").getAttribute("aria-expanded"), "false");
+  assert.equal(headerByKey("gamma").getAttribute("aria-expanded"), "true");
+  assert.deepEqual(itemIdsByKey("gamma"), [
+    "gamma-running",
+    "gamma-idle-new",
+    "gamma-idle-old",
+  ]);
+
+  const assertStableLayout = () => {
+    assert.deepEqual(projectKeys(), ["alpha", "beta", "gamma", "__other__"]);
+    assert.deepEqual(env.app.getState().sidebarProjectExpanded, {
+      "antigravity:alpha": false,
+      "antigravity:gamma": true,
+    });
+    assert.equal(headerByKey("alpha").getAttribute("aria-expanded"), "false");
+    assert.equal(headerByKey("beta").getAttribute("aria-expanded"), "true");
+    assert.equal(headerByKey("gamma").getAttribute("aria-expanded"), "true");
+    assert.equal(headerByKey("__other__").getAttribute("aria-expanded"), "false");
+  };
+  const emitInboxUpdate = async (items) => {
+    inboxStream.emit("inbox.updated", { sources: {}, items });
+    await flush();
+    assertStableLayout();
+  };
+  const gammaItems = (offsets = {}) => [
+    makeItem("gamma-pending", "Gamma 待审批", "/r/gamma", offsets.pending ?? 5000, {
+      attention: offsets.pendingAttention ?? "approval",
+    }),
+    makeItem("gamma-running", "Gamma 运行", "/r/gamma", offsets.running ?? 10000),
+    makeItem("gamma-idle-new", "Gamma 最近", "/r/gamma", offsets.idleNew ?? 30000, {
+      state: "idle",
+    }),
+    makeItem("gamma-idle-old", "Gamma 较早", "/r/gamma", offsets.idleOld ?? 70000, {
+      state: "idle",
+    }),
+  ];
+
+  // beta 成为最新且出现待处理；gamma 也出现待处理，项目内按 待处理→运行中→最近更新 排列。
+  await emitInboxUpdate([
+    makeItem("alpha-1", "Alpha 会话", "/r/alpha", 80000),
+    makeItem("beta-1", "Beta 会话", "/r/beta", 1000, { attention: "approval" }),
+    ...gammaItems(),
+    makeItem("other-1", "其他会话", "", 60000),
+  ]);
+  assert.equal(pendingBadgeText("beta"), "待处理 1");
+  assert.equal(pendingBadgeText("gamma"), "待处理 1");
+  assert.ok(find(groupByKey("gamma"), (node) => hasClass(node, "pulse-dot")));
+  assert.match(statusDot("alpha").className, /\brunning\b/);
+  assert.equal(pendingBadgeText("alpha"), "");
+  assert.deepEqual(itemIdsByKey("gamma"), [
+    "gamma-pending",
+    "gamma-running",
+    "gamma-idle-new",
+    "gamma-idle-old",
+  ]);
+
+  // gamma 成为最新且待处理消除；手动折叠/展开状态保持不变。
+  await emitInboxUpdate([
+    makeItem("alpha-1", "Alpha 会话", "/r/alpha", 80000),
+    makeItem("beta-1", "Beta 会话", "/r/beta", 40000),
+    ...gammaItems({ pending: 60000, pendingAttention: "none", running: 500, idleNew: 9000 }),
+    makeItem("other-1", "其他会话", "", 1000),
+  ]);
+  assert.equal(pendingBadgeText("beta"), "");
+  assert.equal(pendingBadgeText("gamma"), "");
+  assert.ok(find(groupByKey("beta"), (node) => hasClass(node, "pulse-dot")));
+  assert.ok(find(groupByKey("gamma"), (node) => hasClass(node, "pulse-dot")));
+  assert.deepEqual(itemIdsByKey("gamma"), [
+    "gamma-running",
+    "gamma-pending",
+    "gamma-idle-new",
+    "gamma-idle-old",
+  ]);
+
+  // alpha 成为最新并出现待处理：手动折叠保持，折叠状态圆点同步为 pending。
+  await emitInboxUpdate([
+    makeItem("alpha-1", "Alpha 会话", "/r/alpha", 100, { attention: "approval" }),
+    makeItem("beta-1", "Beta 会话", "/r/beta", 60000),
+    ...gammaItems({
+      pending: 50000,
+      pendingAttention: "none",
+      running: 7000,
+      idleNew: 90000,
+      idleOld: 95000,
+    }),
+    makeItem("other-1", "其他会话", "", 8000),
+  ]);
+  assert.equal(pendingBadgeText("alpha"), "");
+  assert.match(statusDot("alpha").className, /\bpending\b/);
+  assert.equal(pendingBadgeText("beta"), "");
+  assert.equal(pendingBadgeText("gamma"), "");
+
+  // 其他会话成为最新仍置底；alpha 待处理消除后折叠圆点恢复运行中。
+  await emitInboxUpdate([
+    makeItem("alpha-1", "Alpha 会话", "/r/alpha", 1000),
+    makeItem("beta-1", "Beta 会话", "/r/beta", 2000),
+    ...gammaItems({
+      pending: 5000,
+      pendingAttention: "none",
+      running: 3000,
+      idleNew: 9000,
+      idleOld: 10000,
+    }),
+    makeItem("other-1", "其他会话", "", 1),
+  ]);
+  assert.equal(pendingBadgeText("alpha"), "");
+  assert.match(statusDot("alpha").className, /\brunning\b/);
+  assert.deepEqual(projectKeys(), ["alpha", "beta", "gamma", "__other__"]);
+  assert.match(statusDot("__other__").className, /\brunning\b/);
 });
 
 test("项目折叠记忆、单项目超 5 条展开、搜索自动展开、活跃第 6 条全显与登出重置", async (t) => {
