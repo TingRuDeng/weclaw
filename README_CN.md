@@ -440,6 +440,8 @@ weclaw doctor
 }
 ```
 
+`auto_bind_private_ips` 默认为 `false`。开启后要求同时设置 `allow_insecure_http: true` 且 `public_origin` 使用 `http://`；服务启动时与运行中按主 listener 的实际监听端口，自动扫描并绑定本机活跃私网 IPv4（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`100.64.0.0/10`），排除回环、未指定、多播、`169.254.0.0/16` 和 `198.18.0.0/15`。动态地址变化时会增删对应 `IP:port` listener，并同步更新请求 `Host`、`Origin` 与 `X-Forwarded-*` 允许列表；`addr`/`extra_addrs` 中同端口的静态地址始终优先。只有当前成功绑定的动态 Origin 会进入 `weclaw mobile pair` 二维码的 `origins` 候选列表，运行态变化不写回 `config.json`。
+
 配对与设备管理（服务运行时在电脑上执行）：
 
 ```bash

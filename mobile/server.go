@@ -11,7 +11,10 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -30,6 +33,7 @@ const (
 	mobileMessageTimeout    = 30 * time.Second
 
 	defaultExtraAddrRebindInterval = 10 * time.Second
+	dynamicServerShutdownTimeout   = 2 * time.Second
 )
 
 // RunsClient 是手机端只读协作大盘所需的窄接口。
@@ -82,6 +86,7 @@ type Server struct {
 	pairThrottle   *auththrottle.Throttle
 
 	listenFn            func(network, address string) (net.Listener, error)
+	listPrivateIPsFn    func() ([]netip.Addr, error)
 	extraRebindInterval time.Duration
 
 	stateMu               sync.Mutex
@@ -89,7 +94,11 @@ type Server struct {
 	servers               map[*http.Server]struct{}
 	extraBound            map[string]bool
 	lastExtraRebindErrors map[string]string
+	lastDynamicScanError  string
 	listenerBindings      []listenerBinding
+	dynamicBindings       map[string]*dynamicBinding
+	dynamicOrigins        map[string]*url.URL
+	dynamicPort           string
 
 	hub             *sseHub
 	onRevokeCancel  func()
@@ -102,6 +111,15 @@ type listenerBinding struct {
 	listener       net.Listener
 	configuredAddr string
 	extra          bool
+	dynamic        bool
+}
+
+// dynamicBinding 记录成功绑定的动态私网 listener 及其当前 server 实例。
+type dynamicBinding struct {
+	addr     string
+	origin   string
+	listener net.Listener
+	server   *http.Server
 }
 
 // NewServer 构造手机控制面服务，并在同一设备存储上注册吊销事件。
@@ -115,7 +133,10 @@ func NewServer(cfg config.MobileConfig, control *messaging.ControlFacade, option
 		addr: normalized.Addr, addrs: normalized.AllAddrs(),
 		pairThrottle: auththrottle.New(), hub: newSSEHub(),
 		listenFn:            net.Listen,
+		listPrivateIPsFn:    listActivePrivateIPv4,
 		extraRebindInterval: defaultExtraAddrRebindInterval,
+		dynamicBindings:     make(map[string]*dynamicBinding),
+		dynamicOrigins:      make(map[string]*url.URL),
 	}
 	for _, rawOrigin := range normalized.AllOrigins() {
 		parsed, err := url.Parse(rawOrigin)
@@ -194,7 +215,12 @@ func (s *Server) ListenAll() ([]net.Listener, error) {
 			s.stateMu.Lock()
 			s.listenerBindings = nil
 			s.extraBound = nil
+			s.dynamicBindings = nil
+			s.dynamicOrigins = nil
 			s.stateMu.Unlock()
+			if s.manager != nil {
+				s.manager.SetDynamicOrigins(nil)
+			}
 			if index == 0 {
 				return nil, err
 			}
@@ -211,7 +237,77 @@ func (s *Server) ListenAll() ([]net.Listener, error) {
 			s.extraBound[binding.configuredAddr] = true
 		}
 	}
+	s.dynamicBindings = make(map[string]*dynamicBinding)
+	s.dynamicOrigins = make(map[string]*url.URL)
+	s.lastDynamicScanError = ""
 	s.stateMu.Unlock()
+	if s.manager != nil {
+		s.manager.SetDynamicOrigins(nil)
+	}
+	if s.cfg.AutoBindPrivateIPs {
+		port, portErr := listenerPort(listeners[0])
+		if portErr != nil {
+			log.Printf("[mobile] cannot determine dynamic bind port: %v", portErr)
+		} else {
+			s.stateMu.Lock()
+			s.dynamicPort = port
+			staticAddrs := s.staticDynamicAddrSetLocked()
+			s.stateMu.Unlock()
+			ips, scanErr := s.listPrivateIPs()
+			if scanErr != nil {
+				s.recordDynamicScanError(scanErr)
+			} else {
+				s.stateMu.Lock()
+				s.lastDynamicScanError = ""
+				s.stateMu.Unlock()
+				for _, ip := range ips {
+					addr := net.JoinHostPort(ip.Unmap().String(), port)
+					if key := canonicalAddrKey(addr); key != "" && staticAddrs[key] {
+						continue
+					}
+					ln, bindErr := s.listen("tcp", addr)
+					if bindErr != nil {
+						log.Printf("[mobile] skipping private addr %s: %v", addr, bindErr)
+						continue
+					}
+					origin, parsed, originErr := dynamicOriginForAddr(addr)
+					if originErr != nil {
+						_ = ln.Close()
+						log.Printf("[mobile] skipping private addr %s: %v", addr, originErr)
+						continue
+					}
+					s.stateMu.Lock()
+					if s.stopping {
+						s.stateMu.Unlock()
+						_ = ln.Close()
+						continue
+					}
+					if s.dynamicBindings == nil {
+						s.dynamicBindings = make(map[string]*dynamicBinding)
+					}
+					if s.dynamicOrigins == nil {
+						s.dynamicOrigins = make(map[string]*url.URL)
+					}
+					if _, exists := s.dynamicBindings[addr]; exists {
+						s.stateMu.Unlock()
+						_ = ln.Close()
+						continue
+					}
+					s.dynamicBindings[addr] = &dynamicBinding{
+						addr: addr, origin: origin, listener: ln,
+					}
+					s.dynamicOrigins[origin] = parsed
+					s.listenerBindings = append(s.listenerBindings, listenerBinding{
+						listener: ln, configuredAddr: addr, dynamic: true,
+					})
+					s.refreshDynamicOriginsLocked()
+					s.stateMu.Unlock()
+					listeners = append(listeners, ln)
+					log.Printf("[mobile] listening on private addr %s", addr)
+				}
+			}
+		}
+	}
 	return listeners, nil
 }
 
@@ -261,6 +357,7 @@ func (s *Server) ServeAll(ctx context.Context, listeners []net.Listener) error {
 		listener       net.Listener
 		server         *http.Server
 		extra          bool
+		dynamic        bool
 		configuredAddr string
 	}
 	s.stateMu.Lock()
@@ -269,6 +366,13 @@ func (s *Server) ServeAll(ctx context.Context, listeners []net.Listener) error {
 	s.servers = make(map[*http.Server]struct{}, len(listeners))
 	s.extraBound = make(map[string]bool)
 	s.lastExtraRebindErrors = make(map[string]string)
+	s.lastDynamicScanError = ""
+	if s.dynamicBindings == nil {
+		s.dynamicBindings = make(map[string]*dynamicBinding)
+	}
+	if s.dynamicOrigins == nil {
+		s.dynamicOrigins = make(map[string]*url.URL)
+	}
 	plans := make([]listenerPlan, len(listeners))
 	usedConfiguredAddrs := make(map[string]bool)
 	for index, ln := range listeners {
@@ -278,7 +382,13 @@ func (s *Server) ServeAll(ctx context.Context, listeners []net.Listener) error {
 			if binding.listener == ln {
 				matched = true
 				plan.extra = binding.extra
+				plan.dynamic = binding.dynamic
 				plan.configuredAddr = binding.configuredAddr
+				if binding.dynamic {
+					if dynamic := s.dynamicBindings[binding.configuredAddr]; dynamic != nil && dynamic.listener == ln {
+						dynamic.server = plan.server
+					}
+				}
 				break
 			}
 		}
@@ -302,6 +412,16 @@ func (s *Server) ServeAll(ctx context.Context, listeners []net.Listener) error {
 		}
 		plans[index] = plan
 		s.servers[plan.server] = struct{}{}
+	}
+	mainListener := listeners[0]
+	for _, plan := range plans {
+		if !plan.extra && !plan.dynamic {
+			mainListener = plan.listener
+			break
+		}
+	}
+	if port, err := listenerPort(mainListener); err == nil {
+		s.dynamicPort = port
 	}
 	s.stateMu.Unlock()
 
@@ -334,14 +454,31 @@ func (s *Server) ServeAll(ctx context.Context, listeners []net.Listener) error {
 				}(srv)
 			}
 			wg.Wait()
+			s.stateMu.Lock()
+			s.dynamicBindings = nil
+			s.dynamicOrigins = nil
+			if len(s.listenerBindings) > 0 {
+				filtered := make([]listenerBinding, 0, len(s.listenerBindings))
+				for _, binding := range s.listenerBindings {
+					if binding.dynamic {
+						continue
+					}
+					filtered = append(filtered, binding)
+				}
+				s.listenerBindings = filtered
+			}
+			s.stateMu.Unlock()
+			if s.manager != nil {
+				s.manager.SetDynamicOrigins(nil)
+			}
 		})
 	}
 	for _, plan := range plans {
 		log.Printf("[mobile] listening on %s", plan.listener.Addr().String())
-		go s.serveListener(plan.server, plan.listener, plan.extra, plan.configuredAddr, &serveWG, errCh, shutdown)
+		go s.serveListener(plan.server, plan.listener, plan.extra, plan.configuredAddr, plan.dynamic, &serveWG, errCh, shutdown)
 	}
 	var rebindWG sync.WaitGroup
-	if len(s.addrs) > 1 {
+	if len(s.addrs) > 1 || s.cfg.AutoBindPrivateIPs {
 		rebindWG.Add(1)
 		go func() {
 			defer rebindWG.Done()
@@ -376,6 +513,7 @@ func (s *Server) serveListener(
 	ln net.Listener,
 	extra bool,
 	configuredAddr string,
+	dynamic bool,
 	serveWG *sync.WaitGroup,
 	errCh chan<- error,
 	shutdown func(),
@@ -383,13 +521,23 @@ func (s *Server) serveListener(
 	defer serveWG.Done()
 	err := srv.Serve(ln)
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
-		if extra {
+		if dynamic {
+			if s.handleDynamicListenerFailure(configuredAddr, srv, ln) {
+				// Serve 已退出但已建立的 keep-alive/SSE 连接仍挂在旧 server 上，必须立即回收。
+				_ = srv.Close()
+				log.Printf("[mobile] dynamic listener %s stopped: %v; will retry when available", configuredAddr, err)
+			}
+		} else if extra {
 			if s.handleExtraListenerFailure(configuredAddr) {
 				log.Printf("[mobile] extra listener %s stopped: %v; will retry when available", configuredAddr, err)
 			}
 		} else {
-			errCh <- err
-			shutdown()
+			if errCh != nil {
+				errCh <- err
+			}
+			if shutdown != nil {
+				shutdown()
+			}
 		}
 	}
 	s.stateMu.Lock()
@@ -428,6 +576,9 @@ func (s *Server) runExtraRebindLoop(ctx context.Context, stop <-chan struct{}, s
 		case <-ticker.C:
 		}
 		s.rebindExtraAddrs(serveWG)
+		if s.cfg.AutoBindPrivateIPs {
+			s.syncDynamicAddrs(serveWG)
+		}
 	}
 }
 
@@ -511,7 +662,275 @@ func (s *Server) activateExtraListener(ln net.Listener, addr string, serveWG *sy
 	serveWG.Add(1)
 	s.stateMu.Unlock()
 	log.Printf("[mobile] listening on newly available extra addr %s", addr)
-	go s.serveListener(srv, ln, true, addr, serveWG, nil, nil)
+	go s.serveListener(srv, ln, true, addr, false, serveWG, nil, nil)
+}
+
+func (s *Server) listPrivateIPs() ([]netip.Addr, error) {
+	listFn := s.listPrivateIPsFn
+	if listFn == nil {
+		listFn = listActivePrivateIPv4
+	}
+	return listFn()
+}
+
+func (s *Server) staticDynamicAddrSetLocked() map[string]bool {
+	staticAddrs := make(map[string]bool)
+	for _, raw := range s.addrs {
+		if key := canonicalAddrKey(raw); key != "" {
+			staticAddrs[key] = true
+		}
+	}
+	for _, binding := range s.listenerBindings {
+		if binding.dynamic || binding.listener == nil {
+			continue
+		}
+		if key := canonicalAddrKey(binding.listener.Addr().String()); key != "" {
+			staticAddrs[key] = true
+		}
+	}
+	return staticAddrs
+}
+
+func (s *Server) recordDynamicScanError(err error) {
+	errText := err.Error()
+	s.stateMu.Lock()
+	if s.stopping || s.lastDynamicScanError == errText {
+		s.stateMu.Unlock()
+		return
+	}
+	s.lastDynamicScanError = errText
+	s.stateMu.Unlock()
+	log.Printf("[mobile] scan private IPv4 addrs failed: %v", err)
+}
+
+func (s *Server) syncDynamicAddrs(serveWG *sync.WaitGroup) {
+	if !s.cfg.AutoBindPrivateIPs || serveWG == nil {
+		return
+	}
+	s.stateMu.Lock()
+	if s.stopping {
+		s.stateMu.Unlock()
+		return
+	}
+	port := s.dynamicPort
+	staticAddrs := s.staticDynamicAddrSetLocked()
+	s.stateMu.Unlock()
+	if port == "" {
+		return
+	}
+	ips, err := s.listPrivateIPs()
+	if err != nil {
+		s.recordDynamicScanError(err)
+		return
+	}
+	s.stateMu.Lock()
+	if s.stopping {
+		s.stateMu.Unlock()
+		return
+	}
+	s.lastDynamicScanError = ""
+	desired := make(map[string]string, len(ips))
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if !ip.IsValid() || !ip.Is4() {
+			continue
+		}
+		addr := net.JoinHostPort(ip.String(), port)
+		if key := canonicalAddrKey(addr); key != "" && staticAddrs[key] {
+			continue
+		}
+		origin, _, originErr := dynamicOriginForAddr(addr)
+		if originErr != nil {
+			continue
+		}
+		desired[addr] = origin
+	}
+	var retireBindings []*dynamicBinding
+	var retireServers []*http.Server
+	changed := false
+	for addr, binding := range s.dynamicBindings {
+		if _, keep := desired[addr]; keep {
+			continue
+		}
+		delete(s.dynamicBindings, addr)
+		changed = true
+		if binding == nil {
+			continue
+		}
+		delete(s.dynamicOrigins, binding.origin)
+		s.removeDynamicListenerBindingLocked(binding.listener)
+		retireBindings = append(retireBindings, binding)
+		if binding.server != nil {
+			retireServers = append(retireServers, binding.server)
+			serveWG.Add(1)
+		}
+	}
+	if changed {
+		s.refreshDynamicOriginsLocked()
+	}
+	addAddrs := make([]string, 0, len(desired))
+	for addr := range desired {
+		if _, exists := s.dynamicBindings[addr]; !exists {
+			addAddrs = append(addAddrs, addr)
+		}
+	}
+	sort.Strings(addAddrs)
+	s.stateMu.Unlock()
+
+	for _, binding := range retireBindings {
+		if binding.listener != nil {
+			_ = binding.listener.Close()
+		}
+	}
+	for _, srv := range retireServers {
+		go s.shutdownRetiredDynamicServer(srv, serveWG)
+	}
+	for _, addr := range addAddrs {
+		s.stateMu.Lock()
+		if s.stopping {
+			s.stateMu.Unlock()
+			return
+		}
+		if _, exists := s.dynamicBindings[addr]; exists {
+			s.stateMu.Unlock()
+			continue
+		}
+		s.stateMu.Unlock()
+		ln, bindErr := s.listen("tcp", addr)
+		if bindErr != nil {
+			log.Printf("[mobile] bind private addr %s failed: %v", addr, bindErr)
+			continue
+		}
+		origin, parsed, originErr := dynamicOriginForAddr(addr)
+		if originErr != nil {
+			_ = ln.Close()
+			continue
+		}
+		s.stateMu.Lock()
+		if s.stopping {
+			s.stateMu.Unlock()
+			_ = ln.Close()
+			continue
+		}
+		if _, exists := s.dynamicBindings[addr]; exists {
+			s.stateMu.Unlock()
+			_ = ln.Close()
+			continue
+		}
+		if s.dynamicBindings == nil {
+			s.dynamicBindings = make(map[string]*dynamicBinding)
+		}
+		if s.dynamicOrigins == nil {
+			s.dynamicOrigins = make(map[string]*url.URL)
+		}
+		srv := s.newHTTPServer()
+		s.dynamicBindings[addr] = &dynamicBinding{
+			addr: addr, origin: origin, listener: ln, server: srv,
+		}
+		s.dynamicOrigins[origin] = parsed
+		s.listenerBindings = append(s.listenerBindings, listenerBinding{
+			listener: ln, configuredAddr: addr, dynamic: true,
+		})
+		if s.servers == nil {
+			s.servers = make(map[*http.Server]struct{})
+		}
+		s.servers[srv] = struct{}{}
+		s.refreshDynamicOriginsLocked()
+		serveWG.Add(1)
+		s.stateMu.Unlock()
+		log.Printf("[mobile] listening on newly available private addr %s", addr)
+		go s.serveListener(srv, ln, false, addr, true, serveWG, nil, nil)
+	}
+}
+
+func (s *Server) shutdownRetiredDynamicServer(srv *http.Server, serveWG *sync.WaitGroup) {
+	defer serveWG.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), dynamicServerShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		_ = srv.Close()
+	}
+}
+
+func (s *Server) handleDynamicListenerFailure(addr string, srv *http.Server, ln net.Listener) bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	binding := s.dynamicBindings[addr]
+	if binding == nil || binding.server != srv || binding.listener != ln {
+		return false
+	}
+	delete(s.dynamicBindings, addr)
+	delete(s.dynamicOrigins, binding.origin)
+	s.removeDynamicListenerBindingLocked(ln)
+	s.refreshDynamicOriginsLocked()
+	return true
+}
+
+func (s *Server) removeDynamicListenerBindingLocked(ln net.Listener) {
+	if ln == nil || len(s.listenerBindings) == 0 {
+		return
+	}
+	filtered := make([]listenerBinding, 0, len(s.listenerBindings))
+	for _, binding := range s.listenerBindings {
+		if binding.dynamic && binding.listener == ln {
+			continue
+		}
+		filtered = append(filtered, binding)
+	}
+	s.listenerBindings = filtered
+}
+
+func (s *Server) refreshDynamicOriginsLocked() {
+	if s.manager == nil {
+		return
+	}
+	if len(s.dynamicOrigins) == 0 {
+		s.manager.SetDynamicOrigins(nil)
+		return
+	}
+	origins := make([]string, 0, len(s.dynamicOrigins))
+	for origin := range s.dynamicOrigins {
+		origins = append(origins, origin)
+	}
+	sort.Strings(origins)
+	s.manager.SetDynamicOrigins(origins)
+}
+
+func listenerPort(ln net.Listener) (string, error) {
+	if ln == nil {
+		return "", fmt.Errorf("listener is nil")
+	}
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+		return strconv.Itoa(tcpAddr.Port), nil
+	}
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil || port == "" {
+		return "", fmt.Errorf("listener %q has no valid port", ln.Addr().String())
+	}
+	return port, nil
+}
+
+func canonicalAddrKey(raw string) string {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	host = strings.Trim(host, "[]")
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		host = ip.Unmap().String()
+	} else {
+		host = strings.ToLower(host)
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func dynamicOriginForAddr(addr string) (string, *url.URL, error) {
+	canonical := canonicalOriginString(&url.URL{Scheme: "http", Host: addr})
+	parsed, err := url.Parse(canonical)
+	if err != nil || parsed.Host == "" {
+		return "", nil, fmt.Errorf("invalid dynamic origin for %q", addr)
+	}
+	return canonical, parsed, nil
 }
 
 func (s *Server) newHTTPServer() *http.Server {
@@ -533,6 +952,57 @@ func (s *Server) Close() error {
 	if s.onRevokeCancel != nil {
 		s.onRevokeCancel()
 		s.onRevokeCancel = nil
+	}
+	s.stateMu.Lock()
+	s.stopping = true
+	var dynamicServers []*http.Server
+	var dynamicListeners []net.Listener
+	for addr, binding := range s.dynamicBindings {
+		if binding == nil {
+			delete(s.dynamicBindings, addr)
+			continue
+		}
+		delete(s.dynamicBindings, addr)
+		delete(s.dynamicOrigins, binding.origin)
+		if binding.server != nil {
+			dynamicServers = append(dynamicServers, binding.server)
+		} else if binding.listener != nil {
+			dynamicListeners = append(dynamicListeners, binding.listener)
+		}
+	}
+	s.dynamicBindings = nil
+	s.dynamicOrigins = nil
+	if len(s.listenerBindings) > 0 {
+		filtered := make([]listenerBinding, 0, len(s.listenerBindings))
+		for _, binding := range s.listenerBindings {
+			if binding.dynamic {
+				continue
+			}
+			filtered = append(filtered, binding)
+		}
+		s.listenerBindings = filtered
+	}
+	s.stateMu.Unlock()
+	if s.manager != nil {
+		s.manager.SetDynamicOrigins(nil)
+	}
+	for _, ln := range dynamicListeners {
+		_ = ln.Close()
+	}
+	if len(dynamicServers) > 0 {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		var wg sync.WaitGroup
+		for _, srv := range dynamicServers {
+			wg.Add(1)
+			go func(srv *http.Server) {
+				defer wg.Done()
+				if err := srv.Shutdown(shutdownCtx); err != nil {
+					_ = srv.Close()
+				}
+			}(srv)
+		}
+		wg.Wait()
+		cancel()
 	}
 	return nil
 }
@@ -661,15 +1131,32 @@ func (s *Server) validateRequestBoundary(r *http.Request) error {
 func (s *Server) matchedOriginForHost(r *http.Request) *url.URL {
 	host := strings.TrimSpace(r.Host)
 	for _, origin := range s.allowedOrigins {
-		if origin == nil {
-			continue
+		if originMatchesHost(origin, host) {
+			return origin
 		}
-		scheme := strings.ToLower(origin.Scheme)
-		if strings.EqualFold(stripDefaultPort(host, scheme), stripDefaultPort(origin.Host, scheme)) {
+	}
+	s.stateMu.Lock()
+	dynamicOrigins := make([]*url.URL, 0, len(s.dynamicOrigins))
+	for _, origin := range s.dynamicOrigins {
+		if origin != nil {
+			dynamicOrigins = append(dynamicOrigins, origin)
+		}
+	}
+	s.stateMu.Unlock()
+	for _, origin := range dynamicOrigins {
+		if originMatchesHost(origin, host) {
 			return origin
 		}
 	}
 	return nil
+}
+
+func originMatchesHost(origin *url.URL, host string) bool {
+	if origin == nil {
+		return false
+	}
+	scheme := strings.ToLower(origin.Scheme)
+	return strings.EqualFold(stripDefaultPort(host, scheme), stripDefaultPort(origin.Host, scheme))
 }
 
 func stripDefaultPort(host, scheme string) string {

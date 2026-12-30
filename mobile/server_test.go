@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strconv"
@@ -1617,4 +1618,763 @@ func TestHasExpectedOriginNormalizesDefaultPorts(t *testing.T) {
 	if f.server.hasExpectedOrigin(req) {
 		t.Fatal("hasExpectedOrigin() = true for cross-origin default port header")
 	}
+}
+
+type dynamicIPState struct {
+	mu        sync.Mutex
+	ips       []netip.Addr
+	err       error
+	scans     int
+	errorScan int
+}
+
+func (s *dynamicIPState) set(ips ...netip.Addr) {
+	s.mu.Lock()
+	s.ips = append([]netip.Addr(nil), ips...)
+	s.err = nil
+	s.mu.Unlock()
+}
+
+func (s *dynamicIPState) setErr(err error) {
+	s.mu.Lock()
+	s.err = err
+	s.mu.Unlock()
+}
+
+func (s *dynamicIPState) list() ([]netip.Addr, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.scans++
+	if s.err != nil {
+		s.errorScan++
+		return nil, s.err
+	}
+	return append([]netip.Addr(nil), s.ips...), nil
+}
+
+func (s *dynamicIPState) errorScans() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.errorScan
+}
+
+func waitForMobileCondition(t *testing.T, description string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if condition() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", description)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func dynamicBindingSnapshot(server *Server) map[string]*dynamicBinding {
+	server.stateMu.Lock()
+	defer server.stateMu.Unlock()
+	result := make(map[string]*dynamicBinding, len(server.dynamicBindings))
+	for addr, binding := range server.dynamicBindings {
+		result[addr] = binding
+	}
+	return result
+}
+
+func dynamicOriginSnapshot(server *Server) []string {
+	server.stateMu.Lock()
+	defer server.stateMu.Unlock()
+	origins := make([]string, 0, len(server.dynamicOrigins))
+	for origin := range server.dynamicOrigins {
+		origins = append(origins, origin)
+	}
+	return origins
+}
+
+func managerDynamicOriginSnapshot(manager *DeviceManager) []string {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	return append([]string(nil), manager.dynamicOrigins...)
+}
+
+func mobileRequestStatus(addr, host string, headers map[string]string) (int, error) {
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/mobile/v1/session", nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Host = host
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode, nil
+}
+
+func reserveLoopbackPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return port
+}
+
+func TestListenAllDynamicPrivateIPs(t *testing.T) {
+	t.Run("binds available and skips failed dynamic addr", func(t *testing.T) {
+		state := &dynamicIPState{}
+		state.set(netip.MustParseAddr("10.0.0.10"), netip.MustParseAddr("10.0.0.11"))
+		server := newMobileListenServer(t, config.MobileConfig{
+			Enabled: true, Addr: "127.0.0.1:0", PublicOrigin: "http://mobile.example.com",
+			AllowInsecureHTTP: true, AutoBindPrivateIPs: true,
+		})
+		server.listPrivateIPsFn = state.list
+		server.listenFn = func(network, address string) (net.Listener, error) {
+			switch {
+			case strings.HasPrefix(address, "10.0.0.11:"):
+				return nil, &net.OpError{Op: "listen", Net: "tcp", Err: syscall.EADDRNOTAVAIL}
+			case strings.HasPrefix(address, "10.0.0.10:"):
+				return net.Listen("tcp", "127.0.0.1:0")
+			default:
+				return net.Listen(network, address)
+			}
+		}
+		listeners, err := server.ListenAll()
+		if err != nil {
+			t.Fatalf("ListenAll() error = %v", err)
+		}
+		defer func() {
+			for _, ln := range listeners {
+				_ = ln.Close()
+			}
+		}()
+		if len(listeners) != 2 {
+			t.Fatalf("len(listeners) = %d, want 2", len(listeners))
+		}
+		port, err := listenerPort(listeners[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		dynamicAddr := net.JoinHostPort("10.0.0.10", port)
+		origin, _, err := dynamicOriginForAddr(dynamicAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bindings := dynamicBindingSnapshot(server)
+		if len(bindings) != 1 || bindings[dynamicAddr] == nil {
+			t.Fatalf("dynamicBindings = %#v, want only %s", bindings, dynamicAddr)
+		}
+		if origins := dynamicOriginSnapshot(server); len(origins) != 1 || origins[0] != origin {
+			t.Fatalf("dynamicOrigins = %#v, want [%s]", origins, origin)
+		}
+		if got := managerDynamicOriginSnapshot(server.manager); len(got) != 1 || got[0] != origin {
+			t.Fatalf("manager dynamic origins = %#v, want [%s]", got, origin)
+		}
+		server.stateMu.Lock()
+		dynamicBindingCount := 0
+		for _, binding := range server.listenerBindings {
+			if binding.dynamic {
+				dynamicBindingCount++
+			}
+		}
+		server.stateMu.Unlock()
+		if dynamicBindingCount != 1 {
+			t.Fatalf("dynamic listenerBindings = %d, want 1", dynamicBindingCount)
+		}
+	})
+
+	t.Run("static config addresses take priority", func(t *testing.T) {
+		port := reserveLoopbackPort(t)
+		portText := strconv.Itoa(port)
+		extraAddr := net.JoinHostPort("192.168.1.10", portText)
+		state := &dynamicIPState{}
+		state.set(netip.MustParseAddr("192.168.1.10"), netip.MustParseAddr("127.0.0.1"))
+		server := newMobileListenServer(t, config.MobileConfig{
+			Enabled: true, Addr: "127.0.0.1:" + portText,
+			ExtraAddrs:        []string{extraAddr},
+			PublicOrigin:      "http://mobile.example.com",
+			AllowInsecureHTTP: true, AutoBindPrivateIPs: true,
+		})
+		server.listPrivateIPsFn = state.list
+		server.listenFn = func(network, address string) (net.Listener, error) {
+			if address == extraAddr {
+				return net.Listen("tcp", "127.0.0.1:0")
+			}
+			return net.Listen(network, address)
+		}
+		listeners, err := server.ListenAll()
+		if err != nil {
+			t.Fatalf("ListenAll() error = %v", err)
+		}
+		defer func() {
+			for _, ln := range listeners {
+				_ = ln.Close()
+			}
+		}()
+		if len(listeners) != 2 {
+			t.Fatalf("len(listeners) = %d, want 2 static listeners", len(listeners))
+		}
+		if bindings := dynamicBindingSnapshot(server); len(bindings) != 0 {
+			t.Fatalf("dynamicBindings = %#v, want none for static addresses", bindings)
+		}
+		if origins := managerDynamicOriginSnapshot(server.manager); len(origins) != 0 {
+			t.Fatalf("manager dynamic origins = %#v, want none", origins)
+		}
+	})
+}
+
+func TestServeAllDynamicPrivateIPLifecycle(t *testing.T) {
+	state := &dynamicIPState{}
+	state.set(netip.MustParseAddr("10.0.0.5"))
+	server := newMobileListenServer(t, config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:0", PublicOrigin: "http://mobile.example.com",
+		AllowInsecureHTTP: true, AutoBindPrivateIPs: true,
+	})
+	server.listPrivateIPsFn = state.list
+	server.extraRebindInterval = 5 * time.Millisecond
+	server.listenFn = func(network, address string) (net.Listener, error) {
+		if strings.HasPrefix(address, "10.0.0.") {
+			return net.Listen("tcp", "127.0.0.1:0")
+		}
+		return net.Listen(network, address)
+	}
+	listeners, err := server.ListenAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+	}()
+	port, err := listenerPort(listeners[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr5 := net.JoinHostPort("10.0.0.5", port)
+	origin5, _, err := dynamicOriginForAddr(addr5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- server.ServeAll(ctx, listeners) }()
+
+	var lnAddr5 string
+	waitForMobileCondition(t, "dynamic 10.0.0.5 serving", func() bool {
+		bindings := dynamicBindingSnapshot(server)
+		binding := bindings[addr5]
+		if binding == nil || binding.listener == nil {
+			return false
+		}
+		lnAddr5 = binding.listener.Addr().String()
+		status, err := mobileRequestStatus(lnAddr5, addr5, nil)
+		return err == nil && status == http.StatusUnauthorized
+	})
+	if status, err := mobileRequestStatus(lnAddr5, addr5, map[string]string{"Origin": origin5}); err != nil || status != http.StatusUnauthorized {
+		t.Fatalf("dynamic matching origin status = %d err = %v, want 401", status, err)
+	}
+	if status, err := mobileRequestStatus(lnAddr5, addr5, map[string]string{"Origin": "http://evil.example.com"}); err != nil || status != http.StatusForbidden {
+		t.Fatalf("dynamic mismatched origin status = %d err = %v, want 403", status, err)
+	}
+	if status, err := mobileRequestStatus(lnAddr5, "mobile.example.com", map[string]string{"Origin": origin5}); err != nil || status != http.StatusForbidden {
+		t.Fatalf("dynamic origin against public host status = %d err = %v, want 403", status, err)
+	}
+	if status, err := mobileRequestStatus(lnAddr5, addr5, map[string]string{
+		"X-Forwarded-Host": addr5, "X-Forwarded-Proto": "http", "X-Forwarded-Port": port,
+	}); err != nil || status != http.StatusUnauthorized {
+		t.Fatalf("dynamic matching forwarded headers status = %d err = %v, want 401", status, err)
+	}
+	if status, err := mobileRequestStatus(lnAddr5, addr5, map[string]string{
+		"X-Forwarded-Host": addr5, "X-Forwarded-Proto": "http", "X-Forwarded-Port": "443",
+	}); err != nil || status != http.StatusForbidden {
+		t.Fatalf("dynamic mismatched forwarded port status = %d err = %v, want 403", status, err)
+	}
+
+	state.set(netip.MustParseAddr("10.0.0.5"), netip.MustParseAddr("10.0.0.6"))
+	addr6 := net.JoinHostPort("10.0.0.6", port)
+	origin6, _, err := dynamicOriginForAddr(addr6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lnAddr6 string
+	waitForMobileCondition(t, "dynamic 10.0.0.6 added", func() bool {
+		bindings := dynamicBindingSnapshot(server)
+		binding := bindings[addr6]
+		if binding == nil || binding.listener == nil {
+			return false
+		}
+		lnAddr6 = binding.listener.Addr().String()
+		status, err := mobileRequestStatus(lnAddr6, addr6, nil)
+		return err == nil && status == http.StatusUnauthorized
+	})
+	if origins := managerDynamicOriginSnapshot(server.manager); len(origins) != 2 ||
+		origins[0] != origin5 || origins[1] != origin6 {
+		t.Fatalf("manager dynamic origins = %#v, want [%s %s]", origins, origin5, origin6)
+	}
+
+	state.setErr(errors.New("interface snapshot failed"))
+	waitForMobileCondition(t, "scan error observed", func() bool {
+		return state.errorScans() > 0
+	})
+	if bindings := dynamicBindingSnapshot(server); len(bindings) != 2 {
+		t.Fatalf("dynamicBindings after scan error = %#v, want 2 retained", bindings)
+	}
+	if origins := managerDynamicOriginSnapshot(server.manager); len(origins) != 2 {
+		t.Fatalf("manager dynamic origins after scan error = %#v, want 2 retained", origins)
+	}
+	if status, err := mobileRequestStatus(lnAddr5, addr5, nil); err != nil || status != http.StatusUnauthorized {
+		t.Fatalf("retained dynamic listener status = %d err = %v, want 401", status, err)
+	}
+
+	oldBinding := dynamicBindingSnapshot(server)[addr5]
+	if oldBinding == nil || oldBinding.listener == nil {
+		t.Fatal("missing dynamic binding before removal")
+	}
+	state.set(netip.MustParseAddr("10.0.0.6"))
+	waitForMobileCondition(t, "dynamic 10.0.0.5 removed", func() bool {
+		bindings := dynamicBindingSnapshot(server)
+		_, has5 := bindings[addr5]
+		_, has6 := bindings[addr6]
+		return !has5 && has6
+	})
+	if origins := managerDynamicOriginSnapshot(server.manager); len(origins) != 1 || origins[0] != origin6 {
+		t.Fatalf("manager dynamic origins after removal = %#v, want [%s]", origins, origin6)
+	}
+	acceptErr := make(chan error, 1)
+	go func() {
+		_, err := oldBinding.listener.Accept()
+		acceptErr <- err
+	}()
+	select {
+	case err := <-acceptErr:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("removed dynamic listener Accept() error = %v, want net.ErrClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("removed dynamic listener was not closed")
+	}
+	if status, err := mobileRequestStatus(lnAddr6, addr5, map[string]string{"Origin": origin5}); err != nil || status != http.StatusForbidden {
+		t.Fatalf("removed dynamic origin status = %d err = %v, want 403", status, err)
+	}
+
+	state.set()
+	waitForMobileCondition(t, "all dynamic bindings removed", func() bool {
+		return len(dynamicBindingSnapshot(server)) == 0 &&
+			len(managerDynamicOriginSnapshot(server.manager)) == 0
+	})
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("ServeAll() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeAll() did not exit after context cancellation")
+	}
+	if origins := managerDynamicOriginSnapshot(server.manager); len(origins) != 0 {
+		t.Fatalf("manager dynamic origins after stop = %#v, want empty", origins)
+	}
+}
+
+func TestDynamicServeListenerAbnormalExitRemovesBinding(t *testing.T) {
+	state := &dynamicIPState{}
+	state.set(netip.MustParseAddr("10.0.0.7"))
+	server := newMobileListenServer(t, config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:0", PublicOrigin: "http://mobile.example.com",
+		AllowInsecureHTTP: true, AutoBindPrivateIPs: true,
+	})
+	handler := messaging.NewHandler(nil, nil)
+	facade := handler.ControlFacade()
+	t.Cleanup(facade.Close)
+	server.control = facade
+	server.listPrivateIPsFn = state.list
+	server.extraRebindInterval = 5 * time.Millisecond
+	server.listenFn = func(network, address string) (net.Listener, error) {
+		if strings.HasPrefix(address, "10.0.0.") {
+			return net.Listen("tcp", "127.0.0.1:0")
+		}
+		return net.Listen(network, address)
+	}
+	listeners, err := server.ListenAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+	}()
+	port, err := listenerPort(listeners[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr7 := net.JoinHostPort("10.0.0.7", port)
+	binding := dynamicBindingSnapshot(server)[addr7]
+	if binding == nil || binding.listener == nil {
+		t.Fatal("missing dynamic binding for 10.0.0.7")
+	}
+	state.setErr(errors.New("scan failed"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- server.ServeAll(ctx, listeners) }()
+	waitForMobileCondition(t, "dynamic 10.0.0.7 serving", func() bool {
+		status, err := mobileRequestStatus(binding.listener.Addr().String(), addr7, nil)
+		return err == nil && status == http.StatusUnauthorized
+	})
+	offer, err := server.manager.CreatePair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := server.manager.ConsumePair(PairCredentials{Secret: offer.Secret}, "native", "harmony", "Mate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseCtx, cancelSSE := context.WithCancel(context.Background())
+	defer cancelSSE()
+	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet,
+		"http://"+binding.listener.Addr().String()+"/mobile/v1/inbox/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseReq.Host = addr7
+	sseReq.Header.Set("Authorization", "Bearer "+session.DeviceToken)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("dynamic SSE status = %d, want 200", sseResp.StatusCode)
+	}
+	sseReader := bufio.NewReader(sseResp.Body)
+	if event := readSSEEvent(t, sseReader); event != "snapshot" {
+		t.Fatalf("dynamic SSE first event = %q, want snapshot", event)
+	}
+	if err := binding.listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitForMobileCondition(t, "abnormal dynamic listener cleanup", func() bool {
+		return len(dynamicBindingSnapshot(server)) == 0 &&
+			len(dynamicOriginSnapshot(server)) == 0 &&
+			len(managerDynamicOriginSnapshot(server.manager)) == 0
+	})
+	sseClosed := make(chan string, 1)
+	go func() {
+		if _, err := readSSEEventErr(sseReader); err != nil {
+			sseClosed <- "closed"
+			return
+		}
+		sseClosed <- "event"
+	}()
+	select {
+	case result := <-sseClosed:
+		if result != "closed" {
+			t.Fatalf("dynamic SSE remained open after abnormal listener exit: %s", result)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("old dynamic SSE connection remained open after abnormal listener exit")
+	}
+	assertMobileRootOK(t, listeners[0].Addr().String())
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("ServeAll() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeAll() did not exit after context cancellation")
+	}
+}
+
+func TestServeAllDynamicBindCancelRaceClosesListener(t *testing.T) {
+	state := &dynamicIPState{}
+	state.set()
+	server := newMobileListenServer(t, config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:0", PublicOrigin: "http://mobile.example.com",
+		AllowInsecureHTTP: true, AutoBindPrivateIPs: true,
+	})
+	server.listPrivateIPsFn = state.list
+	server.extraRebindInterval = 5 * time.Millisecond
+	bindEntered := make(chan struct{}, 1)
+	bindGate := make(chan struct{})
+	boundListener := make(chan net.Listener, 1)
+	server.listenFn = func(network, address string) (net.Listener, error) {
+		if !strings.HasPrefix(address, "10.0.0.") {
+			return net.Listen(network, address)
+		}
+		select {
+		case bindEntered <- struct{}{}:
+		default:
+		}
+		<-bindGate
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case boundListener <- ln:
+		default:
+		}
+		return ln, nil
+	}
+	listeners, err := server.ListenAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- server.ServeAll(ctx, listeners) }()
+	state.set(netip.MustParseAddr("10.0.0.8"))
+	select {
+	case <-bindEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dynamic bind did not start")
+	}
+	cancel()
+	close(bindGate)
+	var ln net.Listener
+	select {
+	case ln = <-boundListener:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dynamic listener was not created")
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("ServeAll() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeAll() did not exit after cancellation race")
+	}
+	acceptErr := make(chan error, 1)
+	go func() {
+		_, err := ln.Accept()
+		acceptErr <- err
+	}()
+	select {
+	case err := <-acceptErr:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("cancel-race dynamic listener Accept() error = %v, want net.ErrClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancel-race dynamic listener leaked")
+	}
+	if len(dynamicBindingSnapshot(server)) != 0 || len(dynamicOriginSnapshot(server)) != 0 ||
+		len(managerDynamicOriginSnapshot(server.manager)) != 0 {
+		t.Fatal("cancel-race dynamic state was not cleaned")
+	}
+}
+
+func TestCloseClearsDynamicOriginsAndStopsDynamicServers(t *testing.T) {
+	t.Run("before ServeAll closes dynamic listeners", func(t *testing.T) {
+		state := &dynamicIPState{}
+		state.set(netip.MustParseAddr("10.0.0.9"))
+		server := newMobileListenServer(t, config.MobileConfig{
+			Enabled: true, Addr: "127.0.0.1:0", PublicOrigin: "http://mobile.example.com",
+			AllowInsecureHTTP: true, AutoBindPrivateIPs: true,
+		})
+		server.listPrivateIPsFn = state.list
+		server.listenFn = func(network, address string) (net.Listener, error) {
+			if strings.HasPrefix(address, "10.0.0.") {
+				return net.Listen("tcp", "127.0.0.1:0")
+			}
+			return net.Listen(network, address)
+		}
+		listeners, err := server.ListenAll()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			for _, ln := range listeners {
+				_ = ln.Close()
+			}
+		}()
+		port, err := listenerPort(listeners[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr9 := net.JoinHostPort("10.0.0.9", port)
+		binding := dynamicBindingSnapshot(server)[addr9]
+		if binding == nil || binding.listener == nil {
+			t.Fatal("missing dynamic binding for 10.0.0.9")
+		}
+		if err := server.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+		if len(dynamicBindingSnapshot(server)) != 0 || len(dynamicOriginSnapshot(server)) != 0 ||
+			len(managerDynamicOriginSnapshot(server.manager)) != 0 {
+			t.Fatal("Close() did not clear dynamic state")
+		}
+		acceptErr := make(chan error, 1)
+		go func() {
+			_, err := binding.listener.Accept()
+			acceptErr <- err
+		}()
+		select {
+		case err := <-acceptErr:
+			if !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("closed dynamic listener Accept() error = %v, want net.ErrClosed", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close() did not close dynamic listener")
+		}
+		var wg sync.WaitGroup
+		server.syncDynamicAddrs(&wg)
+		if len(dynamicBindingSnapshot(server)) != 0 {
+			t.Fatal("syncDynamicAddrs added binding after Close()")
+		}
+	})
+
+	t.Run("while serving shuts down dynamic server and blocks additions", func(t *testing.T) {
+		state := &dynamicIPState{}
+		state.set(netip.MustParseAddr("10.0.0.9"))
+		server := newMobileListenServer(t, config.MobileConfig{
+			Enabled: true, Addr: "127.0.0.1:0", PublicOrigin: "http://mobile.example.com",
+			AllowInsecureHTTP: true, AutoBindPrivateIPs: true,
+		})
+		server.listPrivateIPsFn = state.list
+		server.extraRebindInterval = 5 * time.Millisecond
+		server.listenFn = func(network, address string) (net.Listener, error) {
+			if strings.HasPrefix(address, "10.0.0.") {
+				return net.Listen("tcp", "127.0.0.1:0")
+			}
+			return net.Listen(network, address)
+		}
+		listeners, err := server.ListenAll()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			for _, ln := range listeners {
+				_ = ln.Close()
+			}
+		}()
+		port, err := listenerPort(listeners[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr9 := net.JoinHostPort("10.0.0.9", port)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() { errCh <- server.ServeAll(ctx, listeners) }()
+		var dynamicAddr string
+		waitForMobileCondition(t, "dynamic 10.0.0.9 serving before Close", func() bool {
+			binding := dynamicBindingSnapshot(server)[addr9]
+			if binding == nil || binding.listener == nil {
+				return false
+			}
+			dynamicAddr = binding.listener.Addr().String()
+			status, err := mobileRequestStatus(dynamicAddr, addr9, nil)
+			return err == nil && status == http.StatusUnauthorized
+		})
+		if err := server.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+		waitForMobileCondition(t, "Close shuts down dynamic server", func() bool {
+			_, err := mobileRequestStatus(dynamicAddr, addr9, nil)
+			return err != nil && len(dynamicBindingSnapshot(server)) == 0
+		})
+		state.set(netip.MustParseAddr("10.0.0.10"))
+		time.Sleep(30 * time.Millisecond)
+		if len(dynamicBindingSnapshot(server)) != 0 ||
+			len(managerDynamicOriginSnapshot(server.manager)) != 0 {
+			t.Fatal("dynamic binding added after Close()")
+		}
+		assertMobileRootOK(t, listeners[0].Addr().String())
+		cancel()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("ServeAll() error = %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ServeAll() did not exit after context cancellation")
+		}
+	})
+}
+
+func TestDynamicOriginDefaultPortNormalizationAndSnapshot(t *testing.T) {
+	server := newMobileListenServer(t, config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:0", PublicOrigin: "http://mobile.example.com",
+		AllowInsecureHTTP: true, AutoBindPrivateIPs: true,
+	})
+	dynamicOrigin, err := url.Parse("http://192.168.1.10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.stateMu.Lock()
+	server.dynamicOrigins["http://192.168.1.10"] = dynamicOrigin
+	server.stateMu.Unlock()
+
+	req := httptest.NewRequest(http.MethodGet, "http://192.168.1.10:80/mobile/v1/session", nil)
+	req.Host = "192.168.1.10:80"
+	req.Header.Set("Origin", "http://192.168.1.10:80")
+	if err := server.validateRequestBoundary(req); err != nil {
+		t.Fatalf("validateRequestBoundary() error = %v", err)
+	}
+	if !server.hasExpectedOrigin(req) {
+		t.Fatal("hasExpectedOrigin() = false for dynamic default port")
+	}
+	req.Header.Set("X-Forwarded-Host", "192.168.1.10")
+	req.Header.Set("X-Forwarded-Proto", "http")
+	req.Header.Set("X-Forwarded-Port", "80")
+	if err := server.validateRequestBoundary(req); err != nil {
+		t.Fatalf("validateRequestBoundary() forwarded port 80 error = %v", err)
+	}
+	req.Header.Set("X-Forwarded-Port", "443")
+	if err := server.validateRequestBoundary(req); err == nil {
+		t.Fatal("validateRequestBoundary() accepted mismatched forwarded port")
+	}
+	req = httptest.NewRequest(http.MethodGet, "http://192.168.1.10:81/mobile/v1/session", nil)
+	req.Host = "192.168.1.10:81"
+	if err := server.validateRequestBoundary(req); err == nil {
+		t.Fatal("validateRequestBoundary() accepted non-origin port")
+	}
+
+	var wg sync.WaitGroup
+	for worker := 0; worker < 4; worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for index := 0; index < 100; index++ {
+				request := httptest.NewRequest(http.MethodGet, "http://192.168.1.10:80/mobile/v1/session", nil)
+				request.Host = "192.168.1.10:80"
+				_ = server.matchedOriginForHost(request)
+				_ = server.hasExpectedOrigin(request)
+				_ = server.validateRequestBoundary(request)
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for index := 0; index < 100; index++ {
+			server.stateMu.Lock()
+			if index%2 == 0 {
+				server.dynamicOrigins = map[string]*url.URL{"http://192.168.1.10": dynamicOrigin}
+			} else {
+				server.dynamicOrigins = map[string]*url.URL{}
+			}
+			server.stateMu.Unlock()
+		}
+	}()
+	wg.Wait()
 }

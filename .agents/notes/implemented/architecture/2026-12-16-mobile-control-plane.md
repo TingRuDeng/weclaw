@@ -17,6 +17,7 @@ WeClaw 已有微信、飞书和本机 HTTP API，但离开电脑后仍缺少一�
 - **只读 AI Runs 桥接**：`internal/airuns.Client` 只提供受控 `Poll` 与 `Diff` 投影，`/mobile/v1/runs` 转发字段白名单，`/mobile/v1/runs/{runId}/diff` 拒绝查询参数并由后端从 poll 结果推导授权仓库元数据。手机端协作大盘仅在可见且页面未隐藏时轮询，`activeCount > 0` 每 2 秒、否则每 6 秒，离开 Tab 或页面隐藏立即停定时器并中止在途请求；Diff 只在切到「改动」标签或点击刷新时按需加载，切 run 或关闭抽屉取消在途请求并重置四标签状态。Antigravity 会话顶部的关联协作胶囊按需拉取关联任务，抽屉复用原生 `<dialog>` 且不关闭当前会话 SSE。
 - **安全渲染与原生弹窗**：`render.js` 不使用 `innerHTML`，Markdown 与 Diff 全部通过 `createElement`/`textContent` 构建；链接只允许 `http:`/`https:` 并附加 `target="_blank" rel="noopener noreferrer"`，Diff 对未跟踪文件只显示“未跟踪文件（安全策略不展示正文）”。底部抽屉与确认弹窗使用原生 `<dialog>` + `showModal()`，不加多余 `role="dialog"`/`aria-modal`，设置 `closedby="any"`，对不支持 `closedBy` 的 Safari iOS 用点击 dialog 外框降级；`dialog:modal` 与 `dialog::backdrop` 使用 `overscroll-behavior: contain`，不通过锁定 `body` 滚动破坏滚动条。主题只保存偏好键，不保存任何 Token。
 - **前端状态流测试策略**：Node 24 `node:test` 使用可控假 DOM、假对话框、假 EventSource、假 Fetch SSE 流与假调度器直接挂载真实前端模块，不使用裸毫秒延时；覆盖往返切换、抽屉关闭重开、在途取消/切记录防迟到覆盖、键盘 `cancel`/无 `closedBy` 背景点击、`visibilitychange` 轮询、双轨鉴权与 SSE 多行解码、`#pair=` 清理顺序和 XSS 回归。Go 侧 `mobile/ui_test.go` 覆盖静态资源 MIME/CSP/缓存头、测试文件未嵌入、路径穿越、请求边界、`/api/*` 404 与 `features.aiRuns`。
+- **活跃私网 IPv4 动态绑定**：`mobile.auto_bind_private_ips` 默认关闭；开启时配置强制 `allow_insecure_http=true` 且 `public_origin` 为 `http://`。服务启动和运行中每轮（沿用 10 秒 `extraRebindInterval`）扫描 UP 接口的活跃 IPv4，只保留 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`100.64.0.0/10`，排除回环、未指定、多播、`169.254.0.0/16` 与 `198.18.0.0/15`（Clash/mihomo Fake-IP），去重按 `netip.Addr` 升序。动态 listener 使用主 listener 的实际端口，`addr`/`extra_addrs` 同端口静态地址优先；单个动态地址绑定失败只记日志并跳过，仅成功绑定的 listener 与规范化 Origin 进入 `listenerBindings`、`dynamicBindings`、`dynamicOrigins` 和 `DeviceManager.SetDynamicOrigins`。扫描报错去重记日志并保留上一成功快照；成功扫描后按差集关闭消失地址的 listener，并异步短超时关闭旧 `http.Server`，新增地址在锁外绑定后复核未停止且未重复登记；`serveListener` 异常退出按 server/listener 实例匹配移除绑定与 Origin。停止与 `Close()` 阻断新增、优雅关闭动态 server、清空动态 Origin 并通知管理器。请求边界仍复用 `validateRequestBoundary`/`validateForwardedHeaders`/`hasExpectedOrigin`，`matchedOriginForHost` 并发安全合并静态 `allowedOrigins` 与动态 Origin 快照并按 `stripDefaultPort` 规范化，不放宽校验也不监听通配地址。配对二维码在 `m.mu` 内以 `publicOrigin` 为主，按 `extra_origins` 原序与动态 Origin 升序合并且不区分大小写去重；动态 Origin 仅驻留内存，不写回 `config.json`。
 
 ## Alternatives considered
 
@@ -27,12 +28,16 @@ WeClaw 已有微信、飞书和本机 HTTP API，但离开电脑后仍缺少一�
 - **用 `innerHTML` 拼接 Markdown/Diff 再过滤**：实现最快，但任何过滤遗漏都会直接变成 XSS，且自定义 HTML 属性难以统一约束；采用纯 DOM 构建，所有不可信字符串只进入文本节点，危险链接协议改为纯文本。
 - **用 WebSocket 或固定间隔全量轮询替代 SSE/节流轮询**：WebSocket 需要额外协议与鉴权握手，且在 Nginx/frp 下同样需要长连接配置；SSE 复用现有 HTTP 鉴权与代理链路。AI Runs 若用固定轮询会在后台持续耗电并放大上游调用，因此只在协作大盘可见时按活跃计数节流，并在页面隐藏时停止。
 - **前端保留旧 Diff/旧标签缓存以加速重开**：复用状态看似减少请求，但会让切换 run 后出现旧 Diff、旧审批或旧标签残留，也容易把迟到响应写入新会话；因此切换与关闭时立即中止请求并清空状态，Diff 每次进入改动标签或点击刷新时重新请求。
+- **把动态私网地址写回 `config.json` 或要求重启生效**：配置写回会污染持久配置并引入并发保存冲突，DHCP/Tailscale 地址变化后还需重启服务才能恢复访问；因此动态绑定只维护运行态内存快照，并在后台同步循环中增删 listener。
+- **监听 `0.0.0.0`/`::` 通配地址或扩大自动绑定网段**：通配监听会把控制面暴露到所有接口，也无法区分具体私网地址变化；扩大网段还会纳入 link-local、Fake-IP 等非目标地址；因此只逐个绑定活跃私网 IPv4 的具体 `IP:port`。
+- **只增不减或保留旧动态 listener 与 Origin**：旧 Wi-Fi/组网 IP 失效后继续监听会留下无主入口和过期 Origin；因此成功扫描按差集立即移除并关闭旧 listener/server，扫描失败才保留上一成功快照避免误删。
+- **为动态 Origin 另建一套请求边界或代理校验**：独立校验容易与静态 Origin 规则漂移；因此动态 Origin 只扩展 `matchedOriginForHost` 的候选快照，仍完整复用既有 Host、Origin、转发头与 query token 校验。
 
 ## Consequences
 
 - **收益**：手机端与高敏本机 API 在监听、鉴权和 CSP 上隔离；Web 与鸿蒙壳共享一套协议和 UI 状态流；静态资源随 Go 二进制发布，无需 npm 构建；同一时刻只有一条 SSE，切屏不会留下后台流；AI Runs Diff 与关联抽屉按需加载，页面隐藏时停止轮询；Markdown/Diff 渲染与输入/令牌存储边界有回归测试保护。
-- **代价与边界**：显式 embed 列表和 `app.css`/`app.js` 需要人工同步维护，新增生产静态文件必须同步修改 `mobile/ui.go` 与测试；没有 TypeScript 类型检查，依赖 Node 测试与代码审查守门；测试 DOM 是轻量替身，不能替代真实 iOS Safari/鸿蒙 ArkWeb 真机手势、安全区和渲染验证；Web EventSource 的 401 需要通过错误后探测 `/mobile/v1/session` 识别，存在一次额外请求；frp/Nginx 若未关闭响应缓冲仍会延迟 SSE，需要在部署侧按文档配置。后续若界面复杂度显著增长或需要离线缓存策略，再评估引入受控构建链与 Service Worker 缓存版本管理。
+- **代价与边界**：显式 embed 列表和 `app.css`/`app.js` 需要人工同步维护，新增生产静态文件必须同步修改 `mobile/ui.go` 与测试；没有 TypeScript 类型检查，依赖 Node 测试与代码审查守门；测试 DOM 是轻量替身，不能替代真实 iOS Safari/鸿蒙 ArkWeb 真机手势、安全区和渲染验证；Web EventSource 的 401 需要通过错误后探测 `/mobile/v1/session` 识别，存在一次额外请求；frp/Nginx 若未关闭响应缓冲仍会延迟 SSE，需要在部署侧按文档配置。自动绑定私网 IPv4 依赖明文 HTTP 与周期性网卡扫描，只应在本机可信网络或受控隧道中使用；运行态动态地址不会持久化，重启后按当时活跃网卡重新绑定。后续若界面复杂度显著增长或需要离线缓存策略，再评估引入受控构建链与 Service Worker 缓存版本管理。
 
 ## Verification
 
-`node --test mobile/static/app.test.mjs` 验证前端状态流、双轨鉴权、SSE 解码、可见性轮询与 XSS 回归；`go test ./mobile -count=1 -timeout 120s` 验证静态托管、显式 embed 白名单、请求边界、`/api/*` 404 与 `features.aiRuns`；全量门禁按仓库 `AGENTS.md` 执行 `go test ./...`、`go test -race ...`、`go vet ./...`、`go mod tidy -diff`、Staticcheck、`python3 scripts/validate_docs.py . --profile generic` 与 `git diff --check`。
+`node --test mobile/static/app.test.mjs` 验证前端状态流、双轨鉴权、SSE 解码、可见性轮询与 XSS 回归；`go test ./mobile -count=1 -timeout 120s` 验证静态托管、显式 embed 白名单、请求边界、`/api/*` 404、`features.aiRuns`、私网 IPv4 过滤、动态 listener 增删/竞态停止/扫描失败保留快照、动态 Host/Origin/转发头边界与二维码 Origin 合并；全量门禁按仓库 `AGENTS.md` 执行 `go test ./...`、`go test -race ...`、`go vet ./...`、`go mod tidy -diff`、Staticcheck、`python3 scripts/validate_docs.py . --profile generic` 与 `git diff --check`。

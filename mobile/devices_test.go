@@ -6,7 +6,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -250,4 +252,106 @@ func TestCreatePairQRURLKeepsLegacyFormatWithoutExtraOrigins(t *testing.T) {
 	if want := "https://mobile.example.com/#pair=" + offer.Secret; offer.QRURL != want {
 		t.Fatalf("QRURL = %q, want %q", offer.QRURL, want)
 	}
+}
+
+func TestSetDynamicOriginsNormalizesDedupesSortsAndStaysInMemory(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "mobile", "devices.json")
+	manager, err := NewDeviceManager(mobileTestConfig("http://mobile.example.com"),
+		WithDeviceStorePath(storePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.SetDynamicOrigins([]string{
+		"http://192.168.1.20:18012/",
+		"HTTP://192.168.1.10:18012",
+		"http://192.168.1.10:18012",
+		"http://192.168.1.5:80",
+		"https://TAIL.example.com:443/",
+		"not-an-origin",
+		"http://user@tail.example.com",
+		"http://tail.example.com/path",
+		"",
+	})
+	want := []string{
+		"http://192.168.1.10:18012",
+		"http://192.168.1.20:18012",
+		"http://192.168.1.5",
+		"https://tail.example.com",
+	}
+	manager.mu.Lock()
+	got := append([]string(nil), manager.dynamicOrigins...)
+	manager.mu.Unlock()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("dynamicOrigins = %#v, want %#v", got, want)
+	}
+	if _, err := os.Stat(storePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("SetDynamicOrigins persisted store file: stat err = %v", err)
+	}
+	manager.SetDynamicOrigins(nil)
+	manager.mu.Lock()
+	got = append([]string(nil), manager.dynamicOrigins...)
+	manager.mu.Unlock()
+	if len(got) != 0 {
+		t.Fatalf("dynamicOrigins after clear = %#v, want empty", got)
+	}
+}
+
+func TestCreatePairQRURLMergesExtraAndDynamicOrigins(t *testing.T) {
+	manager, err := NewDeviceManager(config.MobileConfig{
+		Enabled: true, Addr: "127.0.0.1:18012",
+		PublicOrigin:      "http://mobile.example.com",
+		ExtraOrigins:      []string{"http://tail.example.com", "http://lan.example.com"},
+		AllowInsecureHTTP: true,
+	}, WithDeviceStorePath(filepath.Join(t.TempDir(), "devices.json")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.SetDynamicOrigins([]string{
+		"http://192.168.1.20:18012",
+		"http://192.168.1.10:18012",
+		"http://MOBILE.example.com",
+		"http://TAIL.example.com:80/",
+	})
+	offer, err := manager.CreatePair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := "http://mobile.example.com/#pair=" + offer.Secret
+	if !strings.HasPrefix(offer.QRURL, prefix) {
+		t.Fatalf("QRURL = %q, want prefix %q", offer.QRURL, prefix)
+	}
+	fragment := strings.TrimPrefix(offer.QRURL, prefix)
+	values, err := url.ParseQuery(strings.TrimPrefix(fragment, "&"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "http://tail.example.com,http://lan.example.com,http://192.168.1.10:18012,http://192.168.1.20:18012"
+	if values.Get("origins") != want {
+		t.Fatalf("origins = %q, want %q", values.Get("origins"), want)
+	}
+}
+
+func TestCreatePairConcurrentDynamicOriginUpdates(t *testing.T) {
+	manager, err := NewDeviceManager(mobileTestConfig("http://mobile.example.com"),
+		WithDeviceStorePath(filepath.Join(t.TempDir(), "devices.json")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for worker := 0; worker < 4; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for index := 0; index < 20; index++ {
+				manager.SetDynamicOrigins([]string{
+					"http://192.168.1.10:18012",
+					"http://192.168.1.20:18012",
+				})
+				if _, err := manager.CreatePair(); err != nil {
+					t.Errorf("CreatePair() error = %v", err)
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
 }

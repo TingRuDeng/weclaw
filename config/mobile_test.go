@@ -365,3 +365,76 @@ func TestMobileConfigNormalizesDefaultOriginPortsAndDeduplicates(t *testing.T) {
 		t.Fatalf("ExtraOrigins = %#v, want [http://[::1]]", httpCfg.Mobile.ExtraOrigins)
 	}
 }
+
+func TestMobileConfigAutoBindPrivateIPsValidation(t *testing.T) {
+	t.Run("valid http configuration", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Mobile = MobileConfig{
+			Enabled:            true,
+			Addr:               "127.0.0.1:18012",
+			PublicOrigin:       "http://192.168.1.10:18012/",
+			AllowInsecureHTTP:  true,
+			AutoBindPrivateIPs: true,
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() error = %v", err)
+		}
+		if !cfg.Mobile.AutoBindPrivateIPs {
+			t.Fatal("AutoBindPrivateIPs = false, want true")
+		}
+		if cfg.Mobile.PublicOrigin != "http://192.168.1.10:18012" {
+			t.Fatalf("PublicOrigin = %q", cfg.Mobile.PublicOrigin)
+		}
+	})
+	t.Run("defaults to false and keeps legacy validation", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Mobile = MobileConfig{
+			Enabled:      true,
+			PublicOrigin: "https://mobile.example.com",
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() error = %v", err)
+		}
+		if cfg.Mobile.AutoBindPrivateIPs {
+			t.Fatal("AutoBindPrivateIPs default = true, want false")
+		}
+	})
+	cases := []struct {
+		name string
+		cfg  MobileConfig
+		want string
+	}{
+		{
+			name: "requires allow insecure http",
+			cfg: MobileConfig{
+				Enabled: true, PublicOrigin: "http://192.168.1.10:18012", AutoBindPrivateIPs: true,
+			},
+			want: "auto_bind_private_ips requires allow_insecure_http=true",
+		},
+		{
+			name: "requires http public origin",
+			cfg: MobileConfig{
+				Enabled: true, PublicOrigin: "https://mobile.example.com",
+				AllowInsecureHTTP: true, AutoBindPrivateIPs: true,
+			},
+			want: "auto_bind_private_ips requires an http public_origin",
+		},
+		{
+			name: "public origin still required",
+			cfg: MobileConfig{
+				Enabled: true, AllowInsecureHTTP: true, AutoBindPrivateIPs: true,
+			},
+			want: "public_origin",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.Mobile = tc.cfg
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Validate() error = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}

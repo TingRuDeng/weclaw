@@ -33,13 +33,14 @@ type Config struct {
 
 // MobileConfig 保存手机控制面的独立监听、公网来源与 AI Runs 桥接配置。
 type MobileConfig struct {
-	Enabled           bool               `json:"enabled,omitempty"`
-	Addr              string             `json:"addr,omitempty"`
-	ExtraAddrs        []string           `json:"extra_addrs,omitempty"`
-	PublicOrigin      string             `json:"public_origin,omitempty"`
-	ExtraOrigins      []string           `json:"extra_origins,omitempty"`
-	AllowInsecureHTTP bool               `json:"allow_insecure_http,omitempty"`
-	AIRuns            MobileAIRunsConfig `json:"ai_runs,omitempty"`
+	Enabled            bool               `json:"enabled,omitempty"`
+	Addr               string             `json:"addr,omitempty"`
+	ExtraAddrs         []string           `json:"extra_addrs,omitempty"`
+	PublicOrigin       string             `json:"public_origin,omitempty"`
+	ExtraOrigins       []string           `json:"extra_origins,omitempty"`
+	AllowInsecureHTTP  bool               `json:"allow_insecure_http,omitempty"`
+	AutoBindPrivateIPs bool               `json:"auto_bind_private_ips,omitempty"`
+	AIRuns             MobileAIRunsConfig `json:"ai_runs,omitempty"`
 }
 
 // MobileAIRunsConfig 控制只读 AI Runs 监控台桥接是否启用及是否允许按需拉起。
@@ -460,6 +461,9 @@ func (c *Config) Validate() error {
 
 // normalize 返回传入规范化后的移动端配置副本。
 func (m MobileConfig) normalize() (MobileConfig, *url.URL, error) {
+	if m.AutoBindPrivateIPs && !m.AllowInsecureHTTP {
+		return MobileConfig{}, nil, fmt.Errorf("mobile.auto_bind_private_ips requires allow_insecure_http=true")
+	}
 	addr, err := normalizeMobileAddr(m.Addr, "127.0.0.1:18012", m.AllowInsecureHTTP)
 	if err != nil {
 		return MobileConfig{}, nil, fmt.Errorf("mobile.addr %w", err)
@@ -490,6 +494,9 @@ func (m MobileConfig) normalize() (MobileConfig, *url.URL, error) {
 	}
 	if publicOrigin == "" {
 		return MobileConfig{}, nil, fmt.Errorf("mobile.public_origin is required when mobile is enabled")
+	}
+	if m.AutoBindPrivateIPs && !strings.EqualFold(origin.Scheme, "http") {
+		return MobileConfig{}, nil, fmt.Errorf("mobile.auto_bind_private_ips requires an http public_origin")
 	}
 	m.PublicOrigin = publicOrigin
 	seenOrigins := map[string]struct{}{strings.ToLower(publicOrigin): {}}

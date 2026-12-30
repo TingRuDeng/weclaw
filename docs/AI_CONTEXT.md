@@ -39,7 +39,7 @@ ai_summary:
 - `platform/` 提供跨平台消息与回复抽象；`messaging/` 负责命令、会话、审批、结构化进展、任务状态、终态 outbox 和 Agent 调用。`internal/antigravity/` 提供 Antigravity Sidecar 服务端、私有 Unix socket 客户端、官方 ConversationService/agentapi 适配与 `transcript.jsonl` 增量解析；`weclaw ag-sidecar` 以 `0700/0600` 状态目录和单实例 socket 运行，`/ag` 只在飞书私聊内存绑定桌面会话，飞书与桌面后续回合都通过 1s/3s 短轮询同步，显式 `/cx`、`/cc`、已知 Agent 前缀或 `/ag release` 立即解除绑定并静音旧观察器。`/agy` 的飞书卡片只在私聊消费服务端短时 opaque 工作空间 token，并在按钮中隐藏真实本地路径；`/model`、`/reasoning` 卡片必须匹配当前绑定 revision 与 session。
 - `observability/`：端到端 Trace 上下文、固定字段事件、轮转 JSONL 存储、受保护查询和 Codex 线协议脱敏录制。
 - `feishu/` 负责飞书事件与交互；`wechat/`、`ilink/` 负责微信个人号接入、replier、token 和 monitor。
-- `api/` 提供本机 HTTP API；`mobile/` 运行独立 `/mobile/v1/*` 监听与内嵌三屏 PWA（显式 `//go:embed` 生产白名单、严格 CSP、Host/转发头/Origin/query token 边界、Web Cookie+CSRF 与鸿蒙 ArkWeb Bearer 双轨鉴权、最多 1 条活跃 SSE、ControlFacade 热接管与 AI Runs 只读桥接）；`internal/airuns/` 只提供受控 poll/diff 投影，不暴露通用代理或任意路径/引用；`web/` 提供配置界面；`docs/`、`tasks/` 保存上下文、当前任务和长期 lessons。
+- `api/` 提供本机 HTTP API；`mobile/` 运行独立 `/mobile/v1/*` 监听与内嵌三屏 PWA（显式 `//go:embed` 生产白名单、严格 CSP、Host/转发头/Origin/query token 边界、Web Cookie+CSRF 与鸿蒙 ArkWeb Bearer 双轨鉴权、最多 1 条活跃 SSE、ControlFacade 热接管与 AI Runs 只读桥接；`auto_bind_private_ips` 开启时按活跃私网 IPv4（含 `100.64.0.0/10`）在主端口自动增删具体 IP listener、同步 Host/Origin 允许列表并把成功绑定的动态 Origin 并入配对二维码，扫描失败保留上一成功快照，不写回配置）；`internal/airuns/` 只提供受控 poll/diff 投影，不暴露通用代理或任意路径/引用；`web/` 提供配置界面；`docs/`、`tasks/` 保存上下文、当前任务和长期 lessons。
 
 ## Documentation Map
 - `AGENTS.md`：可移植代理入口，只放路由、约束和验证边界。

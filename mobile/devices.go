@@ -99,16 +99,17 @@ type pairRecord struct {
 
 // DeviceManager 持有配对、设备摘要与本机吊销通知，所有状态都在内存中串行协调。
 type DeviceManager struct {
-	mu           sync.Mutex
-	storePath    string
-	publicOrigin string
-	extraOrigins []string
-	now          func() time.Time
-	devices      map[string]*deviceRecord
-	pairs        map[string]*pairRecord
-	connections  map[string]map[uint64]*sseConnection
-	listeners    map[uint64]func(string)
-	nextListener uint64
+	mu             sync.Mutex
+	storePath      string
+	publicOrigin   string
+	extraOrigins   []string
+	dynamicOrigins []string
+	now            func() time.Time
+	devices        map[string]*deviceRecord
+	pairs          map[string]*pairRecord
+	connections    map[string]map[uint64]*sseConnection
+	listeners      map[uint64]func(string)
+	nextListener   uint64
 }
 
 // DeviceManagerOption 调整管理器时钟或存储位置，供测试注入。
@@ -171,6 +172,52 @@ func (m *DeviceManager) PublicOrigin() string {
 // SecureOrigin 报告公网入口是否使用 HTTPS，决定 Cookie 名称和有效期。
 func (m *DeviceManager) SecureOrigin() bool {
 	return m != nil && strings.HasPrefix(m.publicOrigin, "https://")
+}
+
+// SetDynamicOrigins 仅更新内存中的动态 Origin 候选，规范化、去重并稳定排序，不写回设备存储。
+func (m *DeviceManager) SetDynamicOrigins(origins []string) {
+	if m == nil {
+		return
+	}
+	normalized := make([]string, 0, len(origins))
+	seen := make(map[string]struct{}, len(origins))
+	for _, raw := range origins {
+		origin, ok := normalizeDynamicOrigin(raw)
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(origin)
+		if _, duplicate := seen[key]; duplicate {
+			continue
+		}
+		seen[key] = struct{}{}
+		normalized = append(normalized, origin)
+	}
+	sort.Strings(normalized)
+	if len(normalized) == 0 {
+		normalized = nil
+	}
+	m.mu.Lock()
+	m.dynamicOrigins = normalized
+	m.mu.Unlock()
+}
+
+func normalizeDynamicOrigin(raw string) (string, bool) {
+	value := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if value == "" {
+		return "", false
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Opaque != "" || parsed.User != nil || parsed.Host == "" ||
+		parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", false
+	}
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return "", false
+	}
+	parsed.Host = strings.ToLower(stripDefaultPort(parsed.Host, parsed.Scheme))
+	return parsed.Scheme + "://" + parsed.Host, true
 }
 
 func (m *DeviceManager) load() error {
@@ -250,8 +297,20 @@ func (m *DeviceManager) CreatePair() (PairOffer, error) {
 	}
 	m.pairs[id] = record
 	qrURL := m.publicOrigin + "/#pair=" + secret
-	if len(m.extraOrigins) > 0 {
-		qrURL += "&origins=" + url.QueryEscape(strings.Join(m.extraOrigins, ","))
+	origins := make([]string, 0, len(m.extraOrigins)+len(m.dynamicOrigins))
+	seenOrigins := map[string]struct{}{strings.ToLower(m.publicOrigin): {}}
+	for _, candidateOrigins := range [][]string{m.extraOrigins, m.dynamicOrigins} {
+		for _, origin := range candidateOrigins {
+			key := strings.ToLower(origin)
+			if _, duplicate := seenOrigins[key]; duplicate {
+				continue
+			}
+			seenOrigins[key] = struct{}{}
+			origins = append(origins, origin)
+		}
+	}
+	if len(origins) > 0 {
+		qrURL += "&origins=" + url.QueryEscape(strings.Join(origins, ","))
 	}
 	return PairOffer{
 		PairID: id, Code: code, Secret: secret,
