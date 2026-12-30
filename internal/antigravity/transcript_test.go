@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeTranscript(t *testing.T, path string, lines ...string) {
@@ -1520,4 +1522,192 @@ func TestReadBaselineCapsRecentMessagesAndBytes(t *testing.T) {
 			t.Fatalf("latest message was not kept: %+v", last)
 		}
 	})
+}
+
+func TestRedactTranscriptSecretsMatchesLegacyPatterns(t *testing.T) {
+	legacyPatterns := []*regexp.Regexp{
+		regexp.MustCompile(`(?i)(token|secret|password|api[_-]?key|authorization)\s*[:=]\s*\S+`),
+		regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._-]+`),
+		regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{8,}`),
+	}
+	legacyRedact := func(text string) string {
+		for _, pattern := range legacyPatterns {
+			text = pattern.ReplaceAllString(text, "[redacted]")
+		}
+		return text
+	}
+
+	for _, testCase := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "mixed case key-value keywords",
+			input: "TOKEN=abc Secret:def PassWord = ghi ApiKey=xyz",
+			want:  "[redacted] [redacted] [redacted] [redacted]",
+		},
+		{
+			name:  "api and authorization variants",
+			input: "api_key: one api-key=two Authorization: three",
+			want:  "[redacted] [redacted] [redacted]",
+		},
+		{
+			name:  "whitespace and newline separators",
+			input: "token\n:\nvalue secret\t=\tother",
+			want:  "[redacted] [redacted]",
+		},
+		{
+			name:  "value contains colons and equals",
+			input: "token: abc:def=ghi next",
+			want:  "[redacted] next",
+		},
+		{
+			name:  "embedded keyword-like value is consumed once",
+			input: "token:secret:inner",
+			want:  "[redacted]",
+		},
+		{
+			name:  "consecutive sensitive values",
+			input: "token:one token:two secret:three",
+			want:  "[redacted] [redacted] [redacted]",
+		},
+		{
+			name:  "suffix keyword without word boundary",
+			input: "myToken=abc",
+			want:  "my[redacted]",
+		},
+		{
+			name:  "trailing bare token colon",
+			input: "keep token:",
+			want:  "keep token:",
+		},
+		{
+			name:  "trailing bare secret equals with spaces",
+			input: "keep secret=   ",
+			want:  "keep secret=   ",
+		},
+		{
+			name:  "non-ASCII whitespace does not separate keyword",
+			input: "token\u00a0: value",
+			want:  "token\u00a0: value",
+		},
+		{
+			name:  "non-ASCII whitespace is consumed as value",
+			input: "token: \u00a0value",
+			want:  "[redacted]",
+		},
+		{
+			name:  "bearer mixed case and multiple whitespace",
+			input: "bEaReR \t\n abc_DEF-1.2 end",
+			want:  "[redacted] end",
+		},
+		{
+			name:  "bearer without value stays unchanged",
+			input: "bearer   ",
+			want:  "bearer   ",
+		},
+		{
+			name:  "bearer requires token value byte",
+			input: "Bearer : x",
+			want:  "Bearer : x",
+		},
+		{
+			name:  "bearer consumes allowed value bytes only",
+			input: "bearer a.b_c-D9!",
+			want:  "[redacted]!",
+		},
+		{
+			name:  "sk length seven stays unchanged",
+			input: "sk-1234567",
+			want:  "sk-1234567",
+		},
+		{
+			name:  "sk length eight is redacted",
+			input: "sk-12345678",
+			want:  "[redacted]",
+		},
+		{
+			name:  "sk with alphanumeric prefix stays unchanged",
+			input: "ask-12345678",
+			want:  "ask-12345678",
+		},
+		{
+			name:  "sk with underscore prefix stays unchanged",
+			input: "_sk-12345678",
+			want:  "_sk-12345678",
+		},
+		{
+			name:  "sk after hyphen has word boundary",
+			input: "x-sk-12345678",
+			want:  "x-[redacted]",
+		},
+		{
+			name:  "sk allows hyphen and underscore in value",
+			input: "sk-ab_cd-ef12!",
+			want:  "[redacted]!",
+		},
+		{
+			name:  "sk boundary applies per occurrence",
+			input: "ask-12345678 sk-12345678",
+			want:  "ask-12345678 [redacted]",
+		},
+		{
+			name:  "all passes run in legacy order",
+			input: "sk-12345678 token=abc bearer xyz",
+			want:  "[redacted] [redacted] [redacted]",
+		},
+		{
+			name:  "bearer consumes embedded sk token",
+			input: "bearer sk-12345678",
+			want:  "[redacted]",
+		},
+		{
+			name:  "key-value consumes embedded sk token",
+			input: "token=sk-12345678",
+			want:  "[redacted]",
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			got := redactTranscriptSecrets(testCase.input)
+			if got != testCase.want {
+				t.Fatalf("redactTranscriptSecrets(%q) = %q, want %q", testCase.input, got, testCase.want)
+			}
+			if legacy := legacyRedact(testCase.input); got != legacy {
+				t.Fatalf("redactTranscriptSecrets(%q) = %q, legacy = %q", testCase.input, got, legacy)
+			}
+		})
+	}
+}
+
+func TestRedactTranscriptSecretsLargePayloads(t *testing.T) {
+	const (
+		payloadSize = 1<<20 + 256*1024
+		maxDuration = 5 * time.Second
+	)
+
+	plain := strings.Repeat("a", payloadSize)
+	start := time.Now()
+	if got := redactTranscriptSecrets(plain); got != plain {
+		t.Fatalf("plain payload changed: len = %d, want %d", len(got), len(plain))
+	}
+	if elapsed := time.Since(start); elapsed > maxDuration {
+		t.Fatalf("plain payload redaction took %s, want <= %s", elapsed, maxDuration)
+	}
+
+	unit := "token=secret a:b=c b sk-short Bearer abc "
+	wantUnit := "[redacted] a:b=c b sk-short [redacted] "
+	repeats := payloadSize/len(unit) + 1
+	mixed := strings.Repeat(unit, repeats)
+	want := strings.Repeat(wantUnit, repeats)
+	if len(mixed) <= payloadSize {
+		t.Fatalf("mixed payload len = %d, want > %d", len(mixed), payloadSize)
+	}
+	start = time.Now()
+	if got := redactTranscriptSecrets(mixed); got != want {
+		t.Fatalf("mixed payload redaction mismatch: got len %d, want len %d", len(got), len(want))
+	}
+	if elapsed := time.Since(start); elapsed > maxDuration {
+		t.Fatalf("mixed payload redaction took %s, want <= %s", elapsed, maxDuration)
+	}
 }

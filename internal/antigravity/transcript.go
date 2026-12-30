@@ -1074,12 +1074,6 @@ const (
 	transcriptSubagentCreatorTool    = "invoke_subagent"
 )
 
-var transcriptSecretPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)(token|secret|password|api[_-]?key|authorization)\s*[:=]\s*\S+`),
-	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._-]+`),
-	regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{8,}`),
-}
-
 func sanitizeTranscriptText(text string, limit int) string {
 	return sanitizeSingleLineText(text, limit)
 }
@@ -1162,12 +1156,208 @@ func antigravityUploadedImageCount(text string) int {
 }
 
 func redactAndTruncateTranscriptText(text string, limit int) string {
-	for _, pattern := range transcriptSecretPatterns {
-		text = pattern.ReplaceAllString(text, "[redacted]")
-	}
+	text = redactTranscriptSecrets(text)
 	if limit > 0 && utf8.RuneCountInString(text) > limit {
 		runes := []rune(text)
 		text = string(runes[:limit]) + "…"
 	}
 	return text
+}
+
+var transcriptSecretKeywords = [...]string{
+	"authorization",
+	"password",
+	"api_key",
+	"api-key",
+	"apikey",
+	"secret",
+	"token",
+}
+
+// redactTranscriptSecrets 用三遍线性字节扫描替代正则，顺序与旧正则一致。
+// 大正文在 -race 下跑 NFA 会明显超时，这里保持最左替换和消费边界语义。
+func redactTranscriptSecrets(text string) string {
+	text = redactTranscriptKeyValues(text)
+	text = redactTranscriptBearerTokens(text)
+	return redactTranscriptSkKeys(text)
+}
+
+func isTranscriptASCIIWhitespace(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\f', '\r':
+		return true
+	default:
+		return false
+	}
+}
+
+func isTranscriptASCIIWordByte(b byte) bool {
+	return b >= '0' && b <= '9' ||
+		b >= 'A' && b <= 'Z' ||
+		b >= 'a' && b <= 'z' ||
+		b == '_'
+}
+
+func transcriptASCIIEqualFold(text, lower string) bool {
+	if len(text) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(lower); i++ {
+		b := text[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if b != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func matchTranscriptSecretKeyword(text string, end, minStart int) int {
+	for _, keyword := range transcriptSecretKeywords {
+		start := end - len(keyword)
+		if start < minStart {
+			continue
+		}
+		if transcriptASCIIEqualFold(text[start:end], keyword) {
+			return start
+		}
+	}
+	return -1
+}
+
+func redactTranscriptKeyValues(text string) string {
+	var out strings.Builder
+	copied := 0
+	pos := 0
+	for pos < len(text) {
+		offset := strings.IndexAny(text[pos:], ":=")
+		if offset < 0 {
+			break
+		}
+		sep := pos + offset
+		keywordEnd := sep
+		for keywordEnd > copied && isTranscriptASCIIWhitespace(text[keywordEnd-1]) {
+			keywordEnd--
+		}
+		matchStart := matchTranscriptSecretKeyword(text, keywordEnd, copied)
+		if matchStart >= 0 {
+			valueStart := sep + 1
+			for valueStart < len(text) && isTranscriptASCIIWhitespace(text[valueStart]) {
+				valueStart++
+			}
+			if valueStart < len(text) {
+				matchEnd := valueStart + 1
+				for matchEnd < len(text) && !isTranscriptASCIIWhitespace(text[matchEnd]) {
+					matchEnd++
+				}
+				if copied == 0 {
+					out.Grow(len(text))
+				}
+				out.WriteString(text[copied:matchStart])
+				out.WriteString("[redacted]")
+				copied = matchEnd
+				pos = matchEnd
+				continue
+			}
+		}
+		pos = sep + 1
+	}
+	if copied == 0 {
+		return text
+	}
+	out.WriteString(text[copied:])
+	return out.String()
+}
+
+func isTranscriptBearerValueByte(b byte) bool {
+	return b >= '0' && b <= '9' ||
+		b >= 'A' && b <= 'Z' ||
+		b >= 'a' && b <= 'z' ||
+		b == '.' || b == '_' || b == '-'
+}
+
+func redactTranscriptBearerTokens(text string) string {
+	const keyword = "bearer"
+	var out strings.Builder
+	copied := 0
+	pos := 0
+	for pos < len(text) {
+		offset := strings.IndexAny(text[pos:], "bB")
+		if offset < 0 {
+			break
+		}
+		idx := pos + offset
+		if idx+len(keyword) <= len(text) && transcriptASCIIEqualFold(text[idx:idx+len(keyword)], keyword) {
+			valueStart := idx + len(keyword)
+			for valueStart < len(text) && isTranscriptASCIIWhitespace(text[valueStart]) {
+				valueStart++
+			}
+			if valueStart > idx+len(keyword) && valueStart < len(text) && isTranscriptBearerValueByte(text[valueStart]) {
+				matchEnd := valueStart + 1
+				for matchEnd < len(text) && isTranscriptBearerValueByte(text[matchEnd]) {
+					matchEnd++
+				}
+				if copied == 0 {
+					out.Grow(len(text))
+				}
+				out.WriteString(text[copied:idx])
+				out.WriteString("[redacted]")
+				copied = matchEnd
+				pos = matchEnd
+				continue
+			}
+		}
+		pos = idx + 1
+	}
+	if copied == 0 {
+		return text
+	}
+	out.WriteString(text[copied:])
+	return out.String()
+}
+
+func isTranscriptSkValueByte(b byte) bool {
+	return b >= '0' && b <= '9' ||
+		b >= 'A' && b <= 'Z' ||
+		b >= 'a' && b <= 'z' ||
+		b == '_' || b == '-'
+}
+
+func redactTranscriptSkKeys(text string) string {
+	const prefix = "sk-"
+	var out strings.Builder
+	copied := 0
+	pos := 0
+	for pos < len(text) {
+		offset := strings.Index(text[pos:], prefix)
+		if offset < 0 {
+			break
+		}
+		idx := pos + offset
+		if idx == 0 || !isTranscriptASCIIWordByte(text[idx-1]) {
+			valueStart := idx + len(prefix)
+			matchEnd := valueStart
+			for matchEnd < len(text) && isTranscriptSkValueByte(text[matchEnd]) {
+				matchEnd++
+			}
+			if matchEnd-valueStart >= 8 {
+				if copied == 0 {
+					out.Grow(len(text))
+				}
+				out.WriteString(text[copied:idx])
+				out.WriteString("[redacted]")
+				copied = matchEnd
+				pos = matchEnd
+				continue
+			}
+		}
+		pos = idx + 1
+	}
+	if copied == 0 {
+		return text
+	}
+	out.WriteString(text[copied:])
+	return out.String()
 }
